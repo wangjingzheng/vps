@@ -270,6 +270,8 @@ mod live_deploy_tests {
             forward_agent: false,
             forward_x11: false,
             transport: Transport::default(),
+            persistent_session: false,
+            tmux_session: None,
         })
     }
 
@@ -293,7 +295,7 @@ mod live_deploy_tests {
         }
         let (_cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let (handle, _jump, _rf, _x11, _prelude) =
+        let (handle, _jump, _rf, _x11, _prelude, _reason) =
             super::super::auth::connect(&cfg, &sink, hostkey_rx, &mut cmd_rx, 0)
                 .await
                 .expect("连上测试服务器");

@@ -33,6 +33,41 @@ pub struct ConnectConfig {
     pub forward_x11: bool,
     /// 传输类型（默认 SSH）。为 `Local` 时忽略上面所有 SSH 专有字段，改由本机 PTY worker 处理。
     pub transport: Transport,
+    /// 持久会话：登录后进 tmux（`tmux -L ishell new-session -A -D`），断线重连接回同一会话，
+    /// 里面的进程（如 claude）不随连接丢失。仅 SSH 连接有效。
+    pub persistent_session: bool,
+    /// 本标签的 tmux 会话名。`persistent_session` 时由 `App::spawn_session` 在建标签时定下，
+    /// 存在 cfg 里随重连沿用；其余时候为 None。
+    pub tmux_session: Option<String>,
+}
+
+/// 持久会话的 tmux 会话名：`ishell-<连接名>-<序号>`。
+///
+/// 连接名里 `[A-Za-z0-9_-]` 以外的连续字符折成一个 `_`、去掉首尾 `_`；折完为空（例如全中文）
+/// 则改用 `<用户名>_<主机>` 同样规整。结果只含安全字符，可直接放进单引号里交给远端 sh。
+/// 序号让同一台主机的多个标签各有各的会话，重开 iShell 后第 n 个标签接回第 n 个会话。
+pub fn tmux_session_name(label: &str, username: &str, host: &str, ordinal: usize) -> String {
+    fn tidy(s: &str) -> String {
+        let mut out = String::new();
+        let mut gap = false;
+        for c in s.chars() {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                if gap && !out.is_empty() {
+                    out.push('_');
+                }
+                gap = false;
+                out.push(c);
+            } else {
+                gap = true;
+            }
+        }
+        out.trim_matches('_').to_string()
+    }
+    let mut base = tidy(label);
+    if base.is_empty() {
+        base = tidy(&format!("{username}_{host}"));
+    }
+    format!("ishell-{base}-{ordinal}")
 }
 
 impl ConnectConfig {
@@ -52,6 +87,8 @@ impl ConnectConfig {
             forward_agent: false,
             forward_x11: false,
             transport: Transport::Local,
+            persistent_session: false,
+            tmux_session: None,
         }
     }
 
@@ -299,6 +336,9 @@ pub enum UiCommand {
     /// 把内嵌的 `ishell-mcp` 代理二进制部署到这台服务器（见 `crate::mcp_embed`）。
     /// 结果经 `WorkerEvent::McpAgentDeployed` 回报。
     DeployMcpAgent,
+    /// 侧栏「启用 Claude 监控」：在这台服务器上装 statusline 脚本并登记进 `~/.claude/settings.json`
+    /// （见 `ssh::claude_install`）。结果经 `WorkerEvent::ClaudeMonitorInstalled` 回报。
+    InstallClaudeMonitor,
 }
 
 /// `DownloadToMcp` 探测到非目录文件后，一次性交给 `mcp_bridge::handle_conn` 的「文件大小 +
@@ -446,6 +486,8 @@ pub enum WorkerEvent {
     /// `DeployMcpAgent` 的结果。成功时 `message` 是远端可执行文件的绝对路径
     /// （UI 据此把注册命令打进终端）；失败时是给用户看的原因。
     McpAgentDeployed { ok: bool, message: String },
+    /// `InstallClaudeMonitor` 的结果；`message` 是给用户看的说明。
+    ClaudeMonitorInstalled { ok: bool, message: String },
     /// 打开时发现文件实际大小超限（列表里的旧大小已过时）：请 UI 弹「打开大文件」确认，可强制打开
     FileTooLarge { id: u64, path: String, size: u64 },
     /// 跟随读取返回：data 为新增原始字节（可能为空）；offset 为下次读取起点；
@@ -609,6 +651,45 @@ pub struct SysInfo {
     pub procs: Vec<ProcInfo>,
     /// GPU 列表（无 NVIDIA GPU 或无 nvidia-smi 时为空）
     pub gpus: Vec<GpuInfo>,
+    /// 远端的 Claude Code 概况。None = 远端没有 `~/.claude/sessions`（没装 Claude），侧栏不显示该区域。
+    pub claude: Option<ClaudeInfo>,
+}
+
+/// 侧栏「Claude」区域的数据（见 `ssh::claude_probe`）。
+#[derive(Clone, Debug, Default)]
+pub struct ClaudeInfo {
+    /// iShell 的 statusline 脚本是否已装在这台服务器上。
+    pub installed: bool,
+    /// 账号额度：所有会话共用，取最近一次 statusline 刷新的那份。还没有任何刷新时为 None。
+    pub limits: Option<ClaudeLimits>,
+    /// 这台服务器上正在运行的每个 claude 进程。
+    pub sessions: Vec<ClaudeSession>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClaudeLimits {
+    /// 5 小时会话窗口
+    pub five_hour: Option<ClaudeWindow>,
+    /// 7 天窗口
+    pub seven_day: Option<ClaudeWindow>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ClaudeWindow {
+    /// 已用百分比 0..100
+    pub used_percent: f32,
+    /// 重置时刻（UTC 纪元秒）。已过的窗口由显示层标成「已重置」，这里原样保留。
+    pub resets_at: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ClaudeSession {
+    pub name: String,
+    /// Claude 会话文件里的原始状态：`busy` / `idle` / `waiting` …
+    pub status: String,
+    /// 模型显示名（如 `Opus 5.5`）；这个会话还没刷新过 statusline 时为 None。
+    pub model: Option<String>,
+    pub effort: Option<String>,
 }
 
 /// 单块 GPU 信息（来自 nvidia-smi）。
@@ -708,5 +789,30 @@ mod conflict_policy_tests {
             ConflictPolicy::default(),
             ConflictPolicy::from_str("说不出的东西")
         );
+    }
+}
+
+#[cfg(test)]
+mod tmux_name_tests {
+    use super::tmux_session_name;
+
+    #[test]
+    fn tmux_name_ascii() {
+        assert_eq!(tmux_session_name("印度 VPS", "wjz", "1.2.3.4", 1), "ishell-VPS-1");
+    }
+
+    #[test]
+    fn tmux_name_empty_label() {
+        assert_eq!(tmux_session_name("", "wjz", "1.2.3.4", 2), "ishell-wjz_1_2_3_4-2");
+    }
+
+    #[test]
+    fn tmux_name_quotes() {
+        assert_eq!(tmux_session_name("a'b\"c;d", "u", "h", 1), "ishell-a_b_c_d-1");
+    }
+
+    #[test]
+    fn tmux_name_all_non_ascii_falls_back() {
+        assert_eq!(tmux_session_name("印度", "wjz", "vps.example", 1), "ishell-wjz_vps_example-1");
     }
 }

@@ -1,5 +1,6 @@
 //! 左侧系统信息栏：主机概览、CPU/内存/交换、进程、网络、磁盘。紧凑布局。
 
+mod claude;
 mod history;
 mod processes;
 mod widgets;
@@ -25,6 +26,9 @@ pub fn show(
     gpu_click: &mut Option<egui::Pos2>,
     // None=探测中；Some(false)=非 Linux / 无 /proc，监控不可用
     monitor_ok: Option<bool>,
+    // Claude 区域：能否一键安装监控（本机标签不能）；点了按钮置真
+    claude_can_install: bool,
+    claude_install_click: &mut bool,
 ) {
     use egui_phosphor::regular as icon;
     egui::ScrollArea::vertical()
@@ -108,6 +112,14 @@ pub fn show(
                 }
             }
             ui.add_space(6.0);
+
+            // —— Claude（远端装了 Claude Code 才显示）：额度 + 各会话模型/effort ——
+            if let Some(c) = &info.claude {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                claude::claude_section(ui, c, now, claude_can_install, claude_install_click);
+            }
 
             // —— 进程（≤5，可按 CPU/内存 排序） ——
             section(ui, icon::LIST_BULLETS, tr("进程 Top", "Processes"));

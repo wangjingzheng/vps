@@ -38,6 +38,96 @@ pub(crate) struct ClientHandler {
     /// 用户级 `-R`：远端 (listen_addr, port) → 本机 (host, port)。
     /// 远端有人连上监听口时，经 `server_channel_open_forwarded_tcpip` 查表桥接。
     remote_fwds: RemoteFwdTable,
+    /// russh 结束会话时经 `disconnected` 回调交出的真实原因（人话），见 [`DisconnectSlot`]。
+    disconnect_reason: DisconnectSlot,
+}
+
+/// 会话断开原因。russh 只在 `Handler::disconnected` 里交出它（否则只进 debug 日志），worker 在
+/// shell 通道关闭时读这里，把「心跳超时 / 连接被重置 / 服务器主动断开」报给用户并写进
+/// `connect.log`——不然所有断线都只能报成笼统的「远程关闭了会话」，弱网问题无从排查。
+/// 目标主机与跳板机共用一个槽，先写入者为准（跳板机先断时，目标连接看到的只是流结束）。
+pub(super) type DisconnectSlot = Arc<Mutex<Option<String>>>;
+
+/// 把 russh 的断开原因翻译成给人看的一句话。
+pub(super) fn describe_disconnect(reason: &client::DisconnectReason<russh::Error>) -> String {
+    use std::io::ErrorKind;
+    let zh = matches!(crate::i18n::current(), crate::i18n::Lang::Zh);
+    match reason {
+        client::DisconnectReason::ReceivedDisconnect(info) => {
+            let code = format!("{:?}", info.reason_code);
+            let msg = info.message.trim();
+            if zh {
+                format!("服务器主动断开：{code} {msg}").trim_end().to_string()
+            } else {
+                format!("Server disconnected: {code} {msg}").trim_end().to_string()
+            }
+        }
+        client::DisconnectReason::Error(e) => match e {
+            russh::Error::KeepaliveTimeout => {
+                if zh {
+                    "心跳超时：约 120 秒未收到服务器任何数据".into()
+                } else {
+                    "Keepalive timeout: no data from server for ~120s".into()
+                }
+            }
+            russh::Error::InactivityTimeout => {
+                if zh {
+                    "空闲超时：约 120 秒内连接上没有任何往来".into()
+                } else {
+                    "Inactivity timeout: no traffic for ~120s".into()
+                }
+            }
+            russh::Error::Disconnect => {
+                if zh {
+                    "对端关闭了连接".into()
+                } else {
+                    "Connection closed by peer".into()
+                }
+            }
+            russh::Error::IO(io) => {
+                let (zh_s, en_s) = match io.kind() {
+                    ErrorKind::ConnectionReset => ("连接被重置（RST）", "Connection reset (RST)"),
+                    ErrorKind::ConnectionAborted => ("连接被中止", "Connection aborted"),
+                    ErrorKind::BrokenPipe => ("连接已断（写入失败）", "Broken pipe"),
+                    ErrorKind::UnexpectedEof => {
+                        ("连接被对端或中间设备关闭", "Connection closed by peer or middlebox")
+                    }
+                    ErrorKind::TimedOut => ("网络超时", "Network timed out"),
+                    _ => ("网络错误", "Network error"),
+                };
+                if zh {
+                    format!("{zh_s}：{io}")
+                } else {
+                    format!("{en_s}: {io}")
+                }
+            }
+            other => {
+                if zh {
+                    format!("连接出错：{other}")
+                } else {
+                    format!("Connection error: {other}")
+                }
+            }
+        },
+    }
+}
+
+/// `disconnected` 回调的公共部分：记下原因（槽已有值则不覆盖），再交回 russh 的默认语义。
+fn record_disconnect(
+    slot: &DisconnectSlot,
+    prefix: &str,
+    reason: client::DisconnectReason<russh::Error>,
+) -> Result<(), russh::Error> {
+    {
+        let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+        if g.is_none() {
+            *g = Some(format!("{prefix}{}", describe_disconnect(&reason)));
+        }
+    }
+    match reason {
+        client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+        client::DisconnectReason::Error(e) => Err(e),
+    }
 }
 
 /// 用户 `-R` 转发路由表（与 `ClientHandler` / `run_forward` 共享）。
@@ -225,6 +315,13 @@ impl ClientHandler {
 impl Handler for ClientHandler {
     type Error = russh::Error;
 
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        record_disconnect(&self.disconnect_reason, "", reason)
+    }
+
     // 远端进程使用 SSH_AUTH_SOCK 时，服务器经此回调打开 auth-agent 通道；
     // 把它与本机 ssh-agent socket 双向对接，即实现 agent 转发（-A）。
     async fn server_channel_open_agent_forward(
@@ -345,6 +442,8 @@ pub(super) struct JumpHandler {
     sink: UiSink,
     /// 与目标主机共享的确认通道（跳板机先于目标询问，不并发）
     decision_rx: HostKeyDecision,
+    /// 与目标主机共用的断开原因槽，写入时加「跳板机：」前缀。
+    disconnect_reason: DisconnectSlot,
 }
 
 impl JumpHandler {
@@ -375,6 +474,14 @@ impl JumpHandler {
 
 impl Handler for JumpHandler {
     type Error = russh::Error;
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let prefix = crate::i18n::tr("跳板机：", "Jump host: ");
+        record_disconnect(&self.disconnect_reason, prefix, reason)
+    }
 
     async fn check_server_key(
         &mut self,
@@ -1059,6 +1166,7 @@ pub(super) async fn connect(
     RemoteFwdTable,
     X11Slot,
     VecDeque<UiCommand>,
+    DisconnectSlot,
 )> {
     let config = Arc::new(client::Config {
         inactivity_timeout: Some(Duration::from_secs(120)), // keepalive 30s × ~4；原 3600 时 TCP 黑洞最坏近 1h 才感知
@@ -1070,6 +1178,7 @@ pub(super) async fn connect(
     let decision_rx: HostKeyDecision = Arc::new(tokio::sync::Mutex::new(hostkey_rx));
     let remote_fwds: RemoteFwdTable = Arc::new(Mutex::new(HashMap::new()));
     let x11: X11Slot = Arc::new(Mutex::new(None));
+    let disconnect_reason: DisconnectSlot = Arc::new(Mutex::new(None));
     // 键盘交互等待期间到达的 Resize 等命令。认证函数只往这里追加。
     let mut cmd_prelude = VecDeque::new();
 
@@ -1085,6 +1194,7 @@ pub(super) async fn connect(
         mcp_forward: crate::app::mcp_remote_enabled(),
         session_uid,
         remote_fwds: remote_fwds.clone(),
+        disconnect_reason: disconnect_reason.clone(),
     };
 
     let (mut handle, jump_keep) = if let Some(jump) = &cfg.jump {
@@ -1098,6 +1208,7 @@ pub(super) async fn connect(
             port: jump.port,
             sink: sink.clone(),
             decision_rx: decision_rx.clone(),
+            disconnect_reason: disconnect_reason.clone(),
         };
         let mut jhandle = with_connect_timeout(async {
             Ok(client::connect(config.clone(), (jump.host.as_str(), jump.port), jhandler).await?)
@@ -1160,7 +1271,7 @@ pub(super) async fn connect(
             )
         );
     }
-    Ok((handle, jump_keep, remote_fwds, x11, cmd_prelude))
+    Ok((handle, jump_keep, remote_fwds, x11, cmd_prelude, disconnect_reason))
 }
 
 /// 打开带 PTY 的交互式 shell 通道。`forward_agent` 为真时请求 agent 转发；
@@ -1174,6 +1285,7 @@ pub(super) async fn open_shell(
     rows: u16,
     x11: &X11Slot,
     sink: &UiSink,
+    tmux_session: Option<&str>,
 ) -> anyhow::Result<russh::Channel<client::Msg>> {
     // request_pty/request_shell 均为 &self；等 X11 的 CHANNEL_SUCCESS/FAILURE 需要 wait()
     let mut channel = handle.channel_open_session().await?;
@@ -1245,8 +1357,43 @@ pub(super) async fn open_shell(
             }
         }
     }
-    channel.request_shell(false).await?;
+    match tmux_session {
+        Some(name) => channel.exec(false, tmux_command(name)).await?,
+        None => channel.request_shell(false).await?,
+    }
     Ok(channel)
+}
+
+/// 持久会话：在 PTY 里直接运行 tmux（代替普通 shell），服务器没装 tmux 就退回登录 shell。
+///
+/// - `-L ishell`：独立的 tmux 服务器，不碰用户自己的 tmux 会话；`-f /dev/null` 不读用户的
+///   `~/.tmux.conf`，保证下面这几项选项生效、行为可预期。
+/// - `-A -D`：会话已存在就接入，并踢掉残留的旧客户端（断线留下的幽灵连接会把窗口尺寸卡住）。
+/// - 选项让它用起来像普通终端：不显示状态栏；`escape-time` 调小（默认 500ms 会让 claude 里的
+///   Esc 明显迟钝）；关闭备用屏幕（`smcup@:rmcup@`），输出照常进 iShell 自己的滚动历史，
+///   鼠标滚动、选择复制不受影响；透传真彩色。
+/// - **顺序有讲究**：选项必须在 `new-session` 之前设（先 `start-server`）。tmux 3.7b 实测：
+///   先 `new-session` 再 `set terminal-overrides`，首个接入的客户端仍会进备用屏幕。
+///
+/// `name` 由 [`crate::proto::tmux_session_name`] 生成，只含 `[A-Za-z0-9_-]`，单引号足够安全。
+pub(super) fn tmux_command(name: &str) -> String {
+    let fallback = crate::i18n::tr(
+        "[iShell] 服务器未安装 tmux，已使用普通 shell（持久会话不可用）",
+        "[iShell] tmux not found on server; using a plain shell (no persistent session)",
+    );
+    // `\;` 交给 sh 后成为 tmux 的命令分隔符 `;`。
+    let tmux = [
+        r"exec tmux -L ishell -f /dev/null start-server",
+        r"set -g status off",
+        r"set -sg escape-time 10",
+        r"set -ga terminal-overrides ',*:smcup@:rmcup@'",
+        r"set -ga terminal-features ',*:RGB'",
+        &format!("new-session -A -D -s '{name}'"),
+    ]
+    .join(r" \; ");
+    format!(
+        r#"if command -v tmux >/dev/null 2>&1; then {tmux}; fi; printf '%s\r\n' '{fallback}'; exec "${{SHELL:-/bin/sh}}" -l"#
+    )
 }
 
 /// `request_x11(want_reply=true)` 只是把请求送出去。sshd 接受与否要看随后的
@@ -1534,6 +1681,81 @@ pub(super) async fn exec_with_stdin(
 }
 
 #[cfg(test)]
+mod tmux_command_tests {
+    use super::tmux_command;
+
+    #[test]
+    fn tmux_command_quotes_name_and_orders_options() {
+        let c = tmux_command("ishell-a-1");
+        assert!(c.contains("tmux -L ishell -f /dev/null start-server"), "{c}");
+        assert!(c.contains("new-session -A -D -s 'ishell-a-1'"), "{c}");
+        // 选项必须排在 new-session 之前，否则首个客户端仍会进备用屏幕（实测 tmux 3.7b）
+        let opt = c.find("smcup@:rmcup@").expect("关闭备用屏幕");
+        let new = c.find("new-session").unwrap();
+        assert!(opt < new, "{c}");
+        assert!(c.contains("status off") && c.contains("escape-time 10"), "{c}");
+    }
+
+    #[test]
+    fn tmux_command_falls_back_to_login_shell() {
+        let c = tmux_command("ishell-a-1");
+        assert!(c.contains("command -v tmux"), "{c}");
+        assert!(c.contains("[iShell]") && c.contains("tmux"), "{c}");
+        assert!(c.trim_end().ends_with(r#"exec "${SHELL:-/bin/sh}" -l"#), "{c}");
+    }
+}
+
+#[cfg(test)]
+mod disconnect_reason_tests {
+    use super::describe_disconnect;
+    use russh::client::{DisconnectReason, RemoteDisconnectInfo};
+    use std::io::{Error as IoError, ErrorKind};
+
+    // 测试不切语言：进程默认中文（i18n::CUR 初值 0），全库测试都不改它。
+
+    #[test]
+    fn describe_keepalive_timeout() {
+        let s = describe_disconnect(&DisconnectReason::Error(russh::Error::KeepaliveTimeout));
+        assert!(s.contains("心跳超时"), "{s}");
+        assert!(s.contains("120"), "{s}");
+    }
+
+    #[test]
+    fn describe_io_reset() {
+        let e = russh::Error::IO(IoError::from(ErrorKind::ConnectionReset));
+        let s = describe_disconnect(&DisconnectReason::Error(e));
+        assert!(s.contains("重置"), "{s}");
+    }
+
+    #[test]
+    fn describe_io_eof() {
+        let e = russh::Error::IO(IoError::from(ErrorKind::UnexpectedEof));
+        let s = describe_disconnect(&DisconnectReason::Error(e));
+        assert!(s.contains("关闭"), "{s}");
+    }
+
+    #[test]
+    fn describe_unknown_keeps_text() {
+        let e = russh::Error::WrongChannel;
+        let text = e.to_string();
+        let s = describe_disconnect(&DisconnectReason::Error(e));
+        assert!(s.contains(&text), "{s}");
+    }
+
+    #[test]
+    fn describe_server_disconnect_has_code_and_message() {
+        let info = RemoteDisconnectInfo {
+            reason_code: russh::Disconnect::ByApplication,
+            message: "bye".into(),
+            lang_tag: String::new(),
+        };
+        let s = describe_disconnect(&DisconnectReason::ReceivedDisconnect(info));
+        assert!(s.contains("服务器主动断开"), "{s}");
+        assert!(s.contains("ByApplication") && s.contains("bye"), "{s}");
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::{
         password_looks_undecrypted, should_autofill_kbd_password, should_try_kbd_after_password,
@@ -1741,6 +1963,8 @@ mod live_usage_tests {
             forward_agent: false,
             forward_x11: false,
             transport: Transport::default(),
+            persistent_session: false,
+            tmux_session: None,
         })
     }
 

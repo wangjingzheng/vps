@@ -78,6 +78,7 @@ impl ConnectForm {
 
                 self.forward_agent_section(ui);
                 self.forward_x11_section(ui);
+                self.persistent_session_section(ui);
                 self.jump_host_section(ui, w);
                 if let Some(msg) = &self.notice {
                     ui.add_space(6.0);
@@ -173,6 +174,18 @@ impl ConnectForm {
                 .size(11.0),
             );
         }
+    }
+
+    fn persistent_session_section(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut self.persistent_session,
+            crate::i18n::tr("持久会话（tmux）", "Persistent session (tmux)"),
+        )
+        .on_hover_text(crate::i18n::tr(
+            "断线后服务器上的进程（如 claude）继续运行，重连自动接回。需服务器安装 tmux；会话内 iShell AI 控制（MCP）不可用。",
+            "Processes on the server (e.g. claude) keep running after a disconnect and are reattached on reconnect. Needs tmux on the server; iShell AI control (MCP) is unavailable inside the session.",
+        ));
     }
 
     fn jump_host_section(&mut self, ui: &mut egui::Ui, w: f32) {

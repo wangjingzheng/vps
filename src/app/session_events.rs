@@ -317,6 +317,12 @@ impl Session {
                         self.pending.save_failed.push((id, path, message));
                     }
                 }
+                WorkerEvent::ClaudeMonitorInstalled { ok, message } => {
+                    // 成功与失败都弹 toast：安装是用户点按钮触发的一次性动作，要有明确回应。
+                    let message = if ok { message } else { format!("⚠ {message}") };
+                    self.status = message.clone();
+                    self.pending.warn.push(message);
+                }
                 WorkerEvent::McpAgentDeployed { ok, message } => {
                     if ok {
                         // message 是远端可执行文件的绝对路径。把注册命令**打进终端但不回车**

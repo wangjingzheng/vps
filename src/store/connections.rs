@@ -22,6 +22,9 @@ pub struct SavedConnection {
     /// 转发本机 X11（-Y 信任 cookie）
     #[serde(default)]
     pub forward_x11: bool,
+    /// 持久会话（tmux）：断线后远端进程保留，重连自动接回
+    #[serde(default)]
+    pub persistent_session: bool,
     #[serde(default)]
     pub password: String,
     #[serde(default)]
@@ -441,6 +444,7 @@ fn parse_ssh_config_text(text: &str, default_user: &str) -> Vec<SavedConnection>
             auth_kind,
             forward_agent: false,
             forward_x11: false,
+            persistent_session: false,
             password: String::new(),
             key_path,
             passphrase: String::new(),
@@ -463,6 +467,19 @@ fn parse_ssh_config_text(text: &str, default_user: &str) -> Vec<SavedConnection>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_connection_default_off() {
+        let c: SavedConnection = serde_json::from_str(r#"{"name":"x","host":"h"}"#).unwrap();
+        assert!(!c.persistent_session);
+    }
+
+    #[test]
+    fn saved_connection_persistent_roundtrip() {
+        let c = SavedConnection { persistent_session: true, ..Default::default() };
+        let back: SavedConnection = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(back.persistent_session);
+    }
 
     #[test]
     fn parse_ssh_config_basic() {

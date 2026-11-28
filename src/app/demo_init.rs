@@ -42,6 +42,8 @@ impl App {
                         forward_agent: false,
                         forward_x11: false,
                         transport: crate::proto::Transport::Ssh,
+                        persistent_session: false,
+                        tmux_session: None,
                     });
                 }
             }
@@ -332,6 +334,8 @@ impl App {
                     forward_agent: false,
                     forward_x11: false,
                     transport: crate::proto::Transport::Ssh,
+                    persistent_session: false,
+                    tmux_session: None,
                 });
             }
         }

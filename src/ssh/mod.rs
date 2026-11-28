@@ -2,6 +2,8 @@
 //! 通道、SFTP 通道，并周期性采集系统信息。通过 channel 与 UI 线程通信。
 
 mod auth;
+mod claude_install;
+mod claude_probe;
 mod commands;
 mod forward;
 mod mcp_deploy;
@@ -28,7 +30,7 @@ use sysinfo::{SysSampler, PROBE_CMD};
 
 pub(super) use auth::ClientHandler;
 use auth::{
-    connect, exec_capture, exec_status, exec_stream, open_sftp, open_shell,
+    connect, exec_capture, DisconnectSlot, exec_status, exec_stream, open_sftp, open_shell,
 };
 use sftp::{handle_fs_op, list_dir, read_file_chunked, read_image_file, remote_parent, tail_file};
 use xfer::{
@@ -113,7 +115,7 @@ pub async fn run(
     // `_jump_handle` 须保持存活：目标连接的底层流跑在它的 direct-tcpip 通道上
     crate::connlog::begin(&cfg);
     let connect_started = std::time::Instant::now();
-    let (handle, _jump_handle, remote_fwds, x11, kbd_prelude) =
+    let (handle, _jump_handle, remote_fwds, x11, kbd_prelude, disconnect_reason) =
         match connect(&cfg, &sink, hostkey_rx, &mut cmd_rx, session_uid).await {
             Ok(h) => {
                 crate::connlog::note(&format!(
@@ -148,6 +150,10 @@ pub async fn run(
             }
         };
     let handle = Arc::new(handle);
+    // 会话存活时长从这里算（认证完成），断线时连同原因一起写进 connect.log。
+    let session_started = std::time::Instant::now();
+    // 见过 exit-status 就是用户自己退出：随后的 Eof 不必再等断线原因。
+    let mut shell_exit_seen = false;
 
     // 等 UI 上报真实窗口尺寸再开 PTY，避免 80×24 → 真尺寸的闪一下。
     // 鉴权期间 layout 通常已把 Resize 打进通道；prelude 里其它命令主循环优先消化。
@@ -163,6 +169,7 @@ pub async fn run(
         pty_rows,
         &x11,
         &sink,
+        cfg.tmux_session.as_deref(),
     )
     .await
     {
@@ -459,10 +466,18 @@ pub async fn run(
                         // 前发的，实测也如此。万一顺序反了（或对端根本不发 exit-status），
                         // 下面的 Eof 分支会 break，退出码丢失、退回「断线」那条旧路径：
                         // 降级而非出错，但别把这个顺序当成保证。
+                        shell_exit_seen = true;
                         sink.send(WorkerEvent::ShellExited(exit_status as i32));
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                        sink.send(WorkerEvent::Disconnected(crate::i18n::tr("远程关闭了会话", "Remote closed the session").into()));
+                        let kind = if msg.is_none() { ShellEnd::Dropped } else { ShellEnd::Closed };
+                        let reason = if shell_exit_seen {
+                            None
+                        } else {
+                            wait_disconnect_reason(&disconnect_reason).await
+                        };
+                        note_session_end(session_started, reason.as_deref(), shell_exit_seen);
+                        sink.send(WorkerEvent::Disconnected(end_message(reason.as_deref(), kind)));
                         break;
                     }
                     _ => {}
@@ -478,7 +493,9 @@ pub async fn run(
                 match cmd {
                     Some(UiCommand::TerminalInput(bytes)) => {
                         if shell.data(&bytes[..]).await.is_err() {
-                            sink.send(WorkerEvent::Disconnected(crate::i18n::tr("写入通道失败", "Channel write failed").into()));
+                            let reason = wait_disconnect_reason(&disconnect_reason).await;
+                            note_session_end(session_started, reason.as_deref(), false);
+                            sink.send(WorkerEvent::Disconnected(end_message(reason.as_deref(), ShellEnd::WriteFailed)));
                             break;
                         }
                     }
@@ -826,6 +843,14 @@ pub async fn run(
                             }
                         }
                     }
+                    Some(UiCommand::InstallClaudeMonitor) => {
+                        let h = handle.clone();
+                        let s = sink.clone();
+                        tokio::spawn(async move {
+                            let (ok, message) = claude_install::install(&h).await;
+                            s.send(WorkerEvent::ClaudeMonitorInstalled { ok, message });
+                        });
+                    }
                     Some(UiCommand::DeployMcpAgent) => {
                         let h = handle.clone();
                         let s = sink.clone();
@@ -1038,6 +1063,10 @@ pub async fn run(
                     Some(UiCommand::KbdResponse(_)) => {}
                     Some(UiCommand::Disconnect) | None => {
                         let _ = shell.eof().await;
+                        crate::connlog::note(&format!(
+                            "session ended after {}: closed by user",
+                            fmt_session_age(session_started.elapsed())
+                        ));
                         sink.send(WorkerEvent::Disconnected(crate::i18n::tr("已断开", "Disconnected").into()));
                         break;
                     }
@@ -1173,6 +1202,102 @@ async fn remote_usage(
 /// POSIX 单引号转义，用于把路径安全嵌入 shell 命令。
 pub(super) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// shell 通道是怎么结束的：决定拿不到断线原因时的兜底说法。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShellEnd {
+    /// 收到 Eof/Close：对端（sshd）按协议关了通道。
+    Closed,
+    /// 通道直接没了（`wait()` 返回 None）：底层连接已断。
+    Dropped,
+    /// 往通道写按键失败。
+    WriteFailed,
+}
+
+/// 断线提示：有 russh 交出的真实原因就用它，否则按结束方式给原来的说法。
+fn end_message(reason: Option<&str>, kind: ShellEnd) -> String {
+    if let Some(r) = reason {
+        return format!("{}{r}", crate::i18n::tr("连接断开：", "Disconnected: "));
+    }
+    match kind {
+        ShellEnd::Closed => crate::i18n::tr("远程关闭了会话", "Remote closed the session"),
+        ShellEnd::Dropped => crate::i18n::tr("连接中断（原因未知）", "Connection lost (unknown reason)"),
+        ShellEnd::WriteFailed => crate::i18n::tr("写入通道失败", "Channel write failed"),
+    }
+    .to_string()
+}
+
+/// 等 russh 的 `disconnected` 回调把原因写进槽。shell 通道关闭与回调的先后没有保证
+/// （russh 先关 socket 再回调，关 socket 失败时回调甚至不会发生），所以最多等 500ms，
+/// 等不到就交给 [`end_message`] 的兜底说法。
+async fn wait_disconnect_reason(slot: &DisconnectSlot) -> Option<String> {
+    for _ in 0..10 {
+        if let Some(r) = slot.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+            return Some(r);
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    None
+}
+
+/// 会话结束写一行 connect.log：存活时长 + 原因。排查「每天断几次、断在哪」全靠它。
+fn note_session_end(started: std::time::Instant, reason: Option<&str>, shell_exited: bool) {
+    let why = match (reason, shell_exited) {
+        (Some(r), _) => r.to_string(),
+        (None, true) => "shell exited".to_string(),
+        (None, false) => "channel closed, no reason from ssh layer".to_string(),
+    };
+    crate::connlog::note(&format!(
+        "session ended after {}: {why}",
+        fmt_session_age(started.elapsed())
+    ));
+}
+
+/// `42s` / `3m05s` / `2h07m`。
+fn fmt_session_age(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3600 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h{:02}m", s / 3600, s % 3600 / 60)
+    }
+}
+
+#[cfg(test)]
+mod end_message_tests {
+    use super::{end_message, ShellEnd};
+
+    #[test]
+    fn reason_wins_over_fallback() {
+        let s = end_message(Some("心跳超时：约 120 秒未收到服务器任何数据"), ShellEnd::Closed);
+        assert_eq!(s, "连接断开：心跳超时：约 120 秒未收到服务器任何数据");
+    }
+
+    #[test]
+    fn closed_without_reason_keeps_old_text() {
+        assert_eq!(end_message(None, ShellEnd::Closed), "远程关闭了会话");
+    }
+
+    #[test]
+    fn dropped_without_reason_is_unknown() {
+        assert_eq!(end_message(None, ShellEnd::Dropped), "连接中断（原因未知）");
+    }
+
+    #[test]
+    fn write_failure_without_reason() {
+        assert_eq!(end_message(None, ShellEnd::WriteFailed), "写入通道失败");
+    }
+
+    #[test]
+    fn fmt_session_age_compact() {
+        use std::time::Duration;
+        assert_eq!(super::fmt_session_age(Duration::from_secs(42)), "42s");
+        assert_eq!(super::fmt_session_age(Duration::from_secs(3 * 60 + 5)), "3m05s");
+        assert_eq!(super::fmt_session_age(Duration::from_secs(2 * 3600 + 7 * 60)), "2h07m");
+    }
 }
 
 #[cfg(test)]

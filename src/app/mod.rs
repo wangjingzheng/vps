@@ -468,6 +468,7 @@ impl App {
                         Some(idx) if idx < self.sessions.len() => {
                             let s = &mut self.sessions[idx];
                             let mon = s.monitor_ok;
+                            let mut claude_install = false;
                             sidebar::show(
                                 ui,
                                 s.sysinfo.as_ref(),
@@ -477,7 +478,18 @@ impl App {
                                 &mut proc_click,
                                 &mut gpu_click,
                                 mon,
+                                // 本机 worker 不处理安装命令：本机标签只看不装
+                                !s.cfg.is_local(),
+                                &mut claude_install,
                             );
+                            if claude_install {
+                                let _ = s.cmd_tx.send(crate::proto::UiCommand::InstallClaudeMonitor);
+                                s.status = crate::i18n::tr(
+                                    "正在启用 Claude 监控 …",
+                                    "Enabling Claude monitor …",
+                                )
+                                .into();
+                            }
                         }
                         _ => {
                             ui.add_space(16.0);
