@@ -477,8 +477,15 @@ impl App {
         (cmd_tx, evt_rx, sysinfo_rx, hostkey_tx)
     }
 
-    pub(super) fn spawn_session(&mut self, cfg: ConnectConfig) {
+    pub(super) fn spawn_session(&mut self, mut cfg: ConnectConfig) {
         self.show_close_confirm = false; // 新建会话则取消退出提示
+        // 持久会话的 tmux 名字在建标签时定下、存进 cfg，重连（`reconnect_session` 用 s.cfg）沿用。
+        let taken: Vec<&str> = self
+            .sessions
+            .iter()
+            .filter_map(|s| s.cfg.tmux_session.as_deref())
+            .collect();
+        cfg.tmux_session = pick_tmux_name(&cfg, &taken);
         self.next_uid += 1;
         let uid = self.next_uid;
         // uid 要先于 worker 定下来：本机登记和 SSH 桥都用它把 agent 对回这个会话。
@@ -599,7 +606,7 @@ impl App {
         s.kbd_prompt = None;
         s.reconnect_at = None;
         s.shell_exited = false;
-        s.restore_cwd = true; // 重连成功后尝试 cd 回 last_cwd（保留不清空）
+        s.restore_cwd = wants_cwd_restore(&s.cfg); // 重连成功后尝试 cd 回 last_cwd（保留不清空）
                               // 截止时刻属于**上一轮**连接，必须一并清掉：连接抖动（刚连上又断）时它可能已经
                               // 过期，留着会让这一轮新置下的意图被 `expire_cwd_restore_intents` 当场清掉。
                               // 新的 15s 由下一次 `WorkerEvent::Connected` 武装。
@@ -828,6 +835,88 @@ pub(super) fn cwd_restore_command(cwd: &str) -> Option<String> {
         return None;
     }
     Some(format!("cd '{}'", cwd.replace('\'', "'\\''")))
+}
+
+/// 重连后要不要自动 `cd` 回原目录。持久会话不要：重连回到的是 tmux 里还在跑的程序
+/// （如 claude），这条命令会被当成用户输入敲进它的输入框。
+fn wants_cwd_restore(cfg: &ConnectConfig) -> bool {
+    !cfg.persistent_session
+}
+
+/// AI 专用会话要不要自动注入 shell 集成片段（OSC 7 + OSC 133）。持久会话一律不注入：
+/// 接回的可能是 tmux 里正在跑的程序——重连如此，重开 iShell 后首次连接接回旧会话也如此——
+/// 片段会被当成输入敲进去。代价：持久会话里的 AI 命令完成检测退回哨兵行方案。
+pub(super) fn needs_ai_snippet(
+    cfg: &ConnectConfig,
+    ai_owned: bool,
+    connected: bool,
+    injected: bool,
+) -> bool {
+    ai_owned && connected && !injected && !cfg.persistent_session
+}
+
+/// 给持久会话标签挑 tmux 会话名：序号取最小的、没被已开标签占用的那个。
+/// 非持久会话或本机会话返回 None。
+fn pick_tmux_name(cfg: &ConnectConfig, taken: &[&str]) -> Option<String> {
+    if !cfg.persistent_session || cfg.is_local() {
+        return None;
+    }
+    (1..)
+        .map(|n| crate::proto::tmux_session_name(&cfg.label, &cfg.username, &cfg.host, n))
+        .find(|name| !taken.contains(&name.as_str()))
+}
+
+#[cfg(test)]
+mod tmux_pick_tests {
+    use super::{needs_ai_snippet, pick_tmux_name, wants_cwd_restore};
+
+    #[test]
+    fn persistent_session_never_gets_ai_snippet() {
+        // 持久会话接回的可能是旧 tmux 里正在跑的程序（重开 iShell 后首次连接也一样），
+        // 自动注入的 shell 集成片段会被敲进它的输入框
+        assert!(!needs_ai_snippet(&cfg(true, false), true, true, false));
+        assert!(needs_ai_snippet(&cfg(false, false), true, true, false));
+        assert!(!needs_ai_snippet(&cfg(false, false), false, true, false), "非 AI 会话不注入");
+        assert!(!needs_ai_snippet(&cfg(false, false), true, false, false), "未连接不注入");
+        assert!(!needs_ai_snippet(&cfg(false, false), true, true, true), "已注入不再注入");
+    }
+
+    #[test]
+    fn reconnect_persistent_skips_cwd_restore() {
+        // 持久会话重连回到的是 tmux 里正在跑的程序（如 claude），自动 `cd` 会被当成输入敲进去
+        assert!(!wants_cwd_restore(&cfg(true, false)));
+        assert!(wants_cwd_restore(&cfg(false, false)));
+    }
+    use crate::proto::ConnectConfig;
+
+    fn cfg(persistent: bool, local: bool) -> ConnectConfig {
+        let mut c = ConnectConfig::local();
+        if !local {
+            c.transport = crate::proto::Transport::Ssh;
+            c.host = "1.2.3.4".into();
+            c.username = "wjz".into();
+            c.label = "vps".into();
+        }
+        c.persistent_session = persistent;
+        c
+    }
+
+    #[test]
+    fn first_tab_gets_one() {
+        assert_eq!(pick_tmux_name(&cfg(true, false), &[]).as_deref(), Some("ishell-vps-1"));
+    }
+
+    #[test]
+    fn takes_lowest_free_ordinal() {
+        let taken = ["ishell-vps-1", "ishell-vps-3"];
+        assert_eq!(pick_tmux_name(&cfg(true, false), &taken).as_deref(), Some("ishell-vps-2"));
+    }
+
+    #[test]
+    fn off_or_local_gets_none() {
+        assert_eq!(pick_tmux_name(&cfg(false, false), &[]), None);
+        assert_eq!(pick_tmux_name(&cfg(true, true), &[]), None);
+    }
 }
 
 #[cfg(test)]

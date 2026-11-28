@@ -248,7 +248,7 @@ impl App {
         // 不会被这趟冲掉；不能用 `shell_idle_for_injection`——它的 !ai_owned/never_typed
         // 是为用户 shell 设计的，对 AI 会话恒假）。
         for s in &mut self.sessions {
-            if !s.ai_owned || !s.connected || s.osc7_injected {
+            if !super::session::needs_ai_snippet(&s.cfg, s.ai_owned, s.connected, s.osc7_injected) {
                 continue;
             }
             if s.ai_shell_idle_for_injection() {

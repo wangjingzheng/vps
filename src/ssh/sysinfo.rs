@@ -33,6 +33,25 @@ echo '===PROC==='; _ps=$(awk '{ pid=$1; s=$0; o=index(s,"("); c=0; for(i=length(
 echo '===GPU==='
 nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null
 for d in /sys/class/drm/card[0-9]*/device; do [ -r "$d/gpu_busy_percent" ] || continue; v=$(cat "$d/vendor" 2>/dev/null); case "$v" in 0x1002) vn="AMD GPU";; 0x8086) vn="Intel GPU";; *) vn="GPU";; esac; busy=$(cat "$d/gpu_busy_percent" 2>/dev/null || echo 0); used=$(cat "$d/mem_info_vram_used" 2>/dev/null || echo 0); total=$(cat "$d/mem_info_vram_total" 2>/dev/null || echo 0); idx=$(basename "$(dirname "$d")" | tr -dc 0-9); echo "$idx, $vn, ${busy:-0}, $((${used:-0}/1048576)), $((${total:-0}/1048576))"; done 2>/dev/null
+if [ -d "$HOME/.claude/sessions" ]; then
+echo '===CLAUDE==='
+{
+now=$(date +%s)
+for f in "$HOME"/.claude/sessions/*.json; do
+  [ -f "$f" ] || continue
+  p=${f##*/}; p=${p%.json}
+  case $p in ''|*[!0-9]*) continue;; esac
+  [ -d "/proc/$p" ] && printf 'S %s\n' "$(tr -d '\n' < "$f")"
+done
+for f in "$HOME"/.ishell/claude/*.json; do
+  [ -f "$f" ] || continue
+  m=$(stat -c %Y "$f" 2>/dev/null) || continue
+  [ $((now - m)) -lt 86400 ] && printf 'L %s %s\n' "$m" "$(tr -d '\n' < "$f")"
+done
+[ -x "$HOME/.ishell/claude-statusline.sh" ] && echo 'I 1'
+} 2>/dev/null | head -c 65536
+echo
+fi
 echo '===END==='
 "#;
 
@@ -155,6 +174,9 @@ impl SysSampler {
         if let Some(s) = sections.get("GPU") {
             info.gpus = parse_gpu(s);
         }
+        info.claude = sections
+            .get("CLAUDE")
+            .map(|s| super::claude_probe::parse_claude_section(s));
 
         self.prev_instant = Some(now);
         info
@@ -479,6 +501,26 @@ fn fmt_uptime(secs: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_absent_without_section() {
+        let info = SysSampler::new().parse("===HOST===\nh\n===END===\n");
+        assert!(info.claude.is_none());
+    }
+
+    #[test]
+    fn claude_present_with_empty_section() {
+        // 装了 Claude 但没有在跑的会话：仍要显示区域（好放「启用 Claude 监控」按钮）
+        let info = SysSampler::new().parse("===HOST===\nh\n===CLAUDE===\n===END===\n");
+        let c = info.claude.expect("段存在即 Some");
+        assert!(c.sessions.is_empty() && !c.installed);
+    }
+
+    #[test]
+    fn probe_cmd_has_claude_section_before_end() {
+        let c = PROBE_CMD.find("===CLAUDE===").expect("claude 段");
+        assert!(c < PROBE_CMD.find("===END===").unwrap());
+    }
 
     #[test]
     fn parse_gpu_csv() {
