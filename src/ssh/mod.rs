@@ -217,9 +217,10 @@ pub async fn run(
         }
     };
 
-    // 2.5) AI/MCP 反向转发：把本机 mcp.sock 反向转发到这台远端主机，让"能 SSH 到这台服务器
-    // 的人"也能连到转发出来的 socket 控制本机 iShell（复用这条已认证/加密的 SSH 连接，
-    // 不额外开监听端口）。仅当设置里已开启 AI/MCP 控制时才注册；失败不影响正常连接使用。
+    // 2.5) AI/MCP 反向转发：在这台远端主机上注册一个反向转发 socket，服务器上的代理连它时，
+    // 连接经这条 SSH 通道直接进到本进程的 MCP 处理端（不经本机任何 socket），让「能 SSH 到这台
+    // 服务器的人」也能连到它控制本机 iShell（复用这条已认证/加密的 SSH 连接，不额外开监听端口）。
+    // 仅当设置里已开启 AI/MCP 控制时才注册；失败不影响正常连接使用。
     //
     // 远端路径带随机后缀（而非固定名字）：同一台主机短时间内被反复连接/重连时，服务器端
     // 可能因为迟迟未判定旧连接已死（无 keepalive 时 TCP 层探测很慢）而拒绝复用同一个固定
@@ -241,32 +242,17 @@ pub async fn run(
     // 成功后会转入 keepalive 心跳循环、永不自行结束，所以收尾不能死等它完成——改用一个
     // oneshot 通知「注册尝试已结束」，收尾等这个有界的短窗口，到点后 abort 掉心跳。
     let (reg_done_tx, reg_done_rx) = tokio::sync::oneshot::channel::<()>();
-    // `cfg!(unix)`：Windows 上 `spawn_mcp_listener` 是个空实现（整套 IPC 建在 Unix domain
-    // socket 上），没有任何东西在监听。0.19 起这个开关默认是开的，不加这个条件的话每次连接
-    // 都会往远端注册一个后面空无一人的反向转发 socket，纯粹是垃圾。
-    // 本进程没在监听 MCP socket（开关是运行中才打开的，需要重启）就不注册：转发出去的端点后面没有人。
-    let mcp_forward_task: Option<tokio::task::JoinHandle<()>> = if cfg!(unix)
-        && crate::store::load_mcp_consent()
-    {
+    // 远端此刻不接 MCP 就不注册（判据见 `app::mcp_remote_enabled`）：处理端不在时转发出去的
+    // 端点后面没有人；开关运行中被关掉时，新连的服务器不该再拿到运行密钥。
+    // 转发过来的连接在本进程里直接处理（`app::serve_forwarded`），不经本机 socket，所以
+    // Windows 上一样注册；本机 socket 绑没绑上只关系到「本机」终端，与这里无关。
+    let mcp_forward_task: Option<tokio::task::JoinHandle<()>> = if crate::app::mcp_remote_enabled() {
         let fwd_handle = handle.clone();
         let path_slot = mcp_forward_path.clone();
         let fwd_sink = sink.clone();
         Some(tokio::spawn(async move {
             // 注册尝试的结论：成功则返回落地的 remote_path，放弃/失败则 None。
             let registered: Option<String> = async {
-                // 等本进程的监听就绪（启动即恢复的标签可能比监听先连上）。等在这个后台任务里，
-                // 不耽误 shell 与监控任务启动。
-                if !crate::store::await_mcp_listening().await {
-                    // 开关是运行中才打开的（要重启）是预期内，静默；绑定失败是故障，要让用户看见。
-                    if crate::store::mcp_bind_failed() {
-                        fwd_sink.send(WorkerEvent::Status(
-                            crate::i18n::mcp_register_failed(
-                                crate::i18n::tr("本机 MCP socket 绑定失败", "the local MCP socket failed to bind"),
-                            ),
-                        ));
-                    }
-                    return None;
-                }
                 let home = match exec_capture(&fwd_handle, "echo -n $HOME").await {
                     Ok(h) if !h.trim().is_empty() => h.trim().to_string(),
                     _ => {

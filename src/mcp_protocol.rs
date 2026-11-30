@@ -941,7 +941,7 @@ pub struct McpRequest {
 
 /// 本机主机名：填进握手应答的 `Peer.host`（只用于展示，让人一眼看出连的是哪台电脑）。
 /// 取不到时返回 `"unknown-host"`。
-#[allow(dead_code)] // 只有 GUI（unix）的握手应答用
+#[allow(dead_code)] // 只有 GUI 的握手应答用（代理那个 crate 用不到）
 pub fn local_hostname() -> String {
     #[cfg(unix)]
     {

@@ -29,10 +29,10 @@ pub(crate) struct ClientHandler {
     agent_forward: bool,
     /// X11 转发凭据。远端只拿到一次性假 cookie；回连时换成这里的真 cookie 再接本机 socket。
     x11: X11Slot,
-    /// 是否把本机 AI/MCP 控制 socket 反向转发到这台远端主机
+    /// 是否接受这台远端主机经反向转发连进来的 AI/MCP 连接
     /// （远端能连到转发出来的 socket，等于能控制本机 iShell）
     mcp_forward: bool,
-    /// 这条 SSH 连接对应的 GUI 会话。桥接到本机 MCP socket 时带上，用来把
+    /// 这条 SSH 连接对应的 GUI 会话。把转发通道交给 MCP 处理端时带上，用来把
     /// 远端 agent 开的窗口折进这个标签。不参与认证。
     session_uid: u64,
     /// 用户级 `-R`：远端 (listen_addr, port) → 本机 (host, port)。
@@ -261,7 +261,7 @@ impl Handler for ClientHandler {
     }
 
     // 远端连接我们此前用 streamlocal_forward 反向登记的 socket 路径时，服务器经此回调开一个
-    // 通道；桥接到本机 AI/MCP 控制 socket，即实现「远端能连到转发出来的 socket 就能控制本机」。
+    // 通道；交给本进程的 MCP 处理端，即实现「远端能连到转发出来的 socket 就能控制本机」。
     async fn server_channel_open_forwarded_streamlocal(
         &mut self,
         channel: Channel<client::Msg>,
@@ -269,12 +269,7 @@ impl Handler for ClientHandler {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         if self.mcp_forward {
-            let uid = self.session_uid;
-            tokio::spawn(async move {
-                if let Err(e) = bridge_local_mcp(channel, uid).await {
-                    log::debug!("AI/MCP 反向转发桥接结束：{e}");
-                }
-            });
+            bridge_local_mcp(channel, self.session_uid);
         }
         Ok(())
     }
@@ -965,26 +960,10 @@ async fn bridge_local_x11(_channel: Channel<client::Msg>, _auth: X11Auth) -> any
     anyhow::bail!("X11 转发仅支持 Unix")
 }
 
-/// 把一条反向转发来的通道桥接到本机 AI/MCP 控制 socket（每进程一份
-/// `~/.config/ishell/mcp-<pid>.sock`）。MCP 本地 IPC 建立在 Unix domain socket 上，
-/// 目前只支持 unix 平台；Windows 上直接报错（不静默丢弃这条转发通道）。
-#[cfg(unix)]
-async fn bridge_local_mcp(channel: Channel<client::Msg>, session_uid: u64) -> anyhow::Result<()> {
-    use tokio::io::AsyncWriteExt;
-    let sock = crate::store::mcp_socket_path()
-        .ok_or_else(|| anyhow::anyhow!("mcp socket 路径不可用（无法确定用户目录）"))?;
-    let mut remote = channel.into_stream();
-    let mut local = tokio::net::UnixStream::connect(&sock).await?;
-    // 先写一行本进程才认的标记，再原样转发代理的字节。代理自己的协议一个字节都不改。
-    let preamble = crate::mcp_parent::parent_preamble(session_uid);
-    local.write_all(preamble.as_bytes()).await?;
-    tokio::io::copy_bidirectional(&mut remote, &mut local).await?;
-    Ok(())
-}
-
-#[cfg(not(unix))]
-async fn bridge_local_mcp(_channel: Channel<client::Msg>, _session_uid: u64) -> anyhow::Result<()> {
-    anyhow::bail!("AI/MCP 控制目前仅支持 Unix（Linux/macOS）系统，暂不支持 Windows")
+/// 把一条反向转发来的通道交给本进程的 MCP 处理端（`app::serve_forwarded`），连接就归这个会话。
+/// 直接在进程内处理、不经本机任何 socket，所以各平台一样（Windows 上没有本机 socket）。
+fn bridge_local_mcp(channel: Channel<client::Msg>, session_uid: u64) {
+    crate::app::serve_forwarded(channel.into_stream(), session_uid);
 }
 
 /// `-R` 路由：按远端报告的 connected_address:port 精确匹配。
@@ -1101,9 +1080,9 @@ pub(super) async fn connect(
         decision_rx: decision_rx.clone(),
         agent_forward: cfg.forward_agent,
         x11: x11.clone(),
-        // cfg!(unix)：与 ssh/mod.rs 里那个反向转发任务保持同一条件——Windows 上没有
-        // 监听方，转发出去的 socket 后面空无一人。
-        mcp_forward: cfg!(unix) && crate::store::load_mcp_consent(),
+        // 与 ssh/mod.rs 里那个反向转发任务同一条件（见 `app::mcp_remote_enabled`）。通道进来时
+        // `serve_forwarded` 还会再看一次开关，运行中关掉后已建立的连接也不再接。
+        mcp_forward: crate::app::mcp_remote_enabled(),
         session_uid,
         remote_fwds: remote_fwds.clone(),
     };

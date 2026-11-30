@@ -1,13 +1,17 @@
-//! AI/MCP 控制通道：本地 Unix domain socket 桥接，供独立的 `ishell-mcp` stdio 代理进程
-//! （见 `src/bin/ishell-mcp.rs`）连接，把 list/run/poll/read/interrupt 请求转发到本进程
-//! 持有的活跃 SSH 会话。由 `store::load_mcp_consent()` 开关把门（0.19 起默认开），
-//! 一次 socket 连接 = 一问一答。
+//! AI/MCP 控制通道：独立的 `ishell-mcp` stdio 代理进程（见 `src/bin/ishell-mcp.rs`）连进来，
+//! 把 list/run/poll/read/interrupt 等请求转发到本进程持有的活跃会话。由
+//! `store::load_mcp_consent()` 开关把门（0.19 起默认开），一次连接 = 一问一答。
+//!
+//! 连接有两个来路，进的是同一个 [`handle_conn`]：
+//! - **远端会话**：服务器上的代理连 SSH 反向转发出去的 socket，sshd 把它变成本进程里的一个
+//!   转发通道，直接交给 [`serve_forwarded`]。不经过本机任何 socket，所以各平台（含 Windows）一样。
+//! - **本机终端会话**（仅 Unix）：同机的代理连本进程监听的 Unix domain socket。
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[cfg(unix)]
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::AsRawFd;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
@@ -1048,12 +1052,78 @@ fn first_foreign_session<'a>(
     })
 }
 
-/// 启动 socket 监听（若用户未在设置里开启 AI 控制，返回一个永远收不到数据的空通道）。
-/// 整套本地 IPC 建立在 Unix domain socket 上，tokio 的 UnixListener/UnixStream 只在 unix
-/// 平台提供——Windows 上这个特性眼下确实不支持，下面 `#[cfg(not(unix))]` 版本直接返回一个
-/// 永远收不到数据的空通道（等价于"用户没开启"的路径），其余 App 代码按同一通道消费事件，
-/// 不需要为平台差异专门分叉。
-#[cfg(unix)]
+/// 所有 MCP 连接共用的处理端：请求送进哪个通道、唤醒哪个 UI，以及两档并发名额。
+/// 本机 socket 监听和远端转发通道（[`serve_forwarded`]）都从这里取，名额因此是全局共享的。
+struct McpHub {
+    tx: mpsc::UnboundedSender<McpCall>,
+    ctx: egui::Context,
+    /// 认证阶段（读首行 + 握手）的名额，见 [`MAX_MCP_HANDSHAKES`]。
+    handshake_limit: Arc<tokio::sync::Semaphore>,
+    /// 业务请求（上传/命令等长操作）的名额，见 [`MAX_MCP_CONNECTIONS`]。
+    work_limit: Arc<tokio::sync::Semaphore>,
+}
+
+/// 本次运行的处理端。只在启动时开关开着才初始化：开关运行中才打开不算（要重启）。
+/// 没有运行密钥（熵源不可用）时照样初始化，握手由 `handle_hello` 拒掉；远端登记那边会就此
+/// 给用户一条提示（见 `ssh/mod.rs`），而不是静默不登记。
+static HUB: std::sync::OnceLock<McpHub> = std::sync::OnceLock::new();
+
+/// 远端会话此刻是否接 MCP：处理端在（启动时开关开着），**且**开关现在仍开着。
+///
+/// 连接时据此决定要不要注册反向转发、往服务器写带运行密钥的会话文件（`ssh/mod.rs`、`ssh/auth.rs`），
+/// 转发通道进来时也再看一次（[`serve_forwarded`]）。两半缺一不可：
+/// - 处理端不在：登记出去的端点后面没有人，agent 连上去只会撞静默断开；
+/// - 开关运行中被关掉：界面写着「关闭立即生效」，这之后新连的服务器不该再拿到密钥——否则用户
+///   日后重新打开开关（不必重启），那台服务器上能读到会话文件的人就能用这把密钥控制本机。
+pub(crate) fn mcp_remote_enabled() -> bool {
+    HUB.get().is_some() && crate::store::load_mcp_consent()
+}
+
+/// 远端会话的 MCP 连接：sshd 把服务器上代理对反向转发 socket 的连接变成本进程里的一个转发
+/// 通道，这里直接交给 [`handle_conn`]，`session_uid` 就是这个通道所属的会话（等价于代理
+/// 在那个会话的终端里启动——会话文件的登记保证了这一点）。
+///
+/// 远端此刻不接 MCP（见 [`mcp_remote_enabled`]）时直接丢掉通道，一个字节都不回。
+pub(crate) fn serve_forwarded<S>(stream: S, session_uid: u64)
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    if !mcp_remote_enabled() {
+        return;
+    }
+    if let Some(hub) = HUB.get() {
+        serve_forwarded_on(hub, stream, session_uid);
+    }
+}
+
+/// [`serve_forwarded`] 的正文，处理端由调用方给（测试里用自己造的）。握手名额已满时丢掉通道、
+/// 一个字节都不回（与本机 socket 那边「对未认证者零应答」一致），返回 `false`。
+fn serve_forwarded_on<S>(hub: &McpHub, stream: S, session_uid: u64) -> bool
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
+{
+    let Ok(permit) = Arc::clone(&hub.handshake_limit).try_acquire_owned() else {
+        return false;
+    };
+    let (r, w) = tokio::io::split(stream);
+    tokio::spawn(handle_conn(
+        r,
+        w,
+        ConnOrigin::Ssh(session_uid),
+        hub.tx.clone(),
+        hub.ctx.clone(),
+        permit,
+        Arc::clone(&hub.work_limit),
+    ));
+    true
+}
+
+/// 初始化 MCP 处理端；Unix 上另起本机 socket 监听，供「本机」终端里启动的代理连接。
+/// 启动时开关关着就什么都不做，`tx` 永远收不到数据，其余 App 代码照常消费这个通道。
+/// 没有运行密钥（熵源不可用）时照样初始化，见 [`HUB`]。
+///
+/// 远端会话不依赖这个 socket（见 [`serve_forwarded`]），所以 Windows 上虽然没有本机监听，
+/// 连到 Linux/macOS 服务器的终端照样能用 MCP；Windows 上只有「本机」终端没有 MCP。
 pub(super) fn spawn_mcp_listener(
     runtime: &Arc<tokio::runtime::Runtime>,
     ctx: egui::Context,
@@ -1062,6 +1132,21 @@ pub(super) fn spawn_mcp_listener(
     if !crate::store::load_mcp_consent() {
         return;
     }
+    let hub = HUB.get_or_init(|| McpHub {
+        tx,
+        ctx,
+        handshake_limit: Arc::new(tokio::sync::Semaphore::new(MAX_MCP_HANDSHAKES)),
+        work_limit: Arc::new(tokio::sync::Semaphore::new(MAX_MCP_CONNECTIONS)),
+    });
+    #[cfg(unix)]
+    spawn_local_listener(runtime, hub);
+    #[cfg(not(unix))]
+    let _ = (runtime, hub);
+}
+
+/// 本机终端会话用的 Unix socket 监听（见 [`spawn_mcp_listener`]）。
+#[cfg(unix)]
+fn spawn_local_listener(runtime: &Arc<tokio::runtime::Runtime>, hub: &'static McpHub) {
     let Some(sock_path) = crate::store::mcp_socket_path() else {
         return;
     };
@@ -1114,74 +1199,57 @@ pub(super) fn spawn_mcp_listener(
         }
         crate::store::set_mcp_listening(true);
         crate::store::set_mcp_starting(false);
-        // 这个 socket 会被反向转发到远端主机（见 src/ssh/mod.rs），意味着任何能连到那台
-        // 远端主机的人都摸得到它——不能像纯本地场景那样假设连接数天然很少。握手/认证
-        // 与长操作分两档信号量：上传卡住时仍要让新的握手进得来，否则整个 MCP 认证层
-        // 会被 32 个挂死的 copy_to_remote 堵死约 24h。
-        let handshake_limit = Arc::new(tokio::sync::Semaphore::new(MAX_MCP_HANDSHAKES));
-        let work_limit = Arc::new(tokio::sync::Semaphore::new(MAX_MCP_CONNECTIONS));
+        // 名额与远端转发通道共用（见 `McpHub`）：远端主机上任何能摸到反向转发 socket 的人都能
+        // 往这里灌连接，不能假设连接数天然很少。握手/认证与长操作分两档：上传卡住时仍要让新的
+        // 握手进得来，否则整个 MCP 认证层会被 32 个挂死的 copy_to_remote 堵死约 24h。
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 // 持续失败（如 fd 耗尽）时不退避会空转占满一个 worker
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
-            let Ok(permit) = Arc::clone(&handshake_limit).try_acquire_owned() else {
+            let Ok(permit) = Arc::clone(&hub.handshake_limit).try_acquire_owned() else {
                 // 半开连接已达上限：直接丢弃这个连接（不回应也不占用任务），
                 // 对端会看到连接被关闭，比无限堆积任务安全。
                 continue;
             };
-            tokio::spawn(handle_conn(
+            tokio::spawn(handle_unix_conn(
                 stream,
-                tx.clone(),
-                ctx.clone(),
+                hub.tx.clone(),
+                hub.ctx.clone(),
                 permit,
-                Arc::clone(&work_limit),
+                Arc::clone(&hub.work_limit),
             ));
         }
     });
 }
 
-#[cfg(not(unix))]
-pub(super) fn spawn_mcp_listener(
-    _runtime: &Arc<tokio::runtime::Runtime>,
-    _ctx: egui::Context,
-    _tx: mpsc::UnboundedSender<McpCall>,
-) {
-}
-
-/// 并发连接数上限（见 spawn_mcp_listener 里的工作信号量）。长操作（上传/命令）占这一档。
-#[cfg(unix)]
+/// 并发连接数上限（见 `McpHub::work_limit`）。长操作（上传/命令）占这一档。
 const MAX_MCP_CONNECTIONS: usize = 32;
 /// 认证阶段（读首行 + 握手）的并发上限。必须高于 `MAX_MCP_CONNECTIONS`，否则挂死的上传会把
 /// 发现层一起堵死。
-#[cfg(unix)]
 const MAX_MCP_HANDSHAKES: usize = 64;
 /// 首行请求的最大字节数：整条请求（含 write_file 的 content）作为一行 JSON 读入内存，故这个
 /// 上限同时是「单连接请求缓冲的峰值」。32 MiB 对 write_file 的文本/源码同步已绰绰有余（真正的
 /// 大文件/二进制走 copy_to_remote 的分块字节流，不塞进 JSON 行），又把「MAX_MCP_CONNECTIONS
 /// 条连接同时灌满大请求」的最坏并发内存从 256MiB×32≈8GiB 压到 32MiB×32≈1GiB；同时兜住「恶意/
-/// 异常连接持续灌数据不换行」。注意该 socket 可能经 SSH 反向转发暴露到远端主机，攻击面不止本机。
+/// 异常连接持续灌数据不换行」。注意远端会话的连接来自服务器上任何能摸到反向转发 socket 的进程，攻击面不止本机。
 ///
 /// ⚠ 它是靠 `AsyncReadExt::take` 实现的，而 `take` 套的是**整条连接**，不是"一行"。
 /// `copy_to_remote` 的文件字节紧跟在请求行之后走同一个 reader，所以上传路径**必须**在读完
 /// 请求行后把 `Take` 摘掉（见 `handle_conn` 里 `is_caller_upload` 那段），否则这个上限会连
 /// 文件流一起限死。别把那段"多余的"拆包代码优化掉。
-#[cfg(unix)]
 const MAX_MCP_LINE_BYTES: u64 = 32 * 1024 * 1024;
 /// 首行读取超时：连上但迟迟不发完整一行的连接（占位攻击/半开连接）不能无限占着任务和 fd。
-#[cfg(unix)]
 const FIRST_LINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 等 worker 给出下载传输判定（trailer）的上限。字节流都已经发完才轮到它，正常是立等可取；
 /// 这个超时只防「worker 卡死导致连接和信号量名额被永久占住」，不该在正常使用中被触发。
-#[cfg(unix)]
 const VERDICT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// 往连接上写一行 JSON 响应。失败一律忽略：对端已经走了的话，这里没有任何补救可做。
-#[cfg(unix)]
-async fn reply(
-    w: &mut tokio::net::unix::OwnedWriteHalf,
+async fn reply<W: tokio::io::AsyncWrite + Unpin>(
+    w: &mut W,
     id: u64,
     result: Result<McpReqResult, String>,
 ) {
@@ -1201,7 +1269,6 @@ async fn reply(
 /// 一个新 actor，就能绕过每 actor 上限，握手约 4096 次把别人闲置的凭据挤出去。这与「同一台 iShell
 /// 内的 agent 之间不互相隔离」是同一条已声明的边界；被挤掉的代理不会自动重握手——静默断开分不清
 /// 「没执行」还是「执行完才断」，重试可能让一条命令跑两遍，所以宁可报错让用户重开 agent。
-#[cfg(unix)]
 mod tickets {
     use std::collections::HashMap;
     use std::sync::Mutex;
@@ -1279,31 +1346,49 @@ mod tickets {
     }
 }
 
-/// 调用方上传字节流的包装：本身只是透传读取，被 drop 时顺带丢弃 `_drop_tx`，让持有对应
-/// `oneshot::Receiver` 的一方知道「再没有别的读取者了」（见 `handle_conn` 的排干逻辑）。
-#[cfg(unix)]
+/// 调用方上传字节流的包装：本身只是透传读取；被 drop 时把里面的读端交给 `back` 的接收方。
+/// 接收方由此知道「再没有别的读取者了」，并能接着把残留的字节排干（见 `handle_conn` 的排干逻辑）。
+///
+/// 读端是交还回来的，不是另开一个句柄：远端会话的连接是 SSH 通道，没有 fd 可以 dup。
 struct NotifyOnDrop<R> {
-    inner: R,
-    _drop_tx: oneshot::Sender<()>,
+    /// 只在 drop 时取走，之前一直是 `Some`。
+    inner: Option<R>,
+    back: Option<oneshot::Sender<R>>,
 }
 
-#[cfg(unix)]
+impl<R> Drop for NotifyOnDrop<R> {
+    fn drop(&mut self) {
+        if let (Some(inner), Some(back)) = (self.inner.take(), self.back.take()) {
+            let _ = back.send(inner);
+        }
+    }
+}
+
 impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for NotifyOnDrop<R> {
     fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &mut tokio::io::ReadBuf<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+        match self.inner.as_mut() {
+            Some(inner) => std::pin::Pin::new(inner).poll_read(cx, buf),
+            // 走不到：`inner` 只在 drop 时取走。真走到了按 EOF 处理。
+            None => std::task::Poll::Ready(Ok(())),
+        }
     }
 }
 
-/// 往连接上写一行 JSON。失败一律忽略：对端已经走了的话，这里没有任何补救可做。
-#[cfg(unix)]
-async fn write_json_line<T: serde::Serialize>(w: &mut tokio::net::unix::OwnedWriteHalf, v: &T) {
+/// 往连接上写一行 JSON 并 flush。失败一律忽略：对端已经走了的话，这里没有任何补救可做。
+async fn write_json_line<T, W>(w: &mut W, v: &T)
+where
+    T: serde::Serialize,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     if let Ok(mut json) = serde_json::to_string(v) {
         json.push('\n');
-        let _ = w.write_all(json.as_bytes()).await;
+        if w.write_all(json.as_bytes()).await.is_ok() {
+            let _ = w.flush().await;
+        }
     }
 }
 
@@ -1312,12 +1397,14 @@ async fn write_json_line<T: serde::Serialize>(w: &mut tokio::net::unix::OwnedWri
 /// **每一个失败分支都是 `return`，不回任何字节**：mac 不对、版本不对、第二行超时/不对、cmac
 /// 不对——对一个还没证明过自己的对端，连「你错在哪」都不能说。只有 cmac 验过之后（对方已经
 /// 证明持有本次运行密钥）才开口，用明确的文字报业务协议版本不拢这类可以帮到它的事。
-#[cfg(unix)]
-async fn handle_hello(
+async fn handle_hello<R, W>(
     first: serde_json::Value,
-    w: &mut tokio::net::unix::OwnedWriteHalf,
-    rd: &mut BufReader<tokio::io::Take<tokio::net::unix::OwnedReadHalf>>,
-) {
+    w: &mut W,
+    rd: &mut BufReader<tokio::io::Take<R>>,
+) where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     use crate::mcp_protocol as p;
     // 本次运行没有密钥（熵源不可用）= 不提供 MCP 控制，谁来都不应。
     let Some(key) = crate::store::mcp_run_key() else {
@@ -1418,11 +1505,18 @@ async fn handle_hello(
     .await;
 }
 
-/// 一条连接只处理一问一答：读一行 JSON 请求，转发进 mpsc，等 App 帧循环回填后写一行 JSON 响应。
-/// `handshake_permit` 覆盖读首行与握手；业务请求随后换成 `work_limit` 里的名额，
-/// 好让卡住的上传不堵住新的发现探测。
+/// 一条 MCP 连接从哪来，决定它属于哪个会话（`McpCall::parent_uid`）。
+enum ConnOrigin {
+    /// 远端会话的反向转发通道，会话就是这条 SSH 连接（见 [`serve_forwarded`]）。
+    Ssh(u64),
+    /// 本机 Unix socket：对端进程的 pid（取不到为 `None`），沿进程祖先找它属于哪个本机终端。
+    #[cfg(unix)]
+    Local(Option<u32>),
+}
+
+/// 本机 socket 上的一条连接：取到对端 pid 后交给 [`handle_conn`]。
 #[cfg(unix)]
-async fn handle_conn(
+async fn handle_unix_conn(
     stream: UnixStream,
     tx: mpsc::UnboundedSender<McpCall>,
     ctx: egui::Context,
@@ -1431,7 +1525,44 @@ async fn handle_conn(
 ) {
     // 对端 pid 必须在 split 之前取：两个半边是同一个 socket，但这里手里还有完整的 stream。
     let peer = crate::mcp_parent::peer_pid(stream.as_raw_fd());
-    let (r, mut w) = stream.into_split();
+    let (r, w) = stream.into_split();
+    handle_conn(r, w, ConnOrigin::Local(peer), tx, ctx, handshake_permit, work_limit).await;
+}
+
+/// 一条连接只处理一问一答：读一行 JSON 请求，转发进 mpsc，等 App 帧循环回填后写一行 JSON 响应。
+/// `handshake_permit` 覆盖读首行与握手；业务请求随后换成 `work_limit` 里的名额，
+/// 好让卡住的上传不堵住新的发现探测。
+///
+/// 处理完显式关掉写端：远端会话的连接是 SSH 通道，要靠这一下把 EOF 送到服务器上的代理那头。
+async fn handle_conn<R, W>(
+    r: R,
+    mut w: W,
+    origin: ConnOrigin,
+    tx: mpsc::UnboundedSender<McpCall>,
+    ctx: egui::Context,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
+    work_limit: Arc<tokio::sync::Semaphore>,
+) where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    serve_conn(r, &mut w, origin, tx, ctx, handshake_permit, work_limit).await;
+    let _ = w.shutdown().await;
+}
+
+/// [`handle_conn`] 的正文：每个分支直接 `return`，关写端由外层统一做。
+async fn serve_conn<R, W>(
+    r: R,
+    w: &mut W,
+    origin: ConnOrigin,
+    tx: mpsc::UnboundedSender<McpCall>,
+    ctx: egui::Context,
+    handshake_permit: tokio::sync::OwnedSemaphorePermit,
+    work_limit: Arc<tokio::sync::Semaphore>,
+) where
+    R: tokio::io::AsyncRead + Send + Unpin + 'static,
+    W: tokio::io::AsyncWrite + Unpin,
+{
     // `Take` 限的是整条连接的总字节数，也是后面那行真正的请求的上限（见 `MAX_MCP_LINE_BYTES`）；
     // 认证阶段那几行另有小得多的上限（`AUTH_LINE_MAX`），由 `read_line_bounded` 自己把关。
     let mut rd = BufReader::new(r.take(MAX_MCP_LINE_BYTES));
@@ -1443,7 +1574,7 @@ async fn handle_conn(
     // 第一行只肯缓冲 `AUTH_LINE_MAX`、只肯等 `AUTH_LINE_TIMEOUT`：认证之前对端是谁都有可能，
     // 不能让它用一行 32MB 的垃圾把整个进程的内存吃掉（或用沉默占着握手名额）。真正的请求在
     // 凭据核对通过之后才去读。
-    let Some(mut line) = tokio::time::timeout(
+    let Some(line) = tokio::time::timeout(
         crate::mcp_protocol::AUTH_LINE_TIMEOUT,
         crate::mcp_protocol::read_line_bounded(&mut rd, crate::mcp_protocol::AUTH_LINE_MAX),
     )
@@ -1452,32 +1583,16 @@ async fn handle_conn(
     .flatten() else {
         return;
     };
-    // SSH 桥（对端就是本进程）第一行是会话标记，吃掉再读真正的握手。其它对端的第一行
-    // 一律当协议行，哪怕长得像标记——本地代理伪造不了本进程的 pid。
-    let parent_uid = if peer == Some(std::process::id()) {
-        if let Some(uid) = crate::mcp_parent::parse_parent_preamble(&line) {
-            let Some(next) = tokio::time::timeout(
-                crate::mcp_protocol::AUTH_LINE_TIMEOUT,
-                crate::mcp_protocol::read_line_bounded(&mut rd, crate::mcp_protocol::AUTH_LINE_MAX),
-            )
-            .await
-            .ok()
-            .flatten() else {
-                return;
-            };
-            line = next;
-            Some(uid)
-        } else {
-            None
-        }
-    } else {
-        peer.and_then(crate::mcp_parent::parent_of_peer)
+    let parent_uid = match origin {
+        ConnOrigin::Ssh(uid) => Some(uid),
+        #[cfg(unix)]
+        ConnOrigin::Local(peer) => peer.and_then(crate::mcp_parent::parent_of_peer),
     };
     let Ok(first) = serde_json::from_str::<serde_json::Value>(&line) else {
         return;
     };
     if first.get("hello").is_some() {
-        handle_hello(first, &mut w, &mut rd).await;
+        handle_hello(first, w, &mut rd).await;
         return;
     }
     let Some(actor) = first
@@ -1496,7 +1611,7 @@ async fn handle_conn(
     let mut req: McpRequest = match serde_json::from_str(&line) {
         Ok(r) => r,
         Err(e) => {
-            reply(&mut w, 0, Err(format!("请求 JSON 解析失败：{e}"))).await;
+            reply(w, 0, Err(format!("请求 JSON 解析失败：{e}"))).await;
             return;
         }
     };
@@ -1504,11 +1619,26 @@ async fn handle_conn(
                 // 归属判定用的 actor 是 iShell 自己按凭据记下的，不是请求里自报的（线上根本没有这个字段）。
     req.actor = Some(actor);
     let id = req.id;
+    // `CopyToRemote` 的 `local_path` 指的是**本机**（iShell 所在电脑）上的文件，只给本机 API 用
+    // （它不走这里，见 `local_api`）。代理的 `copy_to_remote` 走的是 `CopyToRemoteFromCaller`，
+    // 文件在代理自己那台机器上；协议 v8 之前代理就已经不发 `CopyToRemote` 了。远端会话的连接来自
+    // 服务器上任何读得到会话文件的人，放行它就等于让那台服务器读走本机任意文件。
+    if matches!(req.kind, McpReqKind::CopyToRemote { .. }) {
+        reply(
+            w,
+            id,
+            Err("CopyToRemote 读的是 iShell 所在电脑上的文件，MCP 连接不允许使用；\
+                 copy_to_remote 工具传的是代理所在机器上的文件，请升级 ishell-mcp"
+                .into()),
+        )
+        .await;
+        return;
+    }
     // 业务请求换到工作信号量：握手已在上面 return，不再占握手名额。
     // 上传卡死时新的发现探测仍能进来。
     let Ok(_work) = work_limit.try_acquire_owned() else {
         reply(
-            &mut w,
+            w,
             id,
             Err("iShell MCP 并发已达上限，请稍后重试".into()),
         )
@@ -1540,21 +1670,12 @@ async fn handle_conn(
         let buffered_reader = lines.into_inner();
         let head = buffered_reader.buffer().to_vec();
         let rest = buffered_reader.into_inner().into_inner();
-        // dup 一份 socket 句柄，留给下面「报错后排干文件体」用（理由见该处注释）。tokio 的
-        // UnixStream 没有 try_clone，用 libc::dup 复制 fd 再包回——原句柄来自 tokio accept、
-        // 已是 non-blocking，dup 与它共享同一 open file description。失败不致命，只是不排干。
-        let drain_dup = unsafe {
-            let fd = libc::dup(rest.as_ref().as_raw_fd());
-            (fd >= 0)
-                .then(|| std::os::unix::net::UnixStream::from_raw_fd(fd))
-                .and_then(|std_stream| tokio::net::UnixStream::from_std(std_stream).ok())
-        };
-        // source 被释放（App 拒绝时随 McpCall 丢弃；worker 读完/失败后随上传函数返回丢弃）
-        // 的那一刻 `source_dropped` 就绪——排干必须等到这之后，见下方注释。
-        let (drop_tx, source_dropped) = oneshot::channel::<()>();
+        // source 被释放（App 拒绝时随 McpCall 丢弃；worker 读完/失败后随上传函数返回丢弃）的那一刻，
+        // 读端经 `source_back` 交还回来，下面「报错后排干文件体」就用它接着读（理由见该处注释）。
+        let (back_tx, source_back) = oneshot::channel();
         let source = NotifyOnDrop {
-            inner: tokio::io::AsyncReadExt::chain(std::io::Cursor::new(head), rest),
-            _drop_tx: drop_tx,
+            inner: Some(tokio::io::AsyncReadExt::chain(std::io::Cursor::new(head), rest)),
+            back: Some(back_tx),
         };
         let upload_source = Some(Box::new(source) as Box<dyn tokio::io::AsyncRead + Send + Unpin>);
         let (resp_tx, resp_rx) = oneshot::channel();
@@ -1577,10 +1698,7 @@ async fn handle_conn(
             result: Err("iShell 未能处理该请求（可能已关闭）".into()),
         });
         let is_err = resp.result.is_err();
-        if let Ok(mut json) = serde_json::to_string(&resp) {
-            json.push('\n');
-            let _ = w.write_all(json.as_bytes()).await;
-        }
+        write_json_line(w, &resp).await;
         // App 校验拒绝（会话不存在/路径非法/并发满/未授权）或传输中途失败时，调用方此刻
         // 可能还在推文件体。直接返回关连接的话，它后续的数据段撞上已关闭的 socket 会收到
         // RST，而它尚未读出的错误响应会被内核随 RST 从接收队列里丢弃——最终只报一句
@@ -1594,13 +1712,12 @@ async fn handle_conn(
         // 上传被搅黄）。source 释放 = 再没有别的读取者，排干才安全。整段共用一个兜底时限，
         // 等不到释放就放弃排干、退回旧行为。
         if is_err {
-            if let Some(mut dr) = drain_dup {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-                    let _ = source_dropped.await; // 发送端被丢弃即就绪（Err(Canceled)）
-                    let _ = tokio::io::copy(&mut dr, &mut tokio::io::sink()).await;
-                })
-                .await;
-            }
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                if let Ok(mut rest) = source_back.await {
+                    let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
+                }
+            })
+            .await;
         }
         return;
     }
@@ -1665,7 +1782,7 @@ async fn handle_conn(
                 // 对端找到，而裸字节流没有边界——中途失败少发一个字节，那行判定就会被当成
                 // 文件内容吞掉。收尾的 `0\n` 只表示字节到此为止，成不成功由后面那行判定说。
                 let mut reader = source.reader;
-                if crate::mcp_protocol::write_framed_stream(&mut reader, &mut w)
+                if crate::mcp_protocol::write_framed_stream(&mut reader, w)
                     .await
                     .is_err()
                 {
@@ -1688,17 +1805,10 @@ async fn handle_conn(
                             .to_string(),
                     ),
                 };
-                reply(&mut w, id, verdict).await;
+                reply(w, id, verdict).await;
             }
             Err(msg) => {
-                let resp = McpResponse {
-                    id,
-                    result: Err(msg),
-                };
-                if let Ok(mut json) = serde_json::to_string(&resp) {
-                    json.push('\n');
-                    let _ = w.write_all(json.as_bytes()).await;
-                }
+                reply(w, id, Err(msg)).await;
             }
         }
         return;
@@ -1739,10 +1849,7 @@ async fn handle_conn(
             return;
         }
     };
-    if let Ok(mut json) = serde_json::to_string(&resp) {
-        json.push('\n');
-        let _ = w.write_all(json.as_bytes()).await;
-    }
+    write_json_line(w, &resp).await;
 }
 
 impl App {
@@ -3963,10 +4070,12 @@ mod tests {
         assert_eq!(remote_parent("/bar.txt"), "/");
     }
 
-    // `Path::is_absolute()` 的判定标准随平台而变（Windows 下 "/tmp/x" 没有盘符前缀，
-    // 不算绝对路径）——这条 MCP 通道本身也只在 unix 上真正启用（见 spawn_mcp_listener
-    // 的 `#[cfg(unix)]` 版本），这几个用 POSIX 风格路径断言"应该合法"的用例只在 unix
-    // 上跑，避免在 Windows CI 上因为平台语义差异而不是真实回归失败。
+    // `validate_local_path` 校验的是 iShell 所在机器上的路径（只有本机 HTTP API 的
+    // `CopyToRemote` 会走到；MCP 连接上的 `CopyToRemote` 在 `serve_conn` 入口就被拒绝了），
+    // 按宿主平台的 `Path::is_absolute()` 判断本来就对：Windows 下 "/tmp/x" 没有盘符，确实
+    // 不是绝对路径。所以这几个用 POSIX 路径断言「应该合法」的用例只在 unix 上跑。远端路径走的是
+    // 与平台无关的 `validate_remote_path`（按字符串判断）；代理的 `copy_to_remote` 传的是代理
+    // 那台机器上的文件，由代理自己校验，GUI 不解析。
     #[test]
     #[cfg(unix)]
     fn local_path_must_be_absolute() {
@@ -4040,7 +4149,7 @@ mod auth_tests {
                     return;
                 };
                 let permit = hs.clone().acquire_owned().await.expect("permit");
-                tokio::spawn(handle_conn(
+                tokio::spawn(handle_unix_conn(
                     stream,
                     tx.clone(),
                     ctx.clone(),
@@ -4460,7 +4569,7 @@ mod upload_stream_tests {
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
             let permit = sem.acquire_owned().await.expect("permit");
             let work = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
-            handle_conn(stream, tx, ctx, permit, work).await;
+            handle_unix_conn(stream, tx, ctx, permit, work).await;
         });
         let s = UnixStream::connect(&path).await.expect("连接测试 socket");
         let _ = std::fs::remove_file(&path);
@@ -4589,7 +4698,7 @@ mod upload_stream_tests {
             let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
             let permit = sem.acquire_owned().await.expect("permit");
             let work = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
-            handle_conn(stream, tx, ctx, permit, work).await;
+            handle_unix_conn(stream, tx, ctx, permit, work).await;
         });
         let stream = UnixStream::connect(&path).await.expect("连接测试 socket");
         let _ = std::fs::remove_file(&path);
@@ -4642,5 +4751,173 @@ mod upload_stream_tests {
             .await
             .expect("写任务 panic")
             .expect("上传体应被对端读完，而不是写到一半被重置");
+    }
+}
+
+/// 远端会话那条路（[`serve_forwarded`] → [`handle_conn`]）在内存流上的行为。这也是 Windows 上
+/// 唯一的一条，所以不加 `cfg(unix)`：Windows 的测试编译同样要把它编进去。
+#[cfg(test)]
+mod forwarded_conn_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// 测试用的处理端：`handshakes` 是握手名额数（0 = 已满）。
+    fn test_hub(handshakes: usize) -> (McpHub, mpsc::UnboundedReceiver<McpCall>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let hub = McpHub {
+            tx,
+            ctx: egui::Context::default(),
+            handshake_limit: Arc::new(tokio::sync::Semaphore::new(handshakes)),
+            work_limit: Arc::new(tokio::sync::Semaphore::new(1)),
+        };
+        (hub, rx)
+    }
+
+    /// 经 [`serve_forwarded_on`] 起一条属于会话 `uid` 的转发连接，返回调用方那头与 `McpCall`
+    /// 的接收端。`buf` 是内存管道的容量，给小了可以模拟背压。
+    fn serve_forwarded_one(
+        uid: u64,
+        buf: usize,
+    ) -> (tokio::io::DuplexStream, mpsc::UnboundedReceiver<McpCall>) {
+        let (hub, rx) = test_hub(1);
+        let (caller, ours) = tokio::io::duplex(buf);
+        assert!(serve_forwarded_on(&hub, ours, uid), "有握手名额时应当接下");
+        (caller, rx)
+    }
+
+    /// 业务连接的前两行：iShell 签发的凭据 + 请求（握手本身另有测试）。
+    fn request_lines(actor: &str, id: u64, kind: McpReqKind) -> String {
+        let bearer = serde_json::to_string(&crate::mcp_protocol::BearerFrame {
+            bearer: tickets::issue(actor.into()).expect("签发凭据"),
+        })
+        .expect("序列化凭据");
+        let req = serde_json::to_string(&McpRequest {
+            id,
+            origin: None,
+            actor: None,
+            kind,
+        })
+        .expect("序列化请求");
+        format!("{bearer}\n{req}\n")
+    }
+
+    /// 读到 EOF，解析唯一的那行回应。读不到 EOF 说明连接没关，测试会在超时处失败。
+    async fn read_reply(r: tokio::io::ReadHalf<tokio::io::DuplexStream>) -> McpResponse {
+        let mut out = String::new();
+        let mut r = r;
+        tokio::time::timeout(Duration::from_secs(10), r.read_to_string(&mut out))
+            .await
+            .expect("回应之后连接应当关闭")
+            .expect("读回应");
+        serde_json::from_str(out.trim()).expect("回应是一行 JSON")
+    }
+
+    /// 转发通道上的请求归到它所属的会话、actor 取自凭据；回应送回去之后连接关闭。
+    #[tokio::test]
+    async fn forwarded_request_belongs_to_its_session_and_gets_its_reply() {
+        let (caller, mut rx) = serve_forwarded_one(42, 64 * 1024);
+        let (r, mut w) = tokio::io::split(caller);
+        w.write_all(request_lines("fwd-test", 5, McpReqKind::ListSessions).as_bytes())
+            .await
+            .expect("写请求");
+        let call = rx.recv().await.expect("请求应当转进来");
+        assert_eq!(call.parent_uid, Some(42));
+        assert_eq!(call.req.actor.as_deref(), Some("fwd-test"));
+        let _ = call.resp_tx.send(McpResponse {
+            id: 5,
+            result: Ok(McpReqResult::Sessions(Vec::new())),
+        });
+        let resp = read_reply(r).await;
+        assert_eq!(resp.id, 5);
+        assert!(matches!(resp.result, Ok(McpReqResult::Sessions(ref v)) if v.is_empty()));
+    }
+
+    /// 握手名额已满：直接丢掉通道，一个字节都不回，请求也到不了 App。
+    #[tokio::test]
+    async fn a_forwarded_channel_is_dropped_silently_when_handshake_slots_are_full() {
+        let (hub, mut rx) = test_hub(0);
+        let (mut caller, ours) = tokio::io::duplex(1024);
+        assert!(!serve_forwarded_on(&hub, ours, 3));
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), caller.read_to_end(&mut got))
+            .await
+            .expect("通道应当被关掉")
+            .expect("读");
+        assert!(got.is_empty(), "不该回任何字节：{got:?}");
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// MCP 连接上的 `CopyToRemote`（读 iShell 所在电脑上的文件）一律拒绝，请求不会到 App。
+    /// 反向对照：去掉入口那段检查，请求会被转进来，调用方等不到回应。
+    #[tokio::test]
+    async fn copy_to_remote_reading_this_computer_is_refused_over_mcp() {
+        let (caller, mut rx) = serve_forwarded_one(11, 64 * 1024);
+        let (r, mut w) = tokio::io::split(caller);
+        let kind = McpReqKind::CopyToRemote {
+            session_uid: 11,
+            local_path: "/etc/passwd".into(),
+            remote_path: "/tmp/whatever".into(),
+            timeout_ms: 1000,
+        };
+        w.write_all(request_lines("fwd-copy", 4, kind).as_bytes())
+            .await
+            .expect("写请求");
+        let resp = read_reply(r).await;
+        assert_eq!(resp.id, 4);
+        assert!(
+            matches!(resp.result, Err(ref e) if e.contains("CopyToRemote")),
+            "{:?}",
+            resp.result
+        );
+        assert!(rx.try_recv().is_err(), "请求不该转给 App");
+    }
+
+    /// 上传被拒（App 回了错误、丢掉了 source）时，残留的文件体要经交还回来的读端排干：调用方能把
+    /// 字节写完并读到那条错误，而不是写到一半撞上关闭。转发通道没有 fd 可以 dup，以前的排干办法
+    /// 在这里用不了。反向对照：去掉排干，调用方写到一半就因对端关闭而失败。
+    #[tokio::test]
+    async fn rejected_forwarded_upload_is_drained_and_the_error_survives() {
+        let size = 2 * 1024 * 1024;
+        let (caller, mut rx) = serve_forwarded_one(7, 16 * 1024);
+        let (r, mut w) = tokio::io::split(caller);
+        let kind = McpReqKind::CopyToRemoteFromCaller {
+            session_uid: 7,
+            remote_path: "/tmp/whatever".into(),
+            size: size as u64,
+            timeout_ms: 60_000,
+        };
+        w.write_all(request_lines("fwd-upload", 9, kind).as_bytes())
+            .await
+            .expect("写请求行");
+        // 文件体要和下面的处理并发写：管道只有 16KB，不排干就会一直卡在背压上。
+        let writer = tokio::spawn(async move {
+            let chunk = vec![0xCDu8; 64 * 1024];
+            let mut left = size;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                w.write_all(&chunk[..n]).await?;
+                left -= n;
+            }
+            w.shutdown().await
+        });
+        let McpCall {
+            resp_tx,
+            upload_source,
+            parent_uid,
+            ..
+        } = rx.recv().await.expect("请求应当转进来");
+        assert_eq!(parent_uid, Some(7));
+        let _ = resp_tx.send(McpResponse {
+            id: 9,
+            result: Err("会话不存在".into()),
+        });
+        drop(upload_source);
+        let written = tokio::time::timeout(Duration::from_secs(10), writer)
+            .await
+            .expect("文件体应当被排干，写端不该卡住")
+            .expect("写端任务");
+        assert!(written.is_ok(), "调用方写到一半撞上了关闭：{written:?}");
+        let resp = read_reply(r).await;
+        assert!(matches!(resp.result, Err(ref e) if e == "会话不存在"), "{:?}", resp.result);
     }
 }

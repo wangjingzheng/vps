@@ -171,23 +171,25 @@ pub fn view_context_menu(resp: &egui::Response) {
                     )
                     .on_hover_text(crate::i18n::tr(
                         "让 AI（Claude Code 等）驱动已打开的真实终端：跑命令、读输出、读写文件。\n\
-                         · 只监听本机 Unix socket（0600），不开任何网络端口\n\
-                         · 控制通道经 SSH 反向转发到所连服务器——只对信任的服务器开启\n\
+                         · 不开任何网络端口：连到服务器的终端经 SSH 反向转发——只对信任的服务器开启；\
+                         「本机」终端用本机 Unix socket（0600，Windows 上没有）\n\
                          · 多机共用一台 AI 服务器时：只有在你这台 iShell 的终端里启动的 AI 才连得上\
                          你的 iShell（连上时会给该终端的登录 shell 登记），别人的 AI 碰不到它\n\
-                         · 关闭后立刻拒绝新的 MCP 操作；若本次启动时开关已开（监听还在），\
-                         再打开即恢复，不必重启\n\
-                         · 若启动时开关是关的，打开后需要重启 iShell 才会开始监听",
+                         · 关闭后立刻拒绝新的 MCP 操作，此后新连的服务器也不再登记（重新打开后要\
+                         重连才能用）；若本次启动时开关已开，再打开即恢复，不必重启\n\
+                         · 若启动时开关是关的，打开后需要重启 iShell 才会生效",
                         "Let AI (Claude Code, …) drive open terminals: run commands, read output, \
                          read/write files.\n\
-                         · Local Unix socket only (mode 0600) — no network port is opened\n\
-                         · Channel is reverse-forwarded over SSH — enable only for servers you trust\n\
+                         · No network port is opened: terminals on a server go through an SSH \
+                         reverse forward — enable only for servers you trust; “local” terminals use \
+                         a local Unix socket (mode 0600; none on Windows)\n\
                          · Sharing one AI server: only an AI started inside one of YOUR iShell \
                          terminals can reach your iShell (it registers each terminal's login shell \
                          when it connects); anyone else's AI cannot touch it\n\
-                         · Turning off refuses new MCP ops immediately; if the switch was on at \
-                         startup (listener already running), turning it back on resumes without restart\n\
-                         · If it was off at startup, turning it on needs an iShell restart to listen",
+                         · Turning off refuses new MCP ops immediately and stops registering servers \
+                         you connect to afterwards (reconnect them after turning it back on); if the \
+                         switch was on at startup, turning it back on resumes without restart\n\
+                         · If it was off at startup, turning it on needs an iShell restart to take effect",
                     ))
                     .clicked()
                 {

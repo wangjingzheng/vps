@@ -4,6 +4,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- Windows 版 iShell 也能让服务器上的 AI 通过 MCP 控制终端了。以前 Windows 上整条 MCP 通道都没有（Linux 服务器上的代理只会报找不到 iShell），因为它是按「本机 Unix socket + SSH 反向转发」搭的。现在服务器上的代理连进来时，连接经 SSH 通道直接进到 iShell 进程里处理，不再绕本机 socket，Linux/macOS 版也改走这条路，行为不变。服务器上的代理照常从 release 里装（Windows 版没有内嵌代理，用不了「一键部署」），协议没变，已经装好的 v8 代理直接能用。Windows 的「本机」终端仍然没有 MCP。Windows 上只做了交叉编译检查，没有在真机上跑过。**升级的 Windows 用户注意**：「允许 AI 通过 MCP 控制终端」0.19 起默认开着，以前在 Windows 上不起作用，升级后开始生效——每连一台服务器，都会在服务器上注册反向转发、写入本次运行的密钥（`~/.ishell-mcp/`）。不需要的话在设置里关掉；运行中关掉后，之后新连的服务器不再登记。
+
+### Security
+
+- 经 MCP 连进来的请求不能再用 `CopyToRemote` 读取 iShell 所在电脑上的文件。这个请求只给本机 API 用，代理的 `copy_to_remote` 早就改走「文件在代理那台机器上」的路子；但旧版没有拦，服务器上能读到会话文件、拿到运行密钥的人，可以借它读走你电脑上的任意文件并传到服务器。
+
 ### Fixed
 
 - `ishell-mcp` 在 Gemini 的 agy 等按 MCP 2026-07-28 实现的客户端里用不了：这类客户端在 stdio 上先发 `server/discover` 探测，rmcp 2.x 在 `initialize` 之前收到它会**不回应、直接结束服务**，客户端只看到「连接已关闭」。现在 `initialize` 之前的请求由代理自己应答（`ping` 回空结果，其它请求回 JSON-RPC `-32601`；JSON 合法但形状不对、id 无效的回 `-32600`；通知、回应、空行和 JSON 语法错误的行丢掉、不回，带 UTF-8 BOM 的首行和非 UTF-8 的行都不会让代理退出），客户端按规范的向后兼容约定认出这是老协议服务器、改发 `initialize`；从合格的 `initialize` 起一切照旧交给 rmcp。rmcp 认不了的 `initialize`（id 为 `1.0`、缺 `"jsonrpc":"2.0"`、params 缺字段等）以前转过去会让代理退出，客户端收不到能对上 id 的回应；现在回 `-32600`/`-32602` 并写明哪个字段不对，然后继续等。直接发 `initialize` 的客户端（Claude Code、Codex 等）行为不变。**服务器上已部署的 `ishell-mcp` 需要重新部署才生效。**

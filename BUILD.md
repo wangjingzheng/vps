@@ -32,7 +32,7 @@ cargo build --release
   MCP 代理为 `ishell-mcp-linux-x86_64.tar.gz` / `ishell-mcp-linux-aarch64.tar.gz`
 - macOS：`ishell-macos-aarch64.app.zip` / `ishell-macos-x86_64.app.zip`，
   MCP 代理为 `ishell-mcp-macos-aarch64.zip` / `ishell-mcp-macos-x86_64.zip`
-- Windows：`ishell-windows-x86_64.zip`（内为 ishell.exe；MCP 代理无 Windows 版——它依赖 Unix socket）
+- Windows：`ishell-windows-x86_64.zip`（内为 ishell.exe；MCP 代理无 Windows 版——它依赖 Unix socket。Windows 版 iShell 连 Linux/macOS 服务器时，用的是装在服务器上的代理）
 
 产物在该次运行的 **Artifacts** 下载。
 

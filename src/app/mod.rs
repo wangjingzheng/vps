@@ -33,6 +33,7 @@ mod layout_body;
 mod layout_tabs;
 mod local_api;
 mod mcp_bridge;
+pub(crate) use mcp_bridge::{mcp_remote_enabled, serve_forwarded};
 mod pending;
 mod screenshot;
 mod session;

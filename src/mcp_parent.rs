@@ -4,8 +4,8 @@
 //! `actor`（哪个 AI 客户端），对不上标签。这里补的是进程内的对应关系：
 //!
 //! - 本机：接受连接时用 `SO_PEERCRED` 拿到 `ishell-mcp` 的 pid，再沿父进程找到已登记的 shell。
-//! - SSH：反向转发的桥跑在本进程里，连上来之前先写一行 `{"ishell_parent":<uid>}`。
-//!   只有对端 pid 是本进程时才认这一行，本地代理伪造不了。
+//! - SSH：反向转发过来的通道在本进程里直接交给 MCP 处理端，会话 uid 随通道一起传进去
+//!   （见 `app::mcp_bridge::serve_forwarded`），不经任何 socket，也就无从伪造。
 //!
 //! 会话文件格式和业务 JSON 都不变，旧版 `ishell-mcp` 照常能连。
 
@@ -128,22 +128,6 @@ pub fn peer_pid(fd: std::os::unix::io::RawFd) -> Option<u32> {
     }
 }
 
-/// SSH 桥在拷贝代理字节之前写的一行。不是业务协议的一部分：监听端只在对端是本进程时才读它。
-pub fn parent_preamble(session_uid: u64) -> String {
-    format!("{{\"ishell_parent\":{session_uid}}}\n")
-}
-
-/// 认 [`parent_preamble`] 那一行。多一个字段、别的 JSON、空 uid 都不认——避免把正常握手行吃掉。
-pub fn parse_parent_preamble(line: &str) -> Option<u64> {
-    let v: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-    let obj = v.as_object()?;
-    if obj.len() != 1 {
-        return None;
-    }
-    let uid = obj.get("ishell_parent")?.as_u64()?;
-    (uid > 0).then_some(uid)
-}
-
 /// 沿 `parent` 走到没有父会话的那个 uid。环和过深的链会停住，不会转圈。
 pub fn root_of(uid: u64, mut parent: impl FnMut(u64) -> Option<u64>) -> u64 {
     let mut current = uid;
@@ -164,17 +148,6 @@ pub fn root_of(uid: u64, mut parent: impl FnMut(u64) -> Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn preamble_is_one_field_and_rejects_hello() {
-        assert_eq!(parse_parent_preamble(&parent_preamble(42)), Some(42));
-        assert_eq!(parse_parent_preamble("{\"ishell_parent\":0}\n"), None);
-        assert_eq!(
-            parse_parent_preamble("{\"ishell_parent\":7,\"hello\":1}"),
-            None
-        );
-        assert_eq!(parse_parent_preamble("{\"hello\":{\"auth\":1}}"), None);
-    }
 
     #[test]
     fn unbind_of_old_generation_keeps_the_new_shell() {
