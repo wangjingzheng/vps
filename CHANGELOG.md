@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- `ishell-mcp` 在 Gemini 的 agy 等按 MCP 2026-07-28 实现的客户端里用不了：这类客户端在 stdio 上先发 `server/discover` 探测，rmcp 2.x 在 `initialize` 之前收到它会**不回应、直接结束服务**，客户端只看到「连接已关闭」。现在 `initialize` 之前的请求由代理自己应答（`ping` 回空结果，其它请求回 JSON-RPC `-32601`；JSON 合法但形状不对、id 无效的回 `-32600`；通知、回应、空行和 JSON 语法错误的行丢掉、不回，带 UTF-8 BOM 的首行和非 UTF-8 的行都不会让代理退出），客户端按规范的向后兼容约定认出这是老协议服务器、改发 `initialize`；从合格的 `initialize` 起一切照旧交给 rmcp。rmcp 认不了的 `initialize`（id 为 `1.0`、缺 `"jsonrpc":"2.0"`、params 缺字段等）以前转过去会让代理退出，客户端收不到能对上 id 的回应；现在回 `-32600`/`-32602` 并写明哪个字段不对，然后继续等。直接发 `initialize` 的客户端（Claude Code、Codex 等）行为不变。**服务器上已部署的 `ishell-mcp` 需要重新部署才生效。**
+
 ## [0.30.3] - 2026-11-10
 
 ### Added

@@ -461,10 +461,11 @@ async fn connect_with(
         let mut g = slot.lock().await;
         if g.is_none() {
             let granted = handshake(l).await?;
-            eprintln!(
+            // 不用 `eprintln!`：stderr 被关掉时它会 panic，这次工具调用就再也收不到回应。
+            log_stderr(&format!(
                 "ishell-mcp: 已连接 iShell（主机 {}，运行 {}）",
                 granted.peer.host, granted.peer.run
-            );
+            ));
             *g = Some(granted);
         }
         g.as_ref().map(|g| g.ticket.clone()).unwrap_or_default()
@@ -1459,8 +1460,229 @@ impl IshellMcp {
 )]
 impl ServerHandler for IshellMcp {}
 
+// ───────────────────────── stdio 前置把关：`initialize` 之前的消息 ─────────────────────────
+//
+// rmcp 2.x 在 `initialize` 之前只认 `ping`：收到别的请求时**一个字节都不回、直接结束服务**
+// （`ExpectedInitializeRequest`），代理进程随之退出。MCP 2026-07-28 起的现代客户端（Gemini 的
+// agy 等）在 stdio 上会先发 `server/discover` 探测；规范的向后兼容约定是：老服务器回一个对得上
+// id 的 JSON-RPC 错误，客户端据此认定对方是老协议，在同一条连接上改发 `initialize`。我们不回应
+// 就退出，客户端只能报「连接已关闭」。
+//
+// 所以在 stdio 和 rmcp 之间垫一层，`initialize` 之前由这里应答：
+// - `ping` 回空结果，其它请求回 `-32601`；
+// - JSON 合法但形状不对的回 `-32600`（与 rmcp 原来的做法一致）；id 无效的请求按 JSON-RPC 回 id
+//   为 null 的 `-32600`（rmcp 会把它当成通知、当场结束服务）；
+// - rmcp 认不成 `InitializeRequest` 的 `initialize` 回 `-32600`/`-32602`，并说明哪个字段不对；
+// - 通知、回应、空行和 JSON 语法错误的行丢掉。
+// 从合格的 `initialize` 那一行起原样转给 rmcp，之后不再插手。两边不会同时写 stdout：这里只在
+// 转出 `initialize` 之前写，rmcp 只在收到它之后写。
+
+/// `initialize` 之前收到的一行怎么处理。
+#[derive(Debug, PartialEq)]
+enum PreInit {
+    /// 交给 rmcp：rmcp 能认成 `InitializeRequest` 的 `initialize`。从这一行起其余输入原样转发。
+    Forward,
+    /// 我们自己回这一行（不经 rmcp），继续等 `initialize`。
+    Reply(String),
+    /// 空行（keep-alive 换行之类）：静默跳过。
+    Skip,
+    /// 丢掉、不回，在 stderr 记一笔原因（有条数上限，见 [`preinit_drop_note`]）。只用于不该回应的行：
+    /// 通知和回应（JSON-RPC 不许回应它们；rmcp 2.x 在 `initialize` 之前收到会直接结束服务，所以
+    /// 也不能转给它），以及 JSON 语法错误的行（没有 id 可对，rmcp 和其它官方 SDK 同样忽略，
+    /// 回了还可能和对方互相回错误、没完没了）。
+    Drop(&'static str),
+}
+
+/// 请求里的 `id` 成员。JSON-RPC 规定：没有这个成员的是通知；有、但不是字符串或数字的是坏请求，
+/// 回错误时 id 填 null。
+enum PreInitId<'a> {
+    Missing,
+    Valid(&'a serde_json::Value),
+    Invalid,
+}
+
+/// 一行的开头可能带 UTF-8 BOM（.NET 的 `Encoding.UTF8`、Python 的 `utf-8-sig` 写出来的流）。
+/// rmcp 解析每一行前都会去掉它，这里判类型时也得去掉，否则带 BOM 的 `initialize` 会被当成坏行。
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+fn classify_preinit(line: &[u8]) -> PreInit {
+    let body = line.strip_prefix(UTF8_BOM).unwrap_or(line);
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return PreInit::Skip;
+    }
+    // 按字节解析：不是合法 UTF-8 的行 serde_json 报的是语法错误，落到「解析不了」，不会让读循环退出。
+    let msg = match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(msg)) => msg,
+        // 合法 JSON 但不是单个对象（批量数组、裸值）：rmcp 原来回的就是 id 为 null 的 -32600。
+        Ok(_) => {
+            return preinit_error(
+                None,
+                -32600,
+                "Invalid Request: expected a single JSON-RPC object (batches are not supported)",
+            )
+        }
+        Err(_) => return PreInit::Drop("解析不了（不是 JSON 或不是 UTF-8）"),
+    };
+    let method = msg.get("method").and_then(|m| m.as_str());
+    let id = match msg.get("id") {
+        None => PreInitId::Missing,
+        Some(id) if id.is_string() || id.is_number() => PreInitId::Valid(id),
+        Some(_) => PreInitId::Invalid,
+    };
+    // 回应必须排在「id 无效」之前判：`{"id":null,"error":…}` 是合法的错误回应（对方认不出某个
+    // 请求的 id 时就这么回），再回它一个错误，两边都这么做就会没完没了。
+    if method.is_none() && (msg.contains_key("result") || msg.contains_key("error")) {
+        return PreInit::Drop("回应（带 result/error）");
+    }
+    match (method, id) {
+        (Some(_), PreInitId::Missing) => PreInit::Drop("通知（没有 id）"),
+        // 不是通知、又认不出 id：按 JSON-RPC 回 Invalid Request，id 填 null。
+        (_, PreInitId::Invalid) => {
+            preinit_error(None, -32600, "Invalid Request: id must be a string or a number")
+        }
+        (None, PreInitId::Missing) => {
+            preinit_error(None, -32600, "Invalid Request: missing method and id")
+        }
+        // 有 id 却没有字符串 method：回 Invalid Request，免得对方一直等这个 id。
+        (None, PreInitId::Valid(id)) => {
+            preinit_error(Some(id), -32600, "Invalid Request: missing method")
+        }
+        // 一经转发就不再把关，所以只放行 rmcp 能认成 `InitializeRequest` 的。直接拿 rmcp 的类型判，
+        // 判据和它的解析永远一致。不合格的若转过去，rmcp 都不回应：id 不合规（`1.0`、超出 i64）时
+        // 它当成通知、当场结束服务；params 不对时它的请求枚举会兜底成 `CustomRequest`，同样直接
+        // 结束服务；缺 `jsonrpc` 时它回一个 id 为 null 的错误、仍停在初始化之前，客户端下一条消息
+        // 就让它退出。所以这里拒掉、说清原因、继续把关。
+        (Some("initialize"), PreInitId::Valid(id)) => {
+            match serde_json::from_slice::<ClientJsonRpcMessage>(body) {
+                Ok(JsonRpcMessage::Request(req))
+                    if matches!(req.request, ClientRequest::InitializeRequest(_)) =>
+                {
+                    PreInit::Forward
+                }
+                _ => reject_initialize(&msg, id),
+            }
+        }
+        (Some("ping"), PreInitId::Valid(id)) => PreInit::Reply(
+            serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string(),
+        ),
+        (Some(method), PreInitId::Valid(id)) => preinit_error(
+            Some(id),
+            -32601,
+            &format!(
+                "Method not found: {method} (this server uses the initialize handshake; send initialize first)"
+            ),
+        ),
+    }
+}
+
+/// rmcp 认不成 `InitializeRequest` 的 `initialize`：依次查 `jsonrpc`、id、params，回出真正的原因，
+/// 让客户端作者一眼看到哪个字段不对。
+fn reject_initialize(msg: &serde_json::Map<String, serde_json::Value>, id: &serde_json::Value) -> PreInit {
+    if msg.get("jsonrpc").and_then(|v| v.as_str()) != Some("2.0") {
+        return preinit_error(Some(id), -32600, "Invalid Request: \"jsonrpc\" must be \"2.0\"");
+    }
+    // 和 rmcp 的 `NumberOrString` 一致：字符串，或 i64 范围内的整数。
+    if !(id.is_string() || id.as_i64().is_some()) {
+        return preinit_error(
+            Some(id),
+            -32600,
+            "Invalid Request: id must be a string or an integer within the i64 range",
+        );
+    }
+    let detail = match msg.get("params") {
+        None => "missing params".to_string(),
+        // MCP 的 params 只能是对象。数组单独说：serde 会按位置去套结构体，报的长度错误看不懂。
+        Some(params) if !params.is_object() => "params must be an object".to_string(),
+        Some(params) => match serde_json::from_value::<InitializeRequestParams>(params.clone()) {
+            Err(e) => e.to_string(),
+            // 三样单独看都对，整条却解析不了：说不出具体字段，只能笼统地拒。
+            Ok(_) => {
+                return preinit_error(Some(id), -32600, "Invalid Request: initialize could not be parsed")
+            }
+        },
+    };
+    preinit_error(Some(id), -32602, &format!("Invalid params: {detail}"))
+}
+
+/// 一条 JSON-RPC 错误回应；`id` 为 `None` 时按规范填 null（认不出对方的 id）。
+fn preinit_error(id: Option<&serde_json::Value>, code: i64, message: &str) -> PreInit {
+    PreInit::Reply(
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": message },
+        })
+        .to_string(),
+    )
+}
+
+/// `initialize` 之前丢掉的行，最多逐条记这么多。stderr 是管道、客户端未必读它：不设上限的话，
+/// 对方狂发通知能把管道写满，读循环就卡在写日志上。
+const PREINIT_DROP_LOG_LIMIT: usize = 8;
+
+/// 第 `n` 条（从 0 数）被丢掉的行要在 stderr 记什么；超过上限就不记了。
+fn preinit_drop_note(n: usize, why: &str) -> Option<String> {
+    match n.cmp(&PREINIT_DROP_LOG_LIMIT) {
+        std::cmp::Ordering::Less => Some(format!("ishell-mcp: 初始化之前收到的一行已忽略：{why}")),
+        std::cmp::Ordering::Equal => Some(format!(
+            "ishell-mcp: 初始化之前忽略的行已超过 {PREINIT_DROP_LOG_LIMIT} 条，之后不再记录"
+        )),
+        std::cmp::Ordering::Greater => None,
+    }
+}
+
+/// 往 stderr 写一行，写不出去就算了。不用 `eprintln!`：stderr 被对方关掉时它会 panic，把整个
+/// 代理带走。
+fn log_stderr(line: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "{line}");
+}
+
+/// 读 `input`，`initialize` 之前按 [`classify_preinit`] 自己应答（写到 `out`），从 `initialize`
+/// 起把输入原样转进 `to_rmcp`（原始字节，BOM 由 rmcp 自己去掉）。`input` 结束时 `to_rmcp` 随之
+/// 关闭，rmcp 看到的就是客户端断开。只有真正的 IO 错误才结束读循环。
+async fn preinit_gate<R, W>(input: R, mut out: W, mut to_rmcp: tokio::io::DuplexStream)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let mut input = BufReader::new(input);
+    let mut line = Vec::new();
+    let mut dropped = 0usize;
+    loop {
+        line.clear();
+        match input.read_until(b'\n', &mut line).await {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        match classify_preinit(&line) {
+            PreInit::Forward => {
+                if to_rmcp.write_all(&line).await.is_err() {
+                    return;
+                }
+                break;
+            }
+            PreInit::Reply(reply) => {
+                let sent = out.write_all(format!("{reply}\n").as_bytes()).await;
+                if sent.is_err() || out.flush().await.is_err() {
+                    return;
+                }
+            }
+            PreInit::Skip => {}
+            PreInit::Drop(why) => {
+                if let Some(note) = preinit_drop_note(dropped, why) {
+                    log_stderr(&note);
+                }
+                dropped = dropped.saturating_add(1);
+            }
+        }
+    }
+    // BufReader 里已经读进来、还没交出去的字节也在这里一并转走。
+    let _ = tokio::io::copy(&mut input, &mut to_rmcp).await;
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn main() {
     // `--version`：打印 crate 版本与 MCP 线协议版本。安装脚本与（后续）GUI 自动部署都靠它
     // 比对「已部署的代理」与「当前 iShell」是否配套——协议版本才是决定线格式兼容性的关键。
     if std::env::args()
@@ -1472,9 +1694,29 @@ async fn main() -> anyhow::Result<()> {
             env!("CARGO_PKG_VERSION"),
             mcp_protocol::MCP_PROTOCOL_VERSION
         );
-        return Ok(());
+        return;
     }
-    let service = IshellMcp::new().serve(rmcp::transport::stdio()).await?;
+    let code = match serve_stdio().await {
+        Ok(()) => 0,
+        Err(e) => {
+            log_stderr(&format!("Error: {e:?}"));
+            1
+        }
+    };
+    // 必须显式退出：`preinit_gate` 转发阶段一直挂着一个读 stdin 的阻塞调用，tokio 取消不了它，
+    // runtime 析构会等它返回——rmcp 出错（比如写 stdout 失败）、客户端却没关 stdin 时，进程就
+    // 一直不退出，客户端既收不到回应也看不到连接关闭。所以走到这里之前也不能 panic：上面若用
+    // `eprintln!`，stderr 被关掉时它一 panic 就跳过了这一行。
+    std::process::exit(code);
+}
+
+async fn serve_stdio() -> anyhow::Result<()> {
+    // 不直接用 `rmcp::transport::stdio()`：`initialize` 之前的消息先过 `preinit_gate`。
+    let (rmcp_in, gate_out) = tokio::io::duplex(64 * 1024);
+    tokio::spawn(preinit_gate(tokio::io::stdin(), tokio::io::stdout(), gate_out));
+    let service = IshellMcp::new()
+        .serve((rmcp_in, tokio::io::stdout()))
+        .await?;
     service.waiting().await?;
     Ok(())
 }
@@ -2041,5 +2283,235 @@ mod isolation_tests {
         assert!(connect_with(&bad, &g).await.is_ok());
         assert!(b.hits.load(Ordering::Relaxed) >= 1);
         assert_eq!(c.hits.load(Ordering::Relaxed), 0);
+    }
+
+}
+
+/// `initialize` 之前的把关（见 [`preinit_gate`]）。与平台无关，不放进只在 unix 上编的隔离测试里。
+#[cfg(test)]
+mod preinit_tests {
+    use super::{classify_preinit, preinit_drop_note, preinit_gate, PreInit, PREINIT_DROP_LOG_LIMIT};
+
+    fn reply_json(p: PreInit) -> serde_json::Value {
+        let PreInit::Reply(r) = p else {
+            panic!("应当回应，实际是 {p:?}");
+        };
+        serde_json::from_str(&r).unwrap()
+    }
+
+    #[test]
+    fn preinit_discover_gets_method_not_found_with_the_same_id() {
+        for id in [r#"1"#, r#""abc""#] {
+            let line = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"server/discover","params":{{}}}}"#);
+            let v = reply_json(classify_preinit(line.as_bytes()));
+            assert_eq!(v["id"], serde_json::from_str::<serde_json::Value>(id).unwrap());
+            assert_eq!(v["error"]["code"], -32601);
+            assert!(v.get("result").is_none());
+        }
+    }
+
+    /// 一条 rmcp 认得的完整 `initialize`，id 由调用方给。
+    fn full_init(id: &str) -> String {
+        format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"method":"initialize","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},"clientInfo":{{"name":"t","version":"0"}}}}}}"#
+        )
+    }
+
+    /// rmcp 认得成 `InitializeRequest` 的才转发：数字 id、字符串 id、i64 上限的整数 id 都行。
+    #[test]
+    fn preinit_initialize_is_forwarded_and_ping_answered() {
+        for id in ["2", r#""init-1""#, "9223372036854775807"] {
+            let init = full_init(id);
+            assert_eq!(classify_preinit(init.as_bytes()), PreInit::Forward, "{init}");
+        }
+        let v = reply_json(classify_preinit(br#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#));
+        assert_eq!((v["id"].clone(), v["result"].clone()), (serde_json::json!(7), serde_json::json!({})));
+    }
+
+    /// rmcp 解析不了的 `initialize`（id 带小数、超出 i64，缺 jsonrpc 或写错）不能转发——转过去
+    /// 把关就结束了，rmcp 却还停在初始化之前。回 -32600、原样带回 id，继续把关。
+    #[test]
+    fn preinit_initialize_rmcp_cannot_parse_is_rejected_not_forwarded() {
+        let params = r#""params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}"#;
+        for (head, id, why) in [
+            (r#""jsonrpc":"2.0","id":1.0"#, serde_json::json!(1.0), "i64"),
+            (r#""jsonrpc":"2.0","id":9223372036854775808"#, serde_json::json!(9223372036854775808u64), "i64"),
+            (r#""id":3"#, serde_json::json!(3), "jsonrpc"),
+            (r#""jsonrpc":"1.0","id":"a""#, serde_json::json!("a"), "jsonrpc"),
+        ] {
+            let line = format!(r#"{{{head},"method":"initialize",{params}}}"#);
+            let v = reply_json(classify_preinit(line.as_bytes()));
+            assert_eq!((v["id"].clone(), v["error"]["code"].clone()), (id, serde_json::json!(-32600)), "{line}");
+            assert!(v["error"]["message"].as_str().unwrap().contains(why), "{line} → {v}");
+        }
+    }
+
+    /// params 不对的 `initialize`：rmcp 会把它兜底成 `CustomRequest` 后直接结束服务，所以不转发，
+    /// 回 -32602，原样带回 id，并在文案里点出哪个字段不对。
+    #[test]
+    fn preinit_initialize_with_bad_params_gets_invalid_params() {
+        let head = r#""jsonrpc":"2.0","id":7,"method":"initialize""#;
+        let info = r#""clientInfo":{"name":"t","version":"0"}"#;
+        for (rest, why) in [
+            (String::new(), "missing params".to_string()),
+            (r#","params":{}"#.to_string(), "protocolVersion".to_string()),
+            (format!(r#","params":{{"protocolVersion":"2025-06-18",{info}}}"#), "capabilities".to_string()),
+            (
+                r#","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t"}}"#.to_string(),
+                "version".to_string(),
+            ),
+            (r#","params":[]"#.to_string(), "must be an object".to_string()),
+            (r#","params":"x""#.to_string(), "must be an object".to_string()),
+            (
+                format!(r#","params":{{"protocolVersion":"2025-06-18","capabilities":{{}},{info},"_meta":5}}"#),
+                "invalid type".to_string(),
+            ),
+        ] {
+            let line = format!("{{{head}{rest}}}");
+            let v = reply_json(classify_preinit(line.as_bytes()));
+            assert_eq!((v["id"].clone(), v["error"]["code"].clone()), (serde_json::json!(7), serde_json::json!(-32602)), "{line}");
+            assert!(v["error"]["message"].as_str().unwrap().contains(&why), "{line} → {v}");
+        }
+    }
+
+    /// id 存在但不是字符串或数字：不是通知，回 -32600，id 填 null。
+    #[test]
+    fn preinit_invalid_id_gets_invalid_request_with_null_id() {
+        for line in [
+            &br#"{"jsonrpc":"2.0","id":null,"method":"server/discover"}"#[..],
+            br#"{"jsonrpc":"2.0","id":true,"method":"initialize","params":{}}"#,
+            br#"{"jsonrpc":"2.0","id":{"a":1},"method":"ping"}"#,
+            br#"{"jsonrpc":"2.0","id":[1]}"#,
+        ] {
+            let v = reply_json(classify_preinit(line));
+            assert_eq!(v["error"]["code"], -32600, "{}", String::from_utf8_lossy(line));
+            assert!(v["id"].is_null(), "{}", String::from_utf8_lossy(line));
+        }
+    }
+
+    /// 合法 JSON 但形状不对（批量数组、裸值、既没有 method 也没有 id 的对象）：和 rmcp 原来一样，
+    /// 回 id 为 null 的 -32600。
+    #[test]
+    fn preinit_wrong_shape_json_gets_invalid_request_with_null_id() {
+        for line in [
+            &br#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#[..],
+            b"[]",
+            b"5",
+            br#""x""#,
+            b"null",
+            b"{}",
+            br#"{"jsonrpc":"2.0"}"#,
+            br#"{"jsonrpc":"2.0","method":5}"#,
+        ] {
+            let v = reply_json(classify_preinit(line));
+            assert_eq!(v["error"]["code"], -32600, "{}", String::from_utf8_lossy(line));
+            assert!(v["id"].is_null(), "{}", String::from_utf8_lossy(line));
+        }
+    }
+
+    /// 带 UTF-8 BOM 的首行照样认得出来（rmcp 自己也会去掉 BOM）。
+    #[test]
+    fn preinit_bom_prefixed_lines_are_recognised() {
+        let mut init = b"\xEF\xBB\xBF".to_vec();
+        init.extend_from_slice(full_init("1").as_bytes());
+        assert_eq!(classify_preinit(&init), PreInit::Forward);
+        let mut discover = b"\xEF\xBB\xBF".to_vec();
+        discover.extend_from_slice(br#"{"jsonrpc":"2.0","id":1,"method":"server/discover"}"#);
+        assert_eq!(reply_json(classify_preinit(&discover))["error"]["code"], -32601);
+    }
+
+    /// 有 id 却没有字符串 method：回 -32600，别让对方一直等这个 id。
+    #[test]
+    fn preinit_request_without_method_gets_invalid_request() {
+        for line in [&br#"{"jsonrpc":"2.0","id":1,"method":123}"#[..], br#"{"jsonrpc":"2.0","id":"x"}"#] {
+            let v = reply_json(classify_preinit(line));
+            assert_eq!(v["error"]["code"], -32600, "{}", String::from_utf8_lossy(line));
+        }
+    }
+
+    /// 空行静默跳过；通知、回应（包括 id 为 null 的错误回应）、JSON 语法错误（含非 UTF-8）丢掉，
+    /// 不回也不交给 rmcp。
+    #[test]
+    fn preinit_skips_blank_and_drops_the_rest() {
+        assert_eq!(classify_preinit(b"\n"), PreInit::Skip);
+        assert_eq!(classify_preinit(b"  \r\n"), PreInit::Skip);
+        for line in [
+            &br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#[..],
+            br#"{"jsonrpc":"2.0","id":5,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","id":5,"error":{"code":1,"message":"x"}}"#,
+            // 对方认不出 id 时回的错误：再回它一个错误就会互相回个没完。
+            br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"x"}}"#,
+            br#"{"jsonrpc":"2.0","id":true,"result":{}}"#,
+            br#"{"jsonrpc":"2.0","method":"initialize","params":{}}"#,
+            b"not json",
+            b"\xff\xfe{\"id\":1}",
+        ] {
+            assert!(
+                matches!(classify_preinit(line), PreInit::Drop(_)),
+                "{}",
+                String::from_utf8_lossy(line)
+            );
+        }
+    }
+
+    /// 丢弃日志逐条记到上限，到上限那条说一句「不再记录」，之后不再写。
+    #[test]
+    fn preinit_drop_log_is_capped() {
+        for n in 0..PREINIT_DROP_LOG_LIMIT {
+            assert!(preinit_drop_note(n, "x").is_some_and(|s| s.ends_with('x')), "第 {n} 条");
+        }
+        assert!(preinit_drop_note(PREINIT_DROP_LOG_LIMIT, "x").is_some_and(|s| s.contains("不再记录")));
+        assert_eq!(preinit_drop_note(PREINIT_DROP_LOG_LIMIT + 1, "x"), None);
+        assert_eq!(preinit_drop_note(usize::MAX, "x"), None);
+    }
+
+    /// 整条把关：discover 由我们回 `-32601`，id 不合规的 `initialize` 回 `-32600`、params 不对的
+    /// 回 `-32602`，都不转发；合格的 `initialize` 和它之后的一切原样到 rmcp 那头。中间夹的空行、
+    /// 非 UTF-8 行、通知、id 为 null 的错误回应都不回，也不会让读循环退出。
+    #[tokio::test]
+    async fn preinit_gate_answers_discover_then_hands_everything_from_initialize_to_rmcp() {
+        use tokio::io::AsyncReadExt;
+        let discover: &[u8] = br#"{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{}}"#;
+        let cancel: &[u8] = br#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#;
+        let bad_id_init = full_init("1.5");
+        let bad_params_init: &[u8] = br#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#;
+        let null_err: &[u8] = br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"x"}}"#;
+        let init = full_init("2");
+        let init: &[u8] = init.as_bytes();
+        let list: &[u8] = br#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":{}}"#;
+        let mut input = Vec::new();
+        for part in [
+            discover, b"\n", b"\n", b"\xff\xfe garbage\n", cancel, b"\n", bad_id_init.as_bytes(), b"\n",
+            bad_params_init, b"\n", null_err, b"\n", init, b"\n", list, b"\n",
+        ] {
+            input.extend_from_slice(part);
+        }
+        let mut out: Vec<u8> = Vec::new();
+        let (mut rmcp_side, gate_side) = tokio::io::duplex(1 << 16);
+        preinit_gate(&input[..], &mut out, gate_side).await;
+        let mut forwarded = Vec::new();
+        rmcp_side.read_to_end(&mut forwarded).await.unwrap();
+        let mut want = init.to_vec();
+        want.push(b'\n');
+        want.extend_from_slice(list);
+        want.push(b'\n');
+        assert_eq!(forwarded, want);
+        let out = String::from_utf8(out).unwrap();
+        let replies: Vec<(serde_json::Value, serde_json::Value)> = out
+            .lines()
+            .map(|l| {
+                let v: serde_json::Value = serde_json::from_str(l).unwrap();
+                (v["id"].clone(), v["error"]["code"].clone())
+            })
+            .collect();
+        assert_eq!(
+            replies,
+            [
+                (serde_json::json!(1), serde_json::json!(-32601)),
+                (serde_json::json!(1.5), serde_json::json!(-32600)),
+                (serde_json::json!(4), serde_json::json!(-32602)),
+            ],
+            "{out}"
+        );
     }
 }

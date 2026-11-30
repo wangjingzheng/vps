@@ -17,7 +17,7 @@ ttf-parser = "0.25"    # 解析 CJK 字体集合，挑出等宽（Mono）字面�
 # 原生文件选择器：按平台选择后端（见文件底部 target 段）
 
 # 异步运行时（SSH 后台线程）
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "fs"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync", "fs"] }
 
 # SSH 协议栈 + SFTP
 # 用 ring 加密后端替代默认的 aws-lc-rs，去掉 aws-lc-sys 的 C/cmake 依赖，跨平台编译更省事；
