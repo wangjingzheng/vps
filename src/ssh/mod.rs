@@ -10,6 +10,7 @@ mod mcp_deploy;
 mod mcp_session;
 mod sftp;
 pub mod sysinfo;
+mod tmux_probe;
 mod xfer;
 
 /// 「找一个本地不冲突的新名字」：下载的 Rename 冲突策略要用，本机会话的粘贴/拖拽

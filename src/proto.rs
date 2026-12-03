@@ -41,6 +41,17 @@ pub struct ConnectConfig {
     pub tmux_session: Option<String>,
 }
 
+/// 是否是 [`tmux_session_name`] 生成的名字：`ishell-` 后至少一个 `[A-Za-z0-9_-]`。
+/// 远端探测回来的名字要拼进 kill 命令，必须先过这道校验。
+pub fn is_ishell_tmux_name(s: &str) -> bool {
+    s.strip_prefix("ishell-").is_some_and(|rest| {
+        !rest.is_empty()
+            && rest
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    })
+}
+
 /// 持久会话的 tmux 会话名：`ishell-<连接名>-<序号>`。
 ///
 /// 连接名里 `[A-Za-z0-9_-]` 以外的连续字符折成一个 `_`、去掉首尾 `_`；折完为空（例如全中文）
@@ -653,6 +664,20 @@ pub struct SysInfo {
     pub gpus: Vec<GpuInfo>,
     /// 远端的 Claude Code 概况。None = 远端没有 `~/.claude/sessions`（没装 Claude），侧栏不显示该区域。
     pub claude: Option<ClaudeInfo>,
+    /// 远端 `tmux -L ishell` 上的持久会话（见 `ssh::tmux_probe`）。空 = 没有或没装 tmux，侧栏不显示该区域。
+    pub tmux: Vec<TmuxSessionInfo>,
+}
+
+/// 侧栏「tmux 会话」区域的一行。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TmuxSessionInfo {
+    pub name: String,
+    /// 当前连着这个会话的客户端数；0 = 闲置
+    pub attached: u32,
+    /// 最后活动时间（纪元秒）
+    pub activity: u64,
+    /// 当前窗格在运行的程序（如 `bash`、`claude`）
+    pub command: String,
 }
 
 /// 侧栏「Claude」区域的数据（见 `ssh::claude_probe`）。
@@ -794,7 +819,16 @@ mod conflict_policy_tests {
 
 #[cfg(test)]
 mod tmux_name_tests {
-    use super::tmux_session_name;
+    use super::{is_ishell_tmux_name, tmux_session_name};
+
+    #[test]
+    fn ishell_tmux_name_check() {
+        assert!(is_ishell_tmux_name("ishell-a-1"));
+        assert!(is_ishell_tmux_name("ishell-wjz_139_84_174_96-2"));
+        for bad in ["ishell-", "ishell-a'b", "foo-1", "", "ishell-a b", "ishell-a;rm"] {
+            assert!(!is_ishell_tmux_name(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn tmux_name_ascii() {

@@ -52,6 +52,8 @@ done
 } 2>/dev/null | head -c 65536
 echo
 fi
+echo '===TMUX==='
+command -v tmux >/dev/null 2>&1 && tmux -L ishell list-sessions -F '#{session_name}	#{session_attached}	#{session_activity}	#{pane_current_command}' 2>/dev/null
 echo '===END==='
 "#;
 
@@ -177,6 +179,10 @@ impl SysSampler {
         info.claude = sections
             .get("CLAUDE")
             .map(|s| super::claude_probe::parse_claude_section(s));
+        info.tmux = sections
+            .get("TMUX")
+            .map(|s| super::tmux_probe::parse_tmux_section(s))
+            .unwrap_or_default();
 
         self.prev_instant = Some(now);
         info
@@ -516,6 +522,27 @@ mod tests {
         let info = SysSampler::new().parse("===HOST===\nh\n===CLAUDE===\n===END===\n");
         let c = info.claude.expect("段存在即 Some");
         assert!(c.sessions.is_empty() && !c.installed);
+    }
+
+    #[test]
+    fn probe_cmd_has_tmux_section_before_end() {
+        let t = PROBE_CMD.find("===TMUX===").expect("tmux 段");
+        assert!(t < PROBE_CMD.find("===END===").unwrap());
+        assert!(PROBE_CMD.contains("tmux -L ishell list-sessions"));
+    }
+
+    #[test]
+    fn tmux_empty_without_section() {
+        let info = SysSampler::new().parse("===HOST===\nh\n===END===\n");
+        assert!(info.tmux.is_empty());
+    }
+
+    #[test]
+    fn tmux_parsed_from_section() {
+        let info = SysSampler::new()
+            .parse("===HOST===\nh\n===TMUX===\nishell-a-1\t0\t5\tbash\n===END===\n");
+        assert_eq!(info.tmux.len(), 1);
+        assert_eq!(info.tmux[0].name, "ishell-a-1");
     }
 
     #[test]
