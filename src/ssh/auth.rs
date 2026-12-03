@@ -1558,6 +1558,13 @@ pub(super) fn tmux_command(name: &str) -> String {
     )
 }
 
+/// 结束一个 iShell 持久会话。名字不是 [`crate::proto::is_ishell_tmux_name`] 认可的格式就返回
+/// None——侧栏里的名字来自远端输出，不能原样拼进命令。
+pub(super) fn tmux_kill_command(name: &str) -> Option<String> {
+    crate::proto::is_ishell_tmux_name(name)
+        .then(|| format!("tmux -L ishell kill-session -t '{name}'"))
+}
+
 /// `request_x11(want_reply=true)` 只是把请求送出去。sshd 接受与否要看随后的
 /// CHANNEL_SUCCESS / CHANNEL_FAILURE。
 const X11_REPLY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1850,7 +1857,21 @@ pub(super) async fn exec_with_stdin(
 
 #[cfg(test)]
 mod tmux_command_tests {
-    use super::tmux_command;
+    use super::{tmux_command, tmux_kill_command};
+
+    #[test]
+    fn kill_command_quotes_valid_name() {
+        assert_eq!(
+            tmux_kill_command("ishell-a-1").as_deref(),
+            Some("tmux -L ishell kill-session -t 'ishell-a-1'")
+        );
+    }
+
+    #[test]
+    fn kill_command_rejects_unsafe_name() {
+        assert_eq!(tmux_kill_command("ishell-a';reboot;'"), None);
+        assert_eq!(tmux_kill_command("other"), None);
+    }
 
     #[test]
     fn tmux_command_quotes_name_and_orders_options() {

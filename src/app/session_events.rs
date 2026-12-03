@@ -302,6 +302,22 @@ impl Session {
                     self.status = message.clone();
                     self.pending.warn.push(message);
                 }
+                WorkerEvent::TmuxKilled { name, ok, message } => {
+                    let short = name.strip_prefix("ishell-").unwrap_or(&name);
+                    if ok {
+                        self.status = match crate::i18n::current() {
+                            crate::i18n::Lang::Zh => format!("已结束 tmux 会话 {short}"),
+                            crate::i18n::Lang::En => format!("Ended tmux session {short}"),
+                        };
+                    } else {
+                        let m = match crate::i18n::current() {
+                            crate::i18n::Lang::Zh => format!("⚠ 结束 tmux 会话 {short} 失败：{message}"),
+                            crate::i18n::Lang::En => format!("⚠ Failed to end tmux session {short}: {message}"),
+                        };
+                        self.status = m.clone();
+                        self.pending.warn.push(m);
+                    }
+                }
                 WorkerEvent::McpAgentDeployed { ok, message } => {
                     if ok {
                         // message 是远端可执行文件的绝对路径。把注册命令**打进终端但不回车**
