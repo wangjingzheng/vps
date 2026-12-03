@@ -663,6 +663,17 @@ impl App {
         // 主动通知仍在等待的 AI 运行 / 文件操作，避免对端拿到模糊的“iShell 可能已关闭”并丢失已有输出。
         s.cancel_pending_ai_run("会话已关闭");
         s.cancel_pending_file_op();
+        if closing_leaves_tmux(s.cfg.tmux_session.is_some(), s.connected) {
+            // 会话已移除，它自己的 pending 跟着没了：直接弹 App 级 toast
+            self.toast = Some((
+                crate::i18n::tr(
+                    "tmux 会话已保留，可在侧栏「tmux 会话」中清理",
+                    "The tmux session was kept; you can end it from the sidebar's tmux sessions",
+                )
+                .into(),
+                self.ctx.input(|i| i.time),
+            ));
+        }
         let _ = s.cmd_tx.send(UiCommand::Disconnect);
         self.ai_notices.retain(|n| n.session_uid != uid);
         super::frame::os_notify_close(uid);
@@ -814,6 +825,28 @@ pub(super) fn session_close_needs_confirm(
     dirty_tabs: usize,
 ) -> bool {
     connected || ai_owned || dirty_tabs > 0
+}
+
+/// 关闭确认框的样式：`AskTmux` = 三按钮（结束 tmux 会话并关闭 / 保留会话 / 取消）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CloseKind {
+    Plain,
+    AskTmux,
+}
+
+/// `members` 是要关的每个窗口的 (是持久会话, 已连接)。只要有一个持久会话还连着——还能经它结束
+/// 远端 tmux——就问；都断着的结不掉，不问。网络断开不走关闭流程，不会到这里。
+pub(super) fn close_dialog_kind(members: &[(bool, bool)]) -> CloseKind {
+    if members.iter().any(|&(p, c)| p && c) {
+        CloseKind::AskTmux
+    } else {
+        CloseKind::Plain
+    }
+}
+
+/// 关一个已断线的持久会话窗口：远端 tmux 会话结不掉、会留着，关后提示去侧栏清理。
+pub(super) fn closing_leaves_tmux(persistent: bool, connected: bool) -> bool {
+    persistent && !connected
 }
 
 /// 跟随（tail -f）该不该发下一次读取请求。`since` = 距上次发请求的秒数。
@@ -1271,5 +1304,25 @@ mod landing_tests {
         // 父窗口已经不在：它自己占标签，邻近项就是它
         let after = [(1, None), (12, Some(99))];
         assert_eq!(landing_after_close(&after, 1, None), 1);
+    }
+}
+
+#[cfg(test)]
+mod tmux_close_tests {
+    use super::{close_dialog_kind, closing_leaves_tmux, CloseKind};
+
+    #[test]
+    fn asks_only_when_a_persistent_member_is_connected() {
+        assert_eq!(close_dialog_kind(&[(false, true)]), CloseKind::Plain);
+        assert_eq!(close_dialog_kind(&[(true, true)]), CloseKind::AskTmux);
+        assert_eq!(close_dialog_kind(&[(true, false)]), CloseKind::Plain);
+        assert_eq!(close_dialog_kind(&[(false, true), (true, true)]), CloseKind::AskTmux);
+    }
+
+    #[test]
+    fn disconnected_persistent_close_leaves_tmux() {
+        assert!(closing_leaves_tmux(true, false));
+        assert!(!closing_leaves_tmux(true, true));
+        assert!(!closing_leaves_tmux(false, false));
     }
 }

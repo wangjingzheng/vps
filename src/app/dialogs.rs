@@ -539,6 +539,9 @@ impl App {
                         if !self.sessions.is_empty() {
                             ui.label(match crate::i18n::current() { crate::i18n::Lang::Zh => format!("还有 {} 个会话处于连接中", self.sessions.len()), crate::i18n::Lang::En => format!("{} session(s) still connected", self.sessions.len()) });
                         }
+                        if self.sessions.iter().any(|s| s.cfg.tmux_session.is_some()) {
+                            ui.label(crate::i18n::tr("持久会话（tmux）将保留，下次连接自动接回", "Persistent (tmux) sessions are kept and reattached next time"));
+                        }
                         if dirty_tabs > 0 {
                             ui.label(RichText::new(match crate::i18n::current() { crate::i18n::Lang::Zh => format!("编辑器有 {dirty_tabs} 个文件未保存，退出将丢失修改"), crate::i18n::Lang::En => format!("{dirty_tabs} file(s) have unsaved changes; quitting discards them") }).color(Palette::DANGER));
                         }
