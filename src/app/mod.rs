@@ -41,6 +41,7 @@ mod screenshot;
 mod session;
 mod session_events;
 mod tab_color;
+mod tmux_kill;
 mod transfers;
 mod windows;
 pub(in crate::app) use mcp_bridge::{PendingAiFileOp, PendingAiRun};
@@ -100,6 +101,9 @@ pub struct App {
     /// 待确认关闭的**单个**窗口（标签菜单里点 AI 窗口的 ×）。与 `pending_close_tab` 不同，
     /// 它只关这一个，不带上同一标签里的其它窗口。同样记 uid。
     pending_close_one: Option<u64>,
+    /// 侧栏点了「结束」、等确认的 tmux 会话：(发起的会话 uid, 会话名, 是否有人连着)。
+    /// kill 经发起会话的连接执行，确认时该会话已关就作罢。
+    pending_tmux_kill: Option<(u64, String, bool)>,
     /// 已确认可以关闭
     allow_close: bool,
     /// 编辑器状态：放在 Arc<Mutex> 里，供 deferred viewport 回调（'static + Send + Sync，
@@ -265,6 +269,7 @@ impl App {
             show_close_confirm: false,
             pending_close_tab: None,
             pending_close_one: None,
+            pending_tmux_kill: None,
             allow_close: false,
             editor_state: Arc::new(Mutex::new(EditorState::default())),
             image: ImageView::default(),
@@ -508,6 +513,7 @@ impl App {
                             let s = &mut self.sessions[idx];
                             let mon = s.monitor_ok;
                             let mut claude_install = false;
+                            let mut tmux_kill: Option<(String, bool)> = None;
                             sidebar::show(
                                 ui,
                                 s.sysinfo.as_ref(),
@@ -520,7 +526,12 @@ impl App {
                                 // 本机 worker 不处理安装命令：本机标签只看不装
                                 !s.cfg.is_local(),
                                 &mut claude_install,
+                                s.cfg.tmux_session.as_deref(),
+                                &mut tmux_kill,
                             );
+                            if let Some((name, attached)) = tmux_kill {
+                                self.pending_tmux_kill = Some((s.uid, name, attached));
+                            }
                             if claude_install {
                                 let _ = s.cmd_tx.send(crate::proto::UiCommand::InstallClaudeMonitor);
                                 s.status = crate::i18n::tr(
@@ -686,6 +697,7 @@ impl App {
 
         // 关闭活动标签二次确认
         self.close_tab_dialog(&ctx);
+        self.tmux_kill_dialog(&ctx);
 
         // 粘贴确认（跨服务器：含「直传/中转」互斥选择）
         self.paste_confirm_dialog(&ctx);
