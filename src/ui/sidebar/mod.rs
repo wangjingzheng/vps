@@ -3,6 +3,7 @@
 mod claude;
 mod history;
 mod processes;
+mod tmux;
 mod widgets;
 
 use egui::{Rect, RichText, Vec2};
@@ -13,6 +14,7 @@ use crate::theme::Palette;
 use crate::ui::{fmt_kb, fmt_rate, net_sparkline};
 
 pub use history::NetHistory;
+pub use tmux::kill_confirm_text as tmux_kill_confirm_text;
 use processes::proc_table;
 use widgets::{disk_row, gpu_meter, kv, kv_copy, meter_row, pct, rate_chip, section};
 
@@ -29,6 +31,9 @@ pub fn show(
     // Claude 区域：能否一键安装监控（本机标签不能）；点了按钮置真
     claude_can_install: bool,
     claude_install_click: &mut bool,
+    // tmux 区域：本标签自己的会话名；点了某行的「结束」写入 (会话名, 是否有人连着)
+    tmux_own: Option<&str>,
+    tmux_kill_click: &mut Option<(String, bool)>,
 ) {
     use egui_phosphor::regular as icon;
     egui::ScrollArea::vertical()
@@ -119,6 +124,14 @@ pub fn show(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_or(0, |d| d.as_secs());
                 claude::claude_section(ui, c, now, claude_can_install, claude_install_click);
+            }
+
+            // —— tmux 持久会话（有才显示）：闲置多久、可结束 ——
+            if !info.tmux.is_empty() {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
+                tmux::tmux_section(ui, &info.tmux, tmux_own, now, tmux_kill_click);
             }
 
             // —— 进程（≤5，可按 CPU/内存 排序） ——
