@@ -350,6 +350,9 @@ pub enum UiCommand {
     /// 侧栏「启用 Claude 监控」：在这台服务器上装 statusline 脚本并登记进 `~/.claude/settings.json`
     /// （见 `ssh::claude_install`）。结果经 `WorkerEvent::ClaudeMonitorInstalled` 回报。
     InstallClaudeMonitor,
+    /// 结束远端一个 iShell 持久会话（`tmux -L ishell kill-session`）。worker 在命令循环里**内联**
+    /// 执行完才处理下一条命令，所以紧随其后的 `Disconnect` 一定在 kill 之后。结果经 `TmuxKilled` 回报。
+    KillTmuxSession { name: String },
 }
 
 /// `DownloadToMcp` 探测到非目录文件后，一次性交给 `mcp_bridge::handle_conn` 的「文件大小 +
@@ -499,6 +502,8 @@ pub enum WorkerEvent {
     McpAgentDeployed { ok: bool, message: String },
     /// `InstallClaudeMonitor` 的结果；`message` 是给用户看的说明。
     ClaudeMonitorInstalled { ok: bool, message: String },
+    /// `KillTmuxSession` 的结果；`message` 是给用户看的说明。
+    TmuxKilled { name: String, ok: bool, message: String },
     /// 打开时发现文件实际大小超限（列表里的旧大小已过时）：请 UI 弹「打开大文件」确认，可强制打开
     FileTooLarge { id: u64, path: String, size: u64 },
     /// 跟随读取返回：data 为新增原始字节（可能为空）；offset 为下次读取起点；

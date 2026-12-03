@@ -29,6 +29,9 @@ use tokio::sync::mpsc::UnboundedReceiver;
 use crate::proto::{ConnectConfig, UiCommand, WorkerEvent};
 use sysinfo::{SysSampler, PROBE_CMD};
 
+/// 结束 tmux 会话的最长等待：内联执行会挡住命令循环（包括随后的 Disconnect）。
+const TMUX_KILL_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(super) use auth::ClientHandler;
 use auth::{
     connect, exec_capture, DisconnectSlot, exec_status, exec_stream, open_sftp, open_shell,
@@ -851,6 +854,25 @@ pub async fn run(
                             let (ok, message) = claude_install::install(&h).await;
                             s.send(WorkerEvent::ClaudeMonitorInstalled { ok, message });
                         });
+                    }
+                    Some(UiCommand::KillTmuxSession { name }) => {
+                        // 不 spawn：关标签时 UI 紧接着发 Disconnect，循环收到它就退出、连接随之关闭，
+                        // spawn 出去的 kill 可能来不及执行。超时兜底，免得网络卡住时 Disconnect 被一直挡着。
+                        let (ok, message) = match auth::tmux_kill_command(&name) {
+                            None => (false, crate::i18n::tr("会话名不合法", "Invalid session name").to_string()),
+                            Some(cmd) => match tokio::time::timeout(
+                                TMUX_KILL_TIMEOUT,
+                                exec_status(&handle, &cmd),
+                            )
+                            .await
+                            {
+                                Ok(Ok((0, _))) => (true, String::new()),
+                                Ok(Ok((_, err))) => (false, err.trim().to_string()),
+                                Ok(Err(e)) => (false, e.to_string()),
+                                Err(_) => (false, crate::i18n::tr("超时", "timed out").to_string()),
+                            },
+                        };
+                        sink.send(WorkerEvent::TmuxKilled { name, ok, message });
                     }
                     Some(UiCommand::DeployMcpAgent) => {
                         let h = handle.clone();
