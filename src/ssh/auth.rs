@@ -1371,7 +1371,7 @@ pub(super) async fn open_shell(
 /// - `-A -D`：会话已存在就接入，并踢掉残留的旧客户端（断线留下的幽灵连接会把窗口尺寸卡住）。
 /// - 选项让它用起来像普通终端：不显示状态栏；`escape-time` 调小（默认 500ms 会让 claude 里的
 ///   Esc 明显迟钝）；关闭备用屏幕（`smcup@:rmcup@`），输出照常进 iShell 自己的滚动历史，
-///   鼠标滚动、选择复制不受影响；透传真彩色。
+///   鼠标滚动、选择复制不受影响；透传真彩色；放行内层程序的 OSC 52（claude 复制靠它）。
 /// - **顺序有讲究**：选项必须在 `new-session` 之前设（先 `start-server`）。tmux 3.7b 实测：
 ///   先 `new-session` 再 `set terminal-overrides`，首个接入的客户端仍会进备用屏幕。
 ///
@@ -1388,6 +1388,10 @@ pub(super) fn tmux_command(name: &str) -> String {
         r"set -sg escape-time 10",
         r"set -ga terminal-overrides ',*:smcup@:rmcup@'",
         r"set -ga terminal-features ',*:RGB'",
+        // claude 在 tmux 里接管鼠标拖选后用 OSC 52 复制；tmux 默认只自己写剪贴板、吞掉内层
+        // 程序的 OSC 52。`on` 放行，`clipboard` 告诉 tmux 外层（iShell）认 OSC 52。
+        r"set -s set-clipboard on",
+        r"set -ga terminal-features ',*:clipboard'",
         &format!("new-session -A -D -s '{name}'"),
     ]
     .join(r" \; ");
@@ -1694,6 +1698,17 @@ mod tmux_command_tests {
         let new = c.find("new-session").unwrap();
         assert!(opt < new, "{c}");
         assert!(c.contains("status off") && c.contains("escape-time 10"), "{c}");
+    }
+
+    /// tmux 即使 `mouse off` 也会把内层程序的鼠标上报透传给 iShell，claude 便接管拖选并用
+    /// OSC 52 写剪贴板；而 tmux 默认 `set-clipboard external` 会吞掉内层的 OSC 52——
+    /// 结果持久会话里的 claude「选得中、复制不了」。必须显式放行。
+    #[test]
+    fn tmux_command_forwards_osc52_clipboard() {
+        let c = tmux_command("ishell-a-1");
+        let clip = c.find("set -s set-clipboard on").expect("放行 OSC 52");
+        assert!(c.contains(",*:clipboard"), "{c}");
+        assert!(clip < c.find("new-session").unwrap(), "{c}");
     }
 
     #[test]
