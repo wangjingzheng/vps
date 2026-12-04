@@ -36,5 +36,6 @@ pub use settings::{
     save_editor_font, save_file_cols, save_force_x11, save_ime_follow_caret, save_lang,
     save_mcp_consent, save_osc52_allow, save_osc7_consent, save_term_font, save_term_theme, save_zoom,
     take_setting_write_errors, AiNotifyMode,
+    load_files_collapsed, save_files_collapsed, load_sidebar_folds, save_sidebar_folds,
 };
 pub use snippets::{load_snippets, save_snippets, Snippet};

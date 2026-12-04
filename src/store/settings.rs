@@ -677,3 +677,83 @@ pub fn save_cursor_line(key: &str, line: usize) {
         write_setting(p, s);
     }
 }
+
+/// 「1」为真，其余（含空、缺失）为假。
+fn parse_flag(s: &str) -> bool {
+    s.trim() == "1"
+}
+
+fn files_collapsed_path() -> Option<PathBuf> {
+    Some(config_dir()?.join("files_collapsed"))
+}
+
+/// 文件栏是否收起（记住用户上次的选择；默认展开）。
+pub fn load_files_collapsed() -> bool {
+    files_collapsed_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .is_some_and(|s| parse_flag(&s))
+}
+
+pub fn save_files_collapsed(on: bool) {
+    if let Some(p) = files_collapsed_path() {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        write_setting(p, if on { "1" } else { "0" });
+    }
+}
+
+/// 侧栏收起的模块键（逗号分隔；空白与空项忽略）。
+fn parse_folds(s: &str) -> std::collections::BTreeSet<String> {
+    s.split([',', '\n'])
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn format_folds(set: &std::collections::BTreeSet<String>) -> String {
+    set.iter().map(String::as_str).collect::<Vec<_>>().join(",")
+}
+
+fn sidebar_folds_path() -> Option<PathBuf> {
+    Some(config_dir()?.join("sidebar_folds"))
+}
+
+/// 侧栏里被用户收起的模块（所有主机共用一份）。
+pub fn load_sidebar_folds() -> std::collections::BTreeSet<String> {
+    sidebar_folds_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .map(|s| parse_folds(&s))
+        .unwrap_or_default()
+}
+
+pub fn save_sidebar_folds(set: &std::collections::BTreeSet<String>) {
+    if let Some(p) = sidebar_folds_path() {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
+        write_setting(p, format_folds(set));
+    }
+}
+
+#[cfg(test)]
+mod view_fold_tests {
+    use super::{format_folds, parse_folds, parse_flag};
+
+    #[test]
+    fn flag_parses_only_one_as_true() {
+        assert!(parse_flag("1\n"));
+        assert!(!parse_flag("0"));
+        assert!(!parse_flag(""));
+        assert!(!parse_flag("yes"));
+    }
+
+    #[test]
+    fn folds_round_trip_sorted_and_deduped() {
+        let s = parse_folds("tmux, host\n\nclaude,host");
+        assert_eq!(s.iter().map(String::as_str).collect::<Vec<_>>(), ["claude", "host", "tmux"]);
+        assert_eq!(format_folds(&s), "claude,host,tmux");
+        assert!(parse_folds("").is_empty());
+    }
+}

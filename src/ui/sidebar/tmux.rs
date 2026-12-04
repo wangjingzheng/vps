@@ -18,7 +18,9 @@ pub fn tmux_section(
     kill_click: &mut Option<(String, bool)>,
 ) {
     use egui_phosphor::regular as icon;
-    section(ui, icon::STACK, tr("tmux 会话", "tmux sessions"));
+    if !section(ui, "tmux", icon::STACK, tr("tmux 会话", "tmux sessions")) {
+        return;
+    }
     for s in sessions {
         let is_own = own == Some(s.name.as_str());
         ui.horizontal(|ui| {
@@ -50,7 +52,7 @@ pub fn tmux_section(
             });
         });
     }
-    ui.add_space(6.0);
+    ui.add_space(2.0);
 }
 
 /// 「使用中」或「闲置 N 分钟/小时/天」。远端时钟比本机快时按 0 算。

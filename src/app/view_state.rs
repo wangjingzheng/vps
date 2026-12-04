@@ -1,4 +1,4 @@
-//! 全局界面状态（原子量支持的进程级开关）：缩放、侧栏/文件区折叠、关于窗、OSC7 同意。
+//! 全局界面状态（原子量支持的进程级开关）：缩放、侧栏/文件区折叠（文件区持久化）、关于窗、OSC7 同意。
 
 /// 是否已同意「向 shell 注入 OSC 7 上报工作目录」。同意一次后持久化，后续静默注入。
 /// 用全局原子（启动时从 store 载入），便于 Session 的连接回调直接读取。
@@ -106,6 +106,8 @@ pub(crate) fn files_collapsed() -> bool {
 
 pub(crate) fn set_files_collapsed(v: bool) {
     FILES_COLLAPSED.store(v, std::sync::atomic::Ordering::Relaxed);
+    // 记住选择：小屏用户收起后，下次启动 / 连接不再默认弹出
+    crate::store::save_files_collapsed(v);
 }
 
 pub(crate) fn ui_zoom() -> f32 {
@@ -138,6 +140,10 @@ pub(crate) fn init_view_state() {
     );
     OSC52_ALLOW.store(
         crate::store::load_osc52_allow(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    FILES_COLLAPSED.store(
+        crate::store::load_files_collapsed(),
         std::sync::atomic::Ordering::Relaxed,
     );
 }

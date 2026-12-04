@@ -37,13 +37,13 @@ pub fn show(
 ) {
     use egui_phosphor::regular as icon;
     egui::ScrollArea::vertical()
-        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         // 仅用滚轮滚动：禁用「拖拽滚动」，否则内容溢出（窗口缩小）时滚动区会抢走
         // 背景层的右键按下事件，导致右键菜单时灵时不灵。
         .scroll_source(egui::scroll_area::ScrollSource::MOUSE_WHEEL)
         .show(ui, |ui| {
-            // 适度行距（与快速连接列表一致的舒展感）
-            ui.spacing_mut().item_spacing.y = 3.5;
+            // 紧凑行距：侧栏常在小屏上用，空间比舒展感要紧
+            ui.spacing_mut().item_spacing.y = 2.0;
             if monitor_ok == Some(false) {
                 crate::ui::empty_state(
                     ui,
@@ -67,16 +67,18 @@ pub fn show(
             };
 
             // —— 主机概览 ——
-            section(ui, icon::DESKTOP, tr("主机信息", "Host"));
-            kv(ui, tr("主机名", "Name"), &info.hostname);
-            if !info.ip.is_empty() {
-                kv_copy(ui, "IP", &info.ip);
+            // 收起只藏主机名/IP 等文字行；下面 CPU/内存条没有自己的标题，始终显示
+            if section(ui, "host", icon::DESKTOP, tr("主机信息", "Host")) {
+                kv(ui, tr("主机名", "Name"), &info.hostname);
+                if !info.ip.is_empty() {
+                    kv_copy(ui, "IP", &info.ip);
+                }
+                if !info.os.is_empty() {
+                    kv(ui, tr("系统", "OS"), &info.os);
+                }
+                kv(ui, tr("运行", "Up"), &info.uptime);
+                ui.add_space(3.0);
             }
-            if !info.os.is_empty() {
-                kv(ui, tr("系统", "OS"), &info.os);
-            }
-            kv(ui, tr("运行", "Up"), &info.uptime);
-            ui.add_space(6.0);
 
             // —— CPU / 内存 / 交换：单行对齐，无小标题 ——
             // 百分比按 3 位补齐：等宽字体下数值跳动不引起宽度抖动
@@ -116,7 +118,7 @@ pub fn show(
                         .or(Some(resp.rect.left_bottom()));
                 }
             }
-            ui.add_space(6.0);
+            ui.add_space(2.0);
 
             // —— Claude（远端装了 Claude Code 才显示）：额度 + 各会话模型/effort ——
             if let Some(c) = &info.claude {
@@ -135,83 +137,87 @@ pub fn show(
             }
 
             // —— 进程（≤5，可按 CPU/内存 排序） ——
-            section(ui, icon::LIST_BULLETS, tr("进程 Top", "Processes"));
-            proc_table(ui, info, sort_mem, proc_click);
-            ui.add_space(6.0);
+            if section(ui, "procs", icon::LIST_BULLETS, tr("进程 Top", "Processes")) {
+                proc_table(ui, info, sort_mem, proc_click);
+                ui.add_space(2.0);
+            }
 
             // —— 网络（可选网卡，显示实时上下行） ——
-            section(ui, icon::WIFI_HIGH, tr("网络", "Network"));
-            let prev_nic = selected_nic.clone();
             // 若曾选中的网卡已从远端消失（如容器/VPN 网卡下线），自动回退到「全部」
             if !selected_nic.is_empty() && !info.nets.iter().any(|n| &n.name == selected_nic) {
                 selected_nic.clear();
             }
-            // 网卡选择（单独一行，右对齐；压缩内边距，视觉更轻盈）
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new(tr("网卡", "NIC"))
-                        .color(Palette::TEXT_DIM)
-                        .size(12.0),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
-                    let cur = if selected_nic.is_empty() {
-                        tr("全部", "All").to_string()
-                    } else {
-                        selected_nic.clone()
-                    };
-                    egui::ComboBox::from_id_salt("nic_sel")
-                        .selected_text(RichText::new(cur).size(12.0))
-                        .width(110.0)
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(selected_nic, String::new(), tr("全部", "All"));
-                            for n in &info.nets {
-                                ui.selectable_value(selected_nic, n.name.clone(), &n.name);
-                            }
-                        });
+            if section(ui, "net", icon::WIFI_HIGH, tr("网络", "Network")) {
+                let prev_nic = selected_nic.clone();
+                // 网卡选择（单独一行，右对齐；压缩内边距，视觉更轻盈）
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(tr("网卡", "NIC"))
+                            .color(Palette::TEXT_DIM)
+                            .size(12.0),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+                        let cur = if selected_nic.is_empty() {
+                            tr("全部", "All").to_string()
+                        } else {
+                            selected_nic.clone()
+                        };
+                        egui::ComboBox::from_id_salt("nic_sel")
+                            .selected_text(RichText::new(cur).size(12.0))
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(selected_nic, String::new(), tr("全部", "All"));
+                                for n in &info.nets {
+                                    ui.selectable_value(selected_nic, n.name.clone(), &n.name);
+                                }
+                            });
+                    });
                 });
-            });
-            if *selected_nic != prev_nic {
-                hist.clear();
-            }
-            // 选中网卡的速率（空=全部之和）
-            let (rx, tx) = if selected_nic.is_empty() {
-                (info.net_rx_bps, info.net_tx_bps)
-            } else {
-                info.nets
-                    .iter()
-                    .find(|n| &n.name == selected_nic)
-                    .map(|n| (n.rx_bps, n.tx_bps))
-                    .unwrap_or((info.net_rx_bps, info.net_tx_bps))
-            };
-            // 上下行速率：左右两枚等宽小卡，与折线图同风格；图标色即曲线颜色（兼作图例）
-            {
-                let (row, _) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 22.0),
-                    egui::Sense::hover(),
+                if *selected_nic != prev_nic {
+                    hist.clear();
+                }
+                // 选中网卡的速率（空=全部之和）
+                let (rx, tx) = if selected_nic.is_empty() {
+                    (info.net_rx_bps, info.net_tx_bps)
+                } else {
+                    info.nets
+                        .iter()
+                        .find(|n| &n.name == selected_nic)
+                        .map(|n| (n.rx_bps, n.tx_bps))
+                        .unwrap_or((info.net_rx_bps, info.net_tx_bps))
+                };
+                // 上下行速率：左右两枚等宽小卡，与折线图同风格；图标色即曲线颜色（兼作图例）
+                {
+                    let (row, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width(), 22.0),
+                        egui::Sense::hover(),
+                    );
+                    let p = ui.painter_at(row);
+                    let gap = 4.0;
+                    let half = (row.width() - gap) / 2.0;
+                    let left = Rect::from_min_size(row.min, Vec2::new(half, row.height()));
+                    let right = Rect::from_min_size(
+                        egui::pos2(row.min.x + half + gap, row.top()),
+                        Vec2::new(half, row.height()),
+                    );
+                    rate_chip(&p, left, icon::ARROW_DOWN, Palette::NET_DOWN, &fmt_rate(rx));
+                    rate_chip(&p, right, icon::ARROW_UP, Palette::NET_UP, &fmt_rate(tx));
+                }
+                net_sparkline(
+                    ui,
+                    &hist.down_slice(),
+                    &hist.up_slice(),
+                    76.0,
+                    NetHistory::CAP,
                 );
-                let p = ui.painter_at(row);
-                let gap = 4.0;
-                let half = (row.width() - gap) / 2.0;
-                let left = Rect::from_min_size(row.min, Vec2::new(half, row.height()));
-                let right = Rect::from_min_size(
-                    egui::pos2(row.min.x + half + gap, row.top()),
-                    Vec2::new(half, row.height()),
-                );
-                rate_chip(&p, left, icon::ARROW_DOWN, Palette::NET_DOWN, &fmt_rate(rx));
-                rate_chip(&p, right, icon::ARROW_UP, Palette::NET_UP, &fmt_rate(tx));
+                ui.add_space(2.0);
             }
-            net_sparkline(
-                ui,
-                &hist.down_slice(),
-                &hist.up_slice(),
-                76.0,
-                NetHistory::CAP,
-            );
-            ui.add_space(6.0);
 
             // —— 磁盘：每行一张轻卡片 ——
-            section(ui, icon::HARD_DRIVES, tr("磁盘", "Disk"));
+            if !section(ui, "disk", icon::HARD_DRIVES, tr("磁盘", "Disk")) {
+                return;
+            }
             // 显示 df 的真实可用空间（已扣除 root 预留块），而非 total-used。
             // 「可用/总量」按本机磁盘的最大字符宽补齐（等宽字体）：各行的 "/" 与数值右缘
             // 上下对齐，列宽随实际数据自适应，不为极端长度付出固定大留白。
