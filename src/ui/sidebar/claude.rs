@@ -17,7 +17,9 @@ pub fn claude_section(
     install_click: &mut bool,
 ) {
     use egui_phosphor::regular as icon;
-    section(ui, icon::SPARKLE, "Claude");
+    if !section(ui, "claude", icon::SPARKLE, "Claude") {
+        return;
+    }
 
     if !info.installed {
         if can_install {
@@ -71,7 +73,7 @@ pub fn claude_section(
             });
         });
     }
-    ui.add_space(6.0);
+    ui.add_space(2.0);
 }
 
 fn limit_row(ui: &mut egui::Ui, label: &str, w: Option<&ClaudeWindow>, now: u64) {

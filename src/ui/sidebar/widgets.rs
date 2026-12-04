@@ -14,18 +14,56 @@ pub(super) fn pct(used: u64, total: u64) -> f32 {
     }
 }
 
-pub(super) fn section(ui: &mut egui::Ui, icon: &str, title: &str) {
-    ui.add_space(5.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 5.0;
-        ui.label(RichText::new(icon).color(Palette::ACCENT).size(13.0));
-        ui.label(
-            RichText::new(title)
-                .color(Palette::TEXT)
-                .strong()
-                .size(12.5),
-        );
-    });
+/// 被收起的模块键（所有主机共用，持久化在 `store::sidebar_folds`）。首次用到时从磁盘载入。
+fn folds() -> &'static std::sync::Mutex<std::collections::BTreeSet<String>> {
+    static F: std::sync::OnceLock<std::sync::Mutex<std::collections::BTreeSet<String>>> =
+        std::sync::OnceLock::new();
+    F.get_or_init(|| std::sync::Mutex::new(crate::store::load_sidebar_folds()))
+}
+
+/// 模块标题：点击收起 / 展开（▾ / ▸），选择会被记住。返回 `true` = 展开，调用方据此决定画不画正文。
+/// `key` 是稳定的英文键（不随语言变），用于持久化。
+pub(super) fn section(ui: &mut egui::Ui, key: &str, icon: &str, title: &str) -> bool {
+    let open = !folds().lock().map(|f| f.contains(key)).unwrap_or(false);
+    ui.add_space(4.0);
+    let resp = ui
+        .horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 5.0;
+            let caret = if open {
+                egui_phosphor::regular::CARET_DOWN
+            } else {
+                egui_phosphor::regular::CARET_RIGHT
+            };
+            ui.label(RichText::new(caret).color(Palette::TEXT_DIM).size(10.0));
+            ui.label(RichText::new(icon).color(Palette::ACCENT).size(13.0));
+            ui.label(
+                RichText::new(title)
+                    .color(Palette::TEXT)
+                    .strong()
+                    .size(12.5),
+            );
+            ui.allocate_space(egui::vec2(ui.available_width(), 0.0));
+        })
+        .response
+        .interact(egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if open {
+            tr("点击收起", "Click to collapse")
+        } else {
+            tr("点击展开", "Click to expand")
+        });
+    // 标题可点击后会挡住背景层的右键菜单：与 kv_copy 一样挂上同一份菜单
+    crate::app::view_context_menu(&resp);
+    if resp.clicked() {
+        if let Ok(mut f) = folds().lock() {
+            if open {
+                f.insert(key.to_string());
+            } else {
+                f.remove(key);
+            }
+            crate::store::save_sidebar_folds(&f);
+        }
+    }
     // 细分隔线（低调）
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 1.0), egui::Sense::hover());
@@ -34,7 +72,8 @@ pub(super) fn section(ui: &mut egui::Ui, icon: &str, title: &str) {
         rect.center().y,
         egui::Stroke::new(1.0, Palette::BORDER),
     );
-    ui.add_space(3.0);
+    ui.add_space(2.0);
+    open
 }
 
 pub(super) fn kv(ui: &mut egui::Ui, k: &str, v: &str) {
