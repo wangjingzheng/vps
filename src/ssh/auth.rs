@@ -1386,12 +1386,14 @@ pub(super) fn tmux_command(name: &str) -> String {
         r"exec tmux -L ishell -f /dev/null start-server",
         r"set -g status off",
         r"set -sg escape-time 10",
-        r"set -ga terminal-overrides ',*:smcup@:rmcup@'",
-        r"set -ga terminal-features ',*:RGB'",
+        // 数组选项写固定下标（远离 tmux 自带的 0..十几），不用 `-a` 追加：每次连接都会对已在跑的
+        // 服务器重放这串命令，追加会每连一次叠一份，写固定格只是覆盖。
+        r"set -s 'terminal-overrides[100]' '*:smcup@:rmcup@'",
+        r"set -s 'terminal-features[100]' '*:RGB'",
         // claude 在 tmux 里接管鼠标拖选后用 OSC 52 复制；tmux 默认只自己写剪贴板、吞掉内层
         // 程序的 OSC 52。`on` 放行，`clipboard` 告诉 tmux 外层（iShell）认 OSC 52。
         r"set -s set-clipboard on",
-        r"set -ga terminal-features ',*:clipboard'",
+        r"set -s 'terminal-features[101]' '*:clipboard'",
         &format!("new-session -A -D -s '{name}'"),
     ]
     .join(r" \; ");
@@ -1728,8 +1730,19 @@ mod tmux_command_tests {
     fn tmux_command_forwards_osc52_clipboard() {
         let c = tmux_command("ishell-a-1");
         let clip = c.find("set -s set-clipboard on").expect("放行 OSC 52");
-        assert!(c.contains(",*:clipboard"), "{c}");
+        assert!(c.contains("*:clipboard"), "{c}");
         assert!(clip < c.find("new-session").unwrap(), "{c}");
+    }
+
+    /// 每次连接都会对已在跑的 tmux 服务器重放这些选项：用 `-a` 追加的话每连一次就多一份
+    /// （实测 `smcup@:rmcup@` 叠了 11 份）。改成写固定下标，重放只是覆盖同一格。
+    #[test]
+    fn tmux_command_sets_array_options_idempotently() {
+        let c = tmux_command("ishell-a-1");
+        assert!(!c.contains("set -ga"), "{c}");
+        assert!(c.contains("'terminal-overrides[100]' '*:smcup@:rmcup@'"), "{c}");
+        assert!(c.contains("'terminal-features[100]' '*:RGB'"), "{c}");
+        assert!(c.contains("'terminal-features[101]' '*:clipboard'"), "{c}");
     }
 
     #[test]
