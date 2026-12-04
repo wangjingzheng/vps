@@ -1,3 +1,18 @@
+> [!NOTE]
+> **This is an unofficial modified build of [wqkx/ishell](https://github.com/wqkx/ishell)**, shared with a few friends for testing. The changes have been proposed upstream and will be offered for merging after a trial period.
+>
+> **Download**: get the build for your computer from this repository's [**Releases**](https://github.com/wangjingzheng/vps/releases) (Mac with Apple silicon or Intel, and Windows); each release page has step-by-step install notes, so there is nothing to compile. On a Mac the first launch is blocked: open System Settings → Privacy & Security and click "Open Anyway". On Windows, click "More info" → "Run anyway" if SmartScreen appears. The Installation section below links to upstream, which does not include these changes.
+>
+> Added on top of upstream v0.30.5:
+> - **Persistent sessions (tmux)**, per connection: reconnecting returns to the same session, so programs such as claude survive network drops; copying claude's output works inside tmux
+> - **Closing a tab asks** whether to also end the tmux session on the server; a sidebar **tmux sessions** list shows idle time and can end sessions
+> - Sidebar **Claude monitor**: 5-hour / weekly usage, plus model and effort per session
+> - **Disconnect reasons** shown in the UI and logged to `connect.log`
+> - **Automatic reverse tunnel**: tick it in the connection settings and iShell sets up `ssh -R` on connect, so Claude Code on the server can reach your projects on this computer; with several tabs on one server another tab takes over, and after the laptop sleeps the stale connection is cleaned up and the tunnel comes back
+> - Every sidebar section can be **collapsed / expanded** (remembered), with tighter spacing; the **file panel's shown / hidden state is remembered**
+>
+> Please report problems in **this repository**, not to the upstream author. The app name and config directory stay "iShell" so the changes can be merged back. Licensed under upstream's MIT license (copyright wangqi); see [LICENSE](LICENSE).
+
 <div align="center">
 
 <img src="docs/logo.png" alt="iShell" width="300">
