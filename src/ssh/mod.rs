@@ -166,6 +166,8 @@ pub async fn run(
     let session_started = std::time::Instant::now();
     // 见过 exit-status 就是用户自己退出：随后的 Eof 不必再等断线原因。
     let mut shell_exit_seen = false;
+    // 侧栏/关标签发起的 tmux kill 任务；连接结束前要等它们跑完（见循环后）。
+    let mut tmux_kills: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     // 等 UI 上报真实窗口尺寸再开 PTY，避免 80×24 → 真尺寸的闪一下。
     // 鉴权期间 layout 通常已把 Resize 打进通道；prelude 里其它命令主循环优先消化。
@@ -1007,23 +1009,31 @@ pub async fn run(
                         });
                     }
                     Some(UiCommand::KillTmuxSession { name }) => {
-                        // 不 spawn：关标签时 UI 紧接着发 Disconnect，循环收到它就退出、连接随之关闭，
-                        // spawn 出去的 kill 可能来不及执行。超时兜底，免得网络卡住时 Disconnect 被一直挡着。
-                        let (ok, message) = match auth::tmux_kill_command(&name) {
-                            None => (false, crate::i18n::tr("会话名不合法", "Invalid session name").to_string()),
-                            Some(cmd) => match tokio::time::timeout(
-                                TMUX_KILL_TIMEOUT,
-                                exec_status(&handle, &cmd),
-                            )
-                            .await
-                            {
-                                Ok(Ok((0, _))) => (true, String::new()),
-                                Ok(Ok((_, err))) => (false, err.trim().to_string()),
-                                Ok(Err(e)) => (false, e.to_string()),
-                                Err(_) => (false, crate::i18n::tr("超时", "timed out").to_string()),
-                            },
-                        };
-                        sink.send(WorkerEvent::TmuxKilled { name, ok, message });
+                        // 必须 spawn，不能在循环里就地 await：russh 按通道把消息塞进容量 100 的队列，
+                        // 循环停下来不读 shell 时，终端里持续刷屏的程序（claude）几秒就把队列塞满，
+                        // russh 的收包任务随即卡住，exec 通道的回包也就永远到不了——只能等到超时。
+                        // 关标签时 UI 紧接着发 Disconnect：循环退出后先丢掉 shell 再等这些任务收尾，
+                        // 见循环后的 tmux_kills。
+                        tmux_kills.retain(|t| !t.is_finished());
+                        let h = handle.clone();
+                        let s = sink.clone();
+                        tmux_kills.push(tokio::spawn(async move {
+                            let (ok, message) = match auth::tmux_kill_command(&name) {
+                                None => (false, crate::i18n::tr("会话名不合法", "Invalid session name").to_string()),
+                                Some(cmd) => match tokio::time::timeout(
+                                    TMUX_KILL_TIMEOUT,
+                                    exec_status(&h, &cmd),
+                                )
+                                .await
+                                {
+                                    Ok(Ok((0, _))) => (true, String::new()),
+                                    Ok(Ok((_, err))) => (false, err.trim().to_string()),
+                                    Ok(Err(e)) => (false, e.to_string()),
+                                    Err(_) => (false, crate::i18n::tr("超时", "timed out").to_string()),
+                                },
+                            };
+                            s.send(WorkerEvent::TmuxKilled { name, ok, message });
+                        }));
                     }
                     Some(UiCommand::DeployMcpAgent) => {
                         let h = handle.clone();
@@ -1255,6 +1265,14 @@ pub async fn run(
                 }
             }
         }
+    }
+
+    // 关标签选了「结束会话并关闭」：kill 任务可能还没跑完。先丢掉 shell 通道——它的队列若被
+    // 刷屏塞满，russh 收包任务会卡在往里塞消息上，kill 的回包就进不来；丢掉后那边的发送立即失败、
+    // 收包恢复。每个任务自带超时，这里不会无限等。
+    drop(shell);
+    for t in tmux_kills {
+        let _ = t.await;
     }
 
     for mut slot in [usage_level.take(), usage_list.take()] {
