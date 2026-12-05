@@ -31,6 +31,8 @@ use sysinfo::{SysSampler, PROBE_CMD};
 
 /// 结束 tmux 会话的最长等待：内联执行会挡住命令循环（包括随后的 Disconnect）。
 const TMUX_KILL_TIMEOUT: Duration = Duration::from_secs(5);
+/// shell 通道收到 EOF 后补等 exit-status 的上限（真断线时最多多等这么久才开始重连）。
+const EXIT_AFTER_EOF_WAIT: Duration = Duration::from_secs(1);
 
 pub(super) use auth::ClientHandler;
 use auth::{
@@ -601,6 +603,13 @@ pub async fn run(
                         sink.send(WorkerEvent::ShellExited(exit_status as i32));
                     }
                     Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                        // 先 EOF 后 exit-status 的服务端：补等退出码，否则会被当成断线自动重连。
+                        if matches!(msg, Some(ChannelMsg::Eof)) && !shell_exit_seen {
+                            if let Some(code) = exit_status_after_eof(&mut shell, EXIT_AFTER_EOF_WAIT).await {
+                                shell_exit_seen = true;
+                                sink.send(WorkerEvent::ShellExited(code as i32));
+                            }
+                        }
                         let kind = if msg.is_none() { ShellEnd::Dropped } else { ShellEnd::Closed };
                         let reason = if shell_exit_seen {
                             None
@@ -1522,9 +1531,91 @@ fn fmt_session_age(d: Duration) -> String {
     }
 }
 
+/// 通道消息来源：生产中是 shell 通道，测试里是预置队列。
+trait MsgSource {
+    async fn next_msg(&mut self) -> Option<ChannelMsg>;
+}
+
+impl MsgSource for russh::Channel<russh::client::Msg> {
+    async fn next_msg(&mut self) -> Option<ChannelMsg> {
+        self.wait().await
+    }
+}
+
+/// 收到 EOF 后再等最多 `limit` 看有没有 exit-status。
+///
+/// SSH 协议不规定 EOF 与 exit-status 的先后；tmux 会话被结束时 sshd 实测先发 EOF。
+/// 漏掉退出码会被当成断线去自动重连，`new-session -A` 又把刚结束的会话建回来。
+/// 收到 Close / 通道没了 / 超时都不再等。
+async fn exit_status_after_eof(src: &mut impl MsgSource, limit: Duration) -> Option<u32> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match tokio::time::timeout_at(deadline, src.next_msg()).await {
+            Ok(Some(ChannelMsg::ExitStatus { exit_status })) => return Some(exit_status),
+            Ok(Some(ChannelMsg::Close)) | Ok(None) | Err(_) => return None,
+            Ok(Some(_)) => {}
+        }
+    }
+}
+
 #[cfg(test)]
 mod end_message_tests {
     use super::{end_message, ShellEnd};
+
+    mod after_eof {
+        use super::super::{exit_status_after_eof, MsgSource};
+        use russh::ChannelMsg;
+        use std::collections::VecDeque;
+        use std::time::Duration;
+
+        /// 预置消息；取完后 `hang=true` 表示通道一直不来消息（模拟服务端不再发），否则返回 None。
+        struct Q(VecDeque<ChannelMsg>, bool);
+        impl MsgSource for Q {
+            async fn next_msg(&mut self) -> Option<ChannelMsg> {
+                match self.0.pop_front() {
+                    Some(m) => Some(m),
+                    None if self.1 => std::future::pending().await,
+                    None => None,
+                }
+            }
+        }
+        const LIMIT: Duration = Duration::from_millis(200);
+
+        #[tokio::test]
+        async fn exit_status_after_eof_is_caught() {
+            let mut q = Q(VecDeque::from([ChannelMsg::ExitStatus { exit_status: 0 }, ChannelMsg::Close]), false);
+            assert_eq!(exit_status_after_eof(&mut q, LIMIT).await, Some(0));
+        }
+
+        #[tokio::test]
+        async fn close_without_exit_status() {
+            let mut q = Q(VecDeque::from([ChannelMsg::Close, ChannelMsg::ExitStatus { exit_status: 3 }]), false);
+            assert_eq!(exit_status_after_eof(&mut q, LIMIT).await, None);
+        }
+
+        #[tokio::test]
+        async fn channel_gone() {
+            let mut q = Q(VecDeque::new(), false);
+            assert_eq!(exit_status_after_eof(&mut q, LIMIT).await, None);
+        }
+
+        #[tokio::test]
+        async fn gives_up_after_limit() {
+            let mut q = Q(VecDeque::new(), true);
+            let t = std::time::Instant::now();
+            assert_eq!(exit_status_after_eof(&mut q, LIMIT).await, None);
+            assert!(t.elapsed() < Duration::from_secs(2));
+        }
+
+        #[tokio::test]
+        async fn skips_other_messages() {
+            let mut q = Q(
+                VecDeque::from([ChannelMsg::WindowAdjusted { new_size: 1 }, ChannelMsg::ExitStatus { exit_status: 1 }]),
+                true,
+            );
+            assert_eq!(exit_status_after_eof(&mut q, LIMIT).await, Some(1));
+        }
+    }
 
     #[test]
     fn reason_wins_over_fallback() {
