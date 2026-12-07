@@ -42,6 +42,7 @@ mod session;
 mod session_events;
 mod tab_color;
 mod tmux_kill;
+mod tunnel;
 mod transfers;
 mod windows;
 pub(in crate::app) use mcp_bridge::{PendingAiFileOp, PendingAiRun};
