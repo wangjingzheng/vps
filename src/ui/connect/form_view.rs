@@ -79,6 +79,7 @@ impl ConnectForm {
                 self.forward_agent_section(ui);
                 self.forward_x11_section(ui);
                 self.persistent_session_section(ui);
+                self.reverse_tunnel_section(ui);
                 self.jump_host_section(ui, w);
                 if let Some(msg) = &self.notice {
                     ui.add_space(6.0);
@@ -186,6 +187,50 @@ impl ConnectForm {
             "断线后服务器上的进程（如 claude）继续运行，重连自动接回。需服务器安装 tmux；会话内 iShell AI 控制（MCP）不可用。",
             "Processes on the server (e.g. claude) keep running after a disconnect and are reattached on reconnect. Needs tmux on the server; iShell AI control (MCP) is unavailable inside the session.",
         ));
+    }
+
+    fn reverse_tunnel_section(&mut self, ui: &mut egui::Ui) {
+        ui.add_space(4.0);
+        ui.checkbox(
+            &mut self.reverse_tunnel,
+            crate::i18n::tr(
+                "允许服务器上的 AI 访问本机（反向隧道）",
+                "Let AI on the server reach this computer (reverse tunnel)",
+            ),
+        )
+        .on_hover_text(crate::i18n::tr(
+            "连上服务器后自动建立 ssh -R：服务器 127.0.0.1:<服务器端口> → 本机 <本机端口>。关掉标签，隧道随之关闭。",
+            "After connecting, sets up ssh -R automatically: server 127.0.0.1:<server port> → this computer's <local port>. Closing the tab closes the tunnel.",
+        ));
+        if self.reverse_tunnel {
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                ui.label(RichText::new(crate::i18n::tr("服务器端口", "Server port")).size(12.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rt_remote_port)
+                        .hint_text("2231")
+                        .desired_width(64.0),
+                );
+                ui.add_space(10.0);
+                ui.label(RichText::new(crate::i18n::tr("本机端口", "Local port")).size(12.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.rt_local_port)
+                        .hint_text("22")
+                        .desired_width(48.0),
+                );
+            });
+            ui.horizontal(|ui| {
+                ui.add_space(22.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(super::form::tunnel_hint(&self.rt_remote_port))
+                            .color(Palette::TEXT_DIM)
+                            .size(11.0),
+                    )
+                    .wrap(),
+                );
+            });
+        }
     }
 
     fn jump_host_section(&mut self, ui: &mut egui::Ui, w: f32) {
