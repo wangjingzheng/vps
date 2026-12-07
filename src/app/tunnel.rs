@@ -32,12 +32,19 @@ pub(super) struct Member {
     pub(super) uid: u64,
     pub(super) connected: bool,
     pub(super) alive: bool,
+    /// 这个标签连上过（断线重连中的持有者不让位；从没连上过的让给已连上的）
+    pub(super) ever_connected: bool,
 }
 
-/// 现任还活着就不换（正在重连也算活着）；否则按标签顺序取第一个已连上的，再否则第一个活着的。
+/// 现任还活着就不换（正在重连也算活着），除非它从没连上过、而别的标签已连上；
+/// 否则按标签顺序取第一个已连上的，再否则第一个活着的。
 pub(super) fn pick_holder(current: Option<u64>, members: &[Member]) -> Option<u64> {
+    let any_connected = members.iter().any(|m| m.connected && m.alive);
     if let Some(c) = current {
-        if members.iter().any(|m| m.uid == c && m.alive) {
+        if members
+            .iter()
+            .any(|m| m.uid == c && m.alive && (m.connected || m.ever_connected || !any_connected))
+        {
             return Some(c);
         }
     }
@@ -124,7 +131,12 @@ impl App {
                 .iter()
                 .map(|&i| {
                     let s = &self.sessions[i];
-                    Member { uid: s.uid, connected: s.connected, alive: !s.stopped }
+                    Member {
+                        uid: s.uid,
+                        connected: s.connected,
+                        alive: !s.stopped,
+                        ever_connected: s.was_connected,
+                    }
                 })
                 .collect();
             let holder = pick_holder(slot.holder, &members);
@@ -272,7 +284,7 @@ mod tests {
     use crate::proto::{ConnectConfig, ReverseTunnel};
 
     fn m(uid: u64, connected: bool, alive: bool) -> Member {
-        Member { uid, connected, alive }
+        Member { uid, connected, alive, ever_connected: connected }
     }
 
     fn ssh_cfg(host: &str, remote_port: u16) -> ConnectConfig {
@@ -314,7 +326,16 @@ mod tests {
 
     #[test]
     fn keeps_reconnecting_holder() {
-        assert_eq!(pick_holder(Some(1), &[m(1, false, true), m(2, true, true)]), Some(1));
+        let reconnecting = Member { uid: 1, connected: false, alive: true, ever_connected: true };
+        assert_eq!(pick_holder(Some(1), &[reconnecting, m(2, true, true)]), Some(1));
+    }
+
+    #[test]
+    fn never_connected_holder_yields_to_connected_tab() {
+        // 持有者还卡在密码/指纹确认（从没连上过），另一个同服务器标签已连上：由连上的那个提供隧道
+        assert_eq!(pick_holder(Some(1), &[m(1, false, true), m(2, true, true)]), Some(2));
+        // 都没连上过时照旧不换
+        assert_eq!(pick_holder(Some(1), &[m(1, false, true), m(2, false, true)]), Some(1));
     }
 
     #[test]
