@@ -206,7 +206,9 @@ pub(super) async fn acquire(
             Probe::Free => return Acquire::Failed(msg_denied(port)),
             Probe::Unknown => return Acquire::Failed(msg_unknown(port)),
             Probe::Listening { pid } => {
-                if !tried_kill && pid.is_some() && pid == stale_pid && ops.own_pid().await != stale_pid {
+                // 认准了才动：监听者正是记下的旧连接，且查得到当前连接、它不是当前连接
+                let is_stale = pid.is_some() && pid == stale_pid;
+                if !tried_kill && is_stale && ops.own_pid().await.is_some_and(|own| Some(own) != stale_pid) {
                     tried_kill = true;
                     report(TunnelPhase::Waiting, msg_cleaning());
                     if ops.kill(pid.unwrap_or_default()).await {
@@ -465,6 +467,17 @@ mod tests {
             f.kill_ok = true;
             let (r, _) = run(&mut f, Some(7)).await;
             assert_eq!(r, Acquire::Failed(msg_gave_up(2231)));
+            assert!(f.killed.is_empty());
+        }
+
+        #[tokio::test]
+        async fn never_kills_when_own_pid_unknown() {
+            // 查不到自己是哪个进程时认不准，一律不动
+            let mut f = fake(&[false, false, true], vec![Probe::Listening { pid: Some(7) }]);
+            f.own = None;
+            f.kill_ok = true;
+            let (r, _) = run(&mut f, Some(7)).await;
+            assert_eq!(r, Acquire::Listening);
             assert!(f.killed.is_empty());
         }
 
