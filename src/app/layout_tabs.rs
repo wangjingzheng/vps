@@ -74,9 +74,19 @@ impl App {
                                 crate::i18n::tr("转发", "Fwd")
                             )
                         };
+                        // 有转发在等待或失败（如自动隧道的端口被占）：按钮文字用警示色
+                        let fwd_attention = self
+                            .active
+                            .and_then(|i| self.sessions.get(i))
+                            .is_some_and(|s| super::tunnel::forwards_need_attention(&s.forwards));
+                        let ftext = if fwd_attention {
+                            RichText::new(flabel).color(Palette::WARN)
+                        } else {
+                            RichText::new(flabel)
+                        };
                         if flat_button(
                             ui,
-                            &RichText::new(flabel),
+                            &ftext,
                             crate::i18n::tr("端口转发管理", "Port forwarding"),
                         ) {
                             self.fwd.show = !self.fwd.show;

@@ -240,6 +240,32 @@ fn standby_text(holder_title: Option<&str>) -> String {
     }
 }
 
+/// 转发窗口里每条的圆点状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Dot {
+    Ok,
+    Waiting,
+    Failed,
+    Standby,
+}
+
+pub(super) fn entry_dot(e: &ForwardEntry) -> Dot {
+    if e.auto == Some(AutoRole::Standby) {
+        Dot::Standby
+    } else if e.waiting {
+        Dot::Waiting
+    } else if !e.ok {
+        Dot::Failed
+    } else {
+        Dot::Ok
+    }
+}
+
+/// 有条目在等待或失败：标签栏「转发」按钮用警示色。
+pub(super) fn forwards_need_attention(fs: &[ForwardEntry]) -> bool {
+    fs.iter().any(|f| matches!(entry_dot(f), Dot::Waiting | Dot::Failed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,6 +363,36 @@ mod tests {
             ]);
             let got: Vec<_> = specs.iter().map(|s| (s.id, s.retry_when_busy, s.stale_pid)).collect();
             assert_eq!(got, vec![(1, false, None), (2, true, Some(7))]);
+        }
+
+        #[test]
+        fn dot_states() {
+            use super::super::{entry_dot, Dot};
+            let mut standby = entry(1, Some(AutoRole::Standby), None);
+            standby.ok = false;
+            assert_eq!(entry_dot(&standby), Dot::Standby);
+            let mut waiting = entry(2, Some(AutoRole::Holder), None);
+            waiting.waiting = true;
+            assert_eq!(entry_dot(&waiting), Dot::Waiting);
+            let mut failed = entry(3, Some(AutoRole::Holder), None);
+            failed.ok = false;
+            assert_eq!(entry_dot(&failed), Dot::Failed);
+            assert_eq!(entry_dot(&entry(4, None, None)), Dot::Ok);
+        }
+
+        #[test]
+        fn attention_when_waiting_or_failed() {
+            use super::super::forwards_need_attention;
+            assert!(!forwards_need_attention(&[entry(1, None, None), entry(2, Some(AutoRole::Holder), None)]));
+            let mut waiting = entry(3, Some(AutoRole::Holder), None);
+            waiting.waiting = true;
+            assert!(forwards_need_attention(&[waiting]));
+            let mut failed = entry(4, None, None);
+            failed.ok = false;
+            assert!(forwards_need_attention(&[failed]));
+            let mut standby = entry(5, Some(AutoRole::Standby), None);
+            standby.ok = false;
+            assert!(!forwards_need_attention(&[standby]));
         }
 
         #[test]
