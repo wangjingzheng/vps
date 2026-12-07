@@ -490,6 +490,18 @@ pub(super) fn parse_tunnel_ports(
     Ok(Some(ReverseTunnel { remote_port, local_port }))
 }
 
+/// 反向隧道勾选框的悬停说明。有接手机制：只要还有一个同服务器标签连着，隧道就在。
+pub(super) fn tunnel_hover() -> &'static str {
+    crate::i18n::tr(
+        "连上服务器后自动建立 ssh -R：服务器 127.0.0.1:<服务器端口> → 本机 <本机端口>。\
+         同一台服务器开多个标签时只由一个标签持有隧道，它关掉后其他标签自动接手；\
+         这台服务器的最后一个标签关掉，隧道才关闭。",
+        "After connecting, sets up ssh -R automatically: server 127.0.0.1:<server port> → this computer's <local port>. \
+         With several tabs on the same server only one holds the tunnel and another takes over when it closes; \
+         the tunnel closes only when the last tab to that server closes.",
+    )
+}
+
 /// 勾选反向隧道后显示的说明；端口跟着输入框走，未填时用占位。
 pub(super) fn tunnel_hint(remote: &str) -> String {
     let remote = remote.trim();
@@ -547,6 +559,14 @@ mod tunnel_form_tests {
     fn local_port_validated() {
         assert!(parse_tunnel_ports(true, "2231", "0").is_err());
         assert!(parse_tunnel_ports(true, "2231", "70000").is_err());
+    }
+
+    #[test]
+    fn hover_tells_the_tunnel_outlives_one_tab() {
+        // 有接手机制：关一个标签隧道不一定断，要说清楚，免得以为已切断对本机的访问
+        let h = super::tunnel_hover();
+        assert!(h.contains("最后一个"), "{h}");
+        assert!(!h.contains("关掉标签，隧道随之关闭"));
     }
 
     #[test]

@@ -302,6 +302,14 @@ fn standby_text(holder_title: Option<&str>) -> String {
     }
 }
 
+/// 自动隧道条目「删除」按钮的悬停说明：删的是这台服务器的整条隧道。
+pub(super) fn auto_delete_hover() -> &'static str {
+    crate::i18n::tr(
+        "关闭这台服务器的反向隧道：所有标签都不再提供，直到这台服务器的标签全部关闭后重新连接",
+        "Turn off this server's reverse tunnel: no tab will provide it until every tab to this server is closed and reconnected",
+    )
+}
+
 /// 转发窗口里每条的圆点状态。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Dot {
@@ -434,6 +442,12 @@ mod tests {
             ]);
             let got: Vec<_> = specs.iter().map(|s| (s.id, s.retry_when_busy, s.stale_pid)).collect();
             assert_eq!(got, vec![(1, false, None), (2, true, Some(7))]);
+        }
+
+        #[test]
+        fn delete_hover_says_all_tabs() {
+            let h = super::super::auto_delete_hover();
+            assert!(h.contains("所有标签") && h.contains("全部关闭"), "{h}");
         }
 
         #[test]

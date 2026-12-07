@@ -198,10 +198,7 @@ impl ConnectForm {
                 "Let AI on the server reach this computer (reverse tunnel)",
             ),
         )
-        .on_hover_text(crate::i18n::tr(
-            "连上服务器后自动建立 ssh -R：服务器 127.0.0.1:<服务器端口> → 本机 <本机端口>。关掉标签，隧道随之关闭。",
-            "After connecting, sets up ssh -R automatically: server 127.0.0.1:<server port> → this computer's <local port>. Closing the tab closes the tunnel.",
-        ));
+        .on_hover_text(super::form::tunnel_hover());
         if self.reverse_tunnel {
             ui.horizontal(|ui| {
                 ui.add_space(22.0);
