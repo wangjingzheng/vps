@@ -68,6 +68,7 @@ impl Session {
                     self.reconnect_tries = 0;
                     self.reconnect_at = None;
                     self.shell_exited = false;
+                    self.stopped = false;
                     self.status = crate::i18n::tr("已连接", "Connected").into();
                     // 同时复位输入时钟：注入的前提之一是「本次连接以来没敲过键」
                     // （见 Terminal::never_typed），重连后要重新开始计。
@@ -99,18 +100,7 @@ impl Session {
                     // 断线前被中断的传输由 App::resume_paused_transfers 跨会话判重后再安全续传，
                     // 避免另一会话已接管同一 .ishellpart 时并发踩踏。
                     // 断线前建立的端口转发：用新通道重建（沿用原 id/配置）。首次连接时 forwards 为空，无操作。
-                    let readd: Vec<crate::proto::ForwardSpec> = self
-                        .forwards
-                        .iter()
-                        .map(|f| crate::proto::ForwardSpec {
-                            id: f.id,
-                            bind_host: f.bind_host.clone(),
-                            bind_port: f.bind_port,
-                            kind: f.kind.clone(),
-                            retry_when_busy: false,
-                            stale_pid: None,
-                        })
-                        .collect();
+                    let readd = super::tunnel::readd_specs(&self.forwards);
                     for spec in readd {
                         let _ = self.cmd_tx.send(UiCommand::AddForward(spec));
                     }
@@ -177,8 +167,28 @@ impl Session {
                     self.proc_detail = Some((pid, cmd, cwd, exe));
                 }
                 WorkerEvent::TunnelState { id, phase, message } => {
+                    use crate::proto::TunnelPhase;
                     if let Some(f) = self.forwards.iter_mut().find(|f| f.id == id) {
-                        f.ok = phase != crate::proto::TunnelPhase::Failed;
+                        match phase {
+                            TunnelPhase::Listening { server_pid } => {
+                                f.ok = true;
+                                f.waiting = false;
+                                f.server_pid = server_pid;
+                            }
+                            TunnelPhase::Waiting => {
+                                f.ok = true;
+                                f.waiting = true;
+                            }
+                            TunnelPhase::Failed => {
+                                f.ok = false;
+                                f.waiting = false;
+                                // 只有持有者会去建，同一原因只弹这一次
+                                self.pending.warn.push(format!(
+                                    "{}{message}",
+                                    crate::i18n::tr("反向隧道未建立：", "Reverse tunnel not set up: ")
+                                ));
+                            }
+                        }
                         f.status = message;
                     }
                 }
@@ -604,12 +614,14 @@ impl Session {
         // 仅对"曾连上又掉线"的会话自动重连，最多 5 次，指数退避。
         // 本机会话不自动重连；远端敲 `exit`（ShellExited 已置位）也不重连——那是明确关闭意图。
         const MAX_TRIES: u32 = 5;
-        if super::session::should_auto_reconnect(
+        let will_reconnect = super::session::should_auto_reconnect(
             self.was_connected,
             self.cfg.is_local(),
             self.shell_exited,
             self.reconnect_tries,
-        ) {
+        );
+        self.stopped = !will_reconnect;
+        if will_reconnect {
             let secs = (2u64 << self.reconnect_tries.min(4)).min(30); // 2,4,8,16,30
             self.reconnect_at =
                 Some(std::time::Instant::now() + std::time::Duration::from_secs(secs));

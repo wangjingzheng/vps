@@ -2,7 +2,8 @@
 //! 持有者关闭或不再重连时由仍连着的同服务器标签接手。
 //! 见 docs/superpowers/specs/2026-12-07-auto-reverse-tunnel-design.md 第 4 节。
 
-use crate::proto::ConnectConfig;
+use super::{App, AutoRole, ForwardEntry};
+use crate::proto::{ConnectConfig, ForwardKind, ForwardSpec, ReverseTunnel, UiCommand};
 
 /// 哪台服务器的哪个隧道端口。服务器的端口空间全机共享，所以不含用户名；用 IP 和域名分别
 /// 连同一台机器时认不出是同一台，退回 worker 的「被外部占用」重试。
@@ -56,6 +57,187 @@ pub(super) struct TunnelSlot {
     pub(super) last_pid: Option<u32>,
     /// 用户在转发窗口删掉了自动隧道：本次运行不再自动建，直到该键的标签全部关掉
     pub(super) dismissed: bool,
+}
+
+/// 重连成功后要重建的转发：待命的自动条目跳过（别的标签在持有）；持有中的自动条目带上
+/// 上一条连接的进程号，端口还被那条已断的旧连接占着时由 worker 认出并清掉。
+pub(super) fn readd_specs(forwards: &[ForwardEntry]) -> Vec<ForwardSpec> {
+    forwards
+        .iter()
+        .filter(|f| f.auto != Some(AutoRole::Standby))
+        .map(|f| ForwardSpec {
+            id: f.id,
+            bind_host: f.bind_host.clone(),
+            bind_port: f.bind_port,
+            kind: f.kind.clone(),
+            retry_when_busy: f.auto.is_some(),
+            stale_pid: f.auto.and(f.server_pid),
+        })
+        .collect()
+}
+
+/// 自动隧道的转发规格：服务器 127.0.0.1:remote_port → 本机 127.0.0.1:local_port。
+pub(super) fn auto_spec(id: u64, t: ReverseTunnel, stale_pid: Option<u32>) -> ForwardSpec {
+    ForwardSpec {
+        id,
+        bind_host: "127.0.0.1".into(),
+        bind_port: t.remote_port,
+        kind: ForwardKind::Remote {
+            local_host: "127.0.0.1".into(),
+            local_port: t.local_port,
+        },
+        retry_when_busy: true,
+        stale_pid,
+    }
+}
+
+impl App {
+    /// 每次 `pump_background` 末尾跑一遍：给开了隧道的标签补上自动条目，按隧道键定持有者，
+    /// 只在持有者变化时发 `AddForward`；待命条目写明由哪个标签提供。
+    pub(super) fn reconcile_tunnels(&mut self) {
+        let mut groups: Vec<(TunnelKey, Vec<usize>)> = Vec::new();
+        for (i, s) in self.sessions.iter().enumerate() {
+            let Some(k) = tunnel_key(&s.cfg) else { continue };
+            match groups.iter_mut().find(|(gk, _)| *gk == k) {
+                Some((_, v)) => v.push(i),
+                None => groups.push((k, vec![i])),
+            }
+        }
+        // 该键的标签全关了：忘掉持有者、进程号和「已删除」
+        self.tunnels.retain(|k, _| groups.iter().any(|(gk, _)| gk == k));
+
+        for (key, idxs) in groups {
+            let slot = self.tunnels.entry(key).or_default();
+            if slot.dismissed {
+                continue;
+            }
+            for &i in &idxs {
+                let s = &mut self.sessions[i];
+                let Some(t) = s.cfg.reverse_tunnel else { continue };
+                if !s.forwards.iter().any(|f| f.auto.is_some()) {
+                    let id = s.next_forward;
+                    s.next_forward += 1;
+                    s.forwards.push(auto_entry(id, t));
+                }
+            }
+            let members: Vec<Member> = idxs
+                .iter()
+                .map(|&i| {
+                    let s = &self.sessions[i];
+                    Member { uid: s.uid, connected: s.connected, alive: !s.stopped }
+                })
+                .collect();
+            let holder = pick_holder(slot.holder, &members);
+            if holder != slot.holder {
+                for &i in &idxs {
+                    let s = &mut self.sessions[i];
+                    let Some(t) = s.cfg.reverse_tunnel else { continue };
+                    let is_new = Some(s.uid) == holder;
+                    let connected = s.connected;
+                    let Some(f) = s.forwards.iter_mut().find(|f| f.auto.is_some()) else { continue };
+                    if is_new {
+                        f.auto = Some(AutoRole::Holder);
+                        // 上一任持有者的连接若还占着端口，由新持有者认出并清掉
+                        f.server_pid = slot.last_pid.or(f.server_pid);
+                        f.ok = true;
+                        f.waiting = false;
+                        f.status = crate::i18n::tr("启动中 …", "Starting …").into();
+                        if connected {
+                            let _ = s.cmd_tx.send(UiCommand::AddForward(auto_spec(f.id, t, f.server_pid)));
+                        }
+                    } else if f.auto == Some(AutoRole::Holder) {
+                        f.auto = Some(AutoRole::Standby);
+                    }
+                }
+                slot.holder = holder;
+            }
+            let holder_title = holder
+                .and_then(|u| self.sessions.iter().find(|s| s.uid == u))
+                .map(|s| s.title.clone());
+            for &i in &idxs {
+                let s = &mut self.sessions[i];
+                for f in s.forwards.iter_mut() {
+                    match f.auto {
+                        Some(AutoRole::Standby) => {
+                            f.ok = true;
+                            f.waiting = false;
+                            f.status = standby_text(holder_title.as_deref());
+                        }
+                        Some(AutoRole::Holder) => {
+                            if let Some(pid) = f.server_pid {
+                                slot.last_pid = Some(pid);
+                            }
+                        }
+                        None => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// 用户在转发窗口删掉了自动隧道：本次运行里关掉这台服务器的这条隧道（所有同键标签），
+    /// 否则删掉后另一个标签马上接手，看起来像删不掉。该键的标签全关后忘掉。
+    pub(super) fn dismiss_tunnel(&mut self, idx: usize) {
+        let Some(key) = self.sessions.get(idx).and_then(|s| tunnel_key(&s.cfg)) else {
+            return;
+        };
+        let slot = self.tunnels.entry(key.clone()).or_default();
+        slot.dismissed = true;
+        slot.holder = None;
+        for s in self.sessions.iter_mut() {
+            if tunnel_key(&s.cfg).as_ref() != Some(&key) {
+                continue;
+            }
+            for f in s.forwards.iter().filter(|f| f.auto == Some(AutoRole::Holder)) {
+                let _ = s.cmd_tx.send(UiCommand::RemoveForward(f.id));
+            }
+            s.forwards.retain(|f| f.auto.is_none());
+        }
+    }
+
+    /// 失败后的「重试」：持有者重新申请一次。
+    pub(super) fn retry_tunnel(&mut self, idx: usize) {
+        let Some(s) = self.sessions.get_mut(idx) else { return };
+        let Some(t) = s.cfg.reverse_tunnel else { return };
+        if !s.connected {
+            return;
+        }
+        let Some(f) = s.forwards.iter_mut().find(|f| f.auto == Some(AutoRole::Holder)) else {
+            return;
+        };
+        f.ok = true;
+        f.waiting = false;
+        f.status = crate::i18n::tr("启动中 …", "Starting …").into();
+        let _ = s.cmd_tx.send(UiCommand::AddForward(auto_spec(f.id, t, f.server_pid)));
+    }
+}
+
+/// 新的自动条目（先待命，`reconcile_tunnels` 随即定角色）。
+fn auto_entry(id: u64, t: ReverseTunnel) -> ForwardEntry {
+    ForwardEntry {
+        id,
+        label: format!("127.0.0.1:{} ← 127.0.0.1:{}", t.remote_port, t.local_port),
+        status: String::new(),
+        ok: true,
+        bind_host: "127.0.0.1".into(),
+        bind_port: t.remote_port,
+        kind: ForwardKind::Remote {
+            local_host: "127.0.0.1".into(),
+            local_port: t.local_port,
+        },
+        auto: Some(AutoRole::Standby),
+        waiting: false,
+        server_pid: None,
+    }
+}
+
+fn standby_text(holder_title: Option<&str>) -> String {
+    match (crate::i18n::current(), holder_title) {
+        (crate::i18n::Lang::Zh, Some(t)) => format!("由标签「{t}」提供"),
+        (crate::i18n::Lang::En, Some(t)) => format!("Provided by tab \"{t}\""),
+        (crate::i18n::Lang::Zh, None) => "等待连接 …".into(),
+        (crate::i18n::Lang::En, None) => "Waiting for a connection …".into(),
+    }
 }
 
 #[cfg(test)]
@@ -122,5 +304,49 @@ mod tests {
     #[test]
     fn nobody_alive() {
         assert_eq!(pick_holder(Some(1), &[m(1, false, false)]), None);
+    }
+
+    mod specs {
+        use super::super::{auto_spec, readd_specs};
+        use crate::app::{AutoRole, ForwardEntry};
+        use crate::proto::{ForwardKind, ReverseTunnel};
+
+        fn entry(id: u64, auto: Option<AutoRole>, server_pid: Option<u32>) -> ForwardEntry {
+            ForwardEntry {
+                id,
+                label: String::new(),
+                status: String::new(),
+                ok: true,
+                bind_host: "127.0.0.1".into(),
+                bind_port: 2231,
+                kind: ForwardKind::Remote { local_host: "127.0.0.1".into(), local_port: 22 },
+                auto,
+                waiting: false,
+                server_pid,
+            }
+        }
+
+        #[test]
+        fn readd_skips_standby_and_carries_stale_pid() {
+            let mut manual = entry(1, None, None);
+            manual.kind = ForwardKind::Local { remote_host: "h".into(), remote_port: 80 };
+            let specs = readd_specs(&[
+                manual,
+                entry(2, Some(AutoRole::Holder), Some(7)),
+                entry(3, Some(AutoRole::Standby), Some(8)),
+            ]);
+            let got: Vec<_> = specs.iter().map(|s| (s.id, s.retry_when_busy, s.stale_pid)).collect();
+            assert_eq!(got, vec![(1, false, None), (2, true, Some(7))]);
+        }
+
+        #[test]
+        fn auto_spec_shape() {
+            let s = auto_spec(5, ReverseTunnel { remote_port: 2231, local_port: 22 }, Some(9));
+            assert_eq!(
+                (s.id, s.bind_host.as_str(), s.bind_port, s.retry_when_busy, s.stale_pid),
+                (5, "127.0.0.1", 2231, true, Some(9))
+            );
+            assert!(matches!(s.kind, ForwardKind::Remote { ref local_host, local_port: 22 } if local_host == "127.0.0.1"));
+        }
     }
 }

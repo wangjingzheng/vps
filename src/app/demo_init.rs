@@ -291,6 +291,9 @@ impl App {
                         remote_host: "127.0.0.1".into(),
                         remote_port: 22,
                     },
+                    auto: None,
+                    waiting: false,
+                    server_pid: None,
                 });
                 let _ = s.cmd_tx.send(UiCommand::AddForward(ForwardSpec {
                     id,
