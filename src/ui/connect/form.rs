@@ -187,6 +187,9 @@ impl ConnectForm {
             forward_agent: self.forward_agent,
             forward_x11: self.forward_x11,
             persistent_session: self.persistent_session,
+            reverse_tunnel: prev.as_ref().is_some_and(|p| p.reverse_tunnel),
+            reverse_tunnel_remote_port: prev.as_ref().map_or(0, |p| p.reverse_tunnel_remote_port),
+            reverse_tunnel_local_port: prev.as_ref().map_or(22, |p| p.reverse_tunnel_local_port),
             password: self.password.clone(),
             key_path: self.key_path.trim().to_string(),
             passphrase: self.passphrase.clone(),
@@ -387,6 +390,7 @@ impl ConnectForm {
             transport: crate::proto::Transport::Ssh,
             persistent_session: self.persistent_session,
             tmux_session: None,
+            reverse_tunnel: None,
         })
     }
 }

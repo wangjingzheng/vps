@@ -272,6 +272,7 @@ mod live_deploy_tests {
             transport: Transport::default(),
             persistent_session: false,
             tmux_session: None,
+            reverse_tunnel: None,
         })
     }
 

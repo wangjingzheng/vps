@@ -25,6 +25,16 @@ pub struct SavedConnection {
     /// 持久会话（tmux）：断线后远端进程保留，重连自动接回
     #[serde(default)]
     pub persistent_session: bool,
+    /// 连上后自动建立反向隧道（服务器 127.0.0.1:remote_port → 本机 127.0.0.1:local_port），
+    /// 让服务器上的 AI 经隧道访问本机
+    #[serde(default)]
+    pub reverse_tunnel: bool,
+    /// 隧道在服务器上监听的端口；0 = 未填
+    #[serde(default)]
+    pub reverse_tunnel_remote_port: u16,
+    /// 隧道连回的本机端口（本机 SSH 服务）
+    #[serde(default = "default_tunnel_local_port")]
+    pub reverse_tunnel_local_port: u16,
     #[serde(default)]
     pub password: String,
     #[serde(default)]
@@ -125,6 +135,10 @@ fn default_auth() -> String {
     "password".into()
 }
 fn default_port() -> u16 {
+    22
+}
+
+fn default_tunnel_local_port() -> u16 {
     22
 }
 
@@ -472,6 +486,27 @@ mod tests {
     fn saved_connection_default_off() {
         let c: SavedConnection = serde_json::from_str(r#"{"name":"x","host":"h"}"#).unwrap();
         assert!(!c.persistent_session);
+    }
+
+    #[test]
+    fn saved_connection_tunnel_defaults() {
+        let c: SavedConnection = serde_json::from_str(r#"{"name":"x","host":"h"}"#).unwrap();
+        assert!(!c.reverse_tunnel);
+        assert_eq!(c.reverse_tunnel_remote_port, 0);
+        assert_eq!(c.reverse_tunnel_local_port, 22);
+    }
+
+    #[test]
+    fn saved_connection_tunnel_roundtrip() {
+        let c = SavedConnection {
+            reverse_tunnel: true,
+            reverse_tunnel_remote_port: 2231,
+            reverse_tunnel_local_port: 2200,
+            ..Default::default()
+        };
+        let back: SavedConnection = serde_json::from_str(&serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(back.reverse_tunnel);
+        assert_eq!((back.reverse_tunnel_remote_port, back.reverse_tunnel_local_port), (2231, 2200));
     }
 
     #[test]

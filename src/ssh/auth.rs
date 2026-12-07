@@ -2014,6 +2014,7 @@ mod live_usage_tests {
             transport: Transport::default(),
             persistent_session: false,
             tmux_session: None,
+            reverse_tunnel: None,
         })
     }
 
