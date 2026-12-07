@@ -143,7 +143,7 @@ impl App {
                                     bind_port: lp,
                                     kind,
                                     retry_when_busy: false,
-                                    stale_pid: None,
+                                    stale: None,
                                 });
                             }
                         }
@@ -438,7 +438,7 @@ impl App {
                 kind: spec.kind.clone(),
                 auto: None,
                 waiting: false,
-                server_pid: None,
+                server_proc: None,
             });
             let _ = s.cmd_tx.send(UiCommand::AddForward(spec));
         }

@@ -191,10 +191,10 @@ impl Session {
                     use crate::proto::TunnelPhase;
                     if let Some(f) = self.forwards.iter_mut().find(|f| f.id == id) {
                         match phase {
-                            TunnelPhase::Listening { server_pid } => {
+                            TunnelPhase::Listening { server_proc } => {
                                 f.ok = true;
                                 f.waiting = false;
-                                f.server_pid = server_pid;
+                                f.server_proc = server_proc;
                             }
                             TunnelPhase::Waiting => {
                                 f.ok = true;

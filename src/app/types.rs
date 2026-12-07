@@ -277,8 +277,8 @@ pub(super) struct ForwardEntry {
     pub(super) auto: Option<AutoRole>,
     /// 自动隧道：端口被占用，正在清理旧连接或等待释放
     pub(super) waiting: bool,
-    /// 自动隧道：建立这条隧道的连接在服务器上的进程号（重连时用来认出旧连接）
-    pub(super) server_pid: Option<u32>,
+    /// 自动隧道：建立这条隧道的连接在服务器上的进程（重连时用来认出旧连接）
+    pub(super) server_proc: Option<crate::proto::ServerProc>,
 }
 
 /// 自动反向隧道条目：持有（真的去建）或待命（同服务器另一个标签在持有）。

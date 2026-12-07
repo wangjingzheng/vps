@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 
 use super::{App, AutoRole, ForwardEntry};
-use crate::proto::{ConnectConfig, ForwardKind, ForwardSpec, ReverseTunnel, UiCommand};
+use crate::proto::{ConnectConfig, ForwardKind, ForwardSpec, ReverseTunnel, ServerProc, UiCommand};
 
 /// 哪台服务器的哪个隧道端口。服务器的端口空间全机共享，所以不含用户名；用 IP 和域名分别
 /// 连同一台机器时认不出是同一台，退回 worker 的「被外部占用」重试。
@@ -62,8 +62,8 @@ pub(super) fn pick_holder(current: Option<u64>, members: &[Member]) -> Option<u6
 pub(super) struct TunnelSlot {
     /// 当前持有者的会话 uid
     pub(super) holder: Option<u64>,
-    /// 最近一次持有这条隧道的连接在服务器上的进程号（改派后交给新持有者认旧连接）
-    pub(super) last_pid: Option<u32>,
+    /// 最近一次持有这条隧道的连接在服务器上的进程（改派后交给新持有者认旧连接）
+    pub(super) last_proc: Option<ServerProc>,
     /// 用户在转发窗口删掉了自动隧道：本次运行不再自动建，直到该键的标签全部关掉
     pub(super) dismissed: bool,
 }
@@ -80,13 +80,13 @@ pub(super) fn readd_specs(forwards: &[ForwardEntry]) -> Vec<ForwardSpec> {
             bind_port: f.bind_port,
             kind: f.kind.clone(),
             retry_when_busy: f.auto.is_some(),
-            stale_pid: f.auto.and(f.server_pid),
+            stale: f.auto.and(f.server_proc),
         })
         .collect()
 }
 
 /// 自动隧道的转发规格：服务器 127.0.0.1:remote_port → 本机 127.0.0.1:local_port。
-pub(super) fn auto_spec(id: u64, t: ReverseTunnel, stale_pid: Option<u32>) -> ForwardSpec {
+pub(super) fn auto_spec(id: u64, t: ReverseTunnel, stale: Option<ServerProc>) -> ForwardSpec {
     ForwardSpec {
         id,
         bind_host: "127.0.0.1".into(),
@@ -96,7 +96,7 @@ pub(super) fn auto_spec(id: u64, t: ReverseTunnel, stale_pid: Option<u32>) -> Fo
             local_port: t.local_port,
         },
         retry_when_busy: true,
-        stale_pid,
+        stale,
     }
 }
 
@@ -143,12 +143,12 @@ pub(super) fn reconcile_key(slot: &mut TunnelSlot, tabs: &mut [TabView]) -> Vec<
             if is_new {
                 f.auto = Some(AutoRole::Holder);
                 // 上一任持有者的连接若还占着端口，由新持有者认出并清掉
-                f.server_pid = slot.last_pid.or(f.server_pid);
+                f.server_proc = slot.last_proc.or(f.server_proc);
                 f.ok = true;
                 f.waiting = false;
                 f.status = crate::i18n::tr("启动中 …", "Starting …").into();
                 if t.connected {
-                    sends.push((t.uid, auto_spec(f.id, t.tunnel, f.server_pid)));
+                    sends.push((t.uid, auto_spec(f.id, t.tunnel, f.server_proc)));
                 }
             } else if f.auto == Some(AutoRole::Holder) {
                 f.auto = Some(AutoRole::Standby);
@@ -168,8 +168,8 @@ pub(super) fn reconcile_key(slot: &mut TunnelSlot, tabs: &mut [TabView]) -> Vec<
                     f.status = standby_text(holder_title.as_deref());
                 }
                 Some(AutoRole::Holder) => {
-                    if let Some(pid) = f.server_pid {
-                        slot.last_pid = Some(pid);
+                    if let Some(p) = f.server_proc {
+                        slot.last_proc = Some(p);
                     }
                 }
                 None => {}
@@ -270,7 +270,7 @@ impl App {
         f.ok = true;
         f.waiting = false;
         f.status = crate::i18n::tr("启动中 …", "Starting …").into();
-        let _ = s.cmd_tx.send(UiCommand::AddForward(auto_spec(f.id, t, f.server_pid)));
+        let _ = s.cmd_tx.send(UiCommand::AddForward(auto_spec(f.id, t, f.server_proc)));
     }
 }
 
@@ -289,7 +289,7 @@ fn auto_entry(id: u64, t: ReverseTunnel) -> ForwardEntry {
         },
         auto: Some(AutoRole::Standby),
         waiting: false,
-        server_pid: None,
+        server_proc: None,
     }
 }
 
@@ -414,9 +414,11 @@ mod tests {
     mod specs {
         use super::super::{auto_spec, readd_specs};
         use crate::app::{AutoRole, ForwardEntry};
-        use crate::proto::{ForwardKind, ReverseTunnel};
+        use crate::proto::{ForwardKind, ReverseTunnel, ServerProc};
 
-        fn entry(id: u64, auto: Option<AutoRole>, server_pid: Option<u32>) -> ForwardEntry {
+        const P7: ServerProc = ServerProc { pid: 7, start: 700 };
+
+        fn entry(id: u64, auto: Option<AutoRole>, server_proc: Option<ServerProc>) -> ForwardEntry {
             ForwardEntry {
                 id,
                 label: String::new(),
@@ -427,21 +429,21 @@ mod tests {
                 kind: ForwardKind::Remote { local_host: "127.0.0.1".into(), local_port: 22 },
                 auto,
                 waiting: false,
-                server_pid,
+                server_proc,
             }
         }
 
         #[test]
-        fn readd_skips_standby_and_carries_stale_pid() {
+        fn readd_skips_standby_and_carries_stale() {
             let mut manual = entry(1, None, None);
             manual.kind = ForwardKind::Local { remote_host: "h".into(), remote_port: 80 };
             let specs = readd_specs(&[
                 manual,
-                entry(2, Some(AutoRole::Holder), Some(7)),
-                entry(3, Some(AutoRole::Standby), Some(8)),
+                entry(2, Some(AutoRole::Holder), Some(P7)),
+                entry(3, Some(AutoRole::Standby), Some(ServerProc { pid: 8, start: 800 })),
             ]);
-            let got: Vec<_> = specs.iter().map(|s| (s.id, s.retry_when_busy, s.stale_pid)).collect();
-            assert_eq!(got, vec![(1, false, None), (2, true, Some(7))]);
+            let got: Vec<_> = specs.iter().map(|s| (s.id, s.retry_when_busy, s.stale)).collect();
+            assert_eq!(got, vec![(1, false, None), (2, true, Some(P7))]);
         }
 
         #[test]
@@ -482,10 +484,10 @@ mod tests {
 
         #[test]
         fn auto_spec_shape() {
-            let s = auto_spec(5, ReverseTunnel { remote_port: 2231, local_port: 22 }, Some(9));
+            let s = auto_spec(5, ReverseTunnel { remote_port: 2231, local_port: 22 }, Some(P7));
             assert_eq!(
-                (s.id, s.bind_host.as_str(), s.bind_port, s.retry_when_busy, s.stale_pid),
-                (5, "127.0.0.1", 2231, true, Some(9))
+                (s.id, s.bind_host.as_str(), s.bind_port, s.retry_when_busy, s.stale),
+                (5, "127.0.0.1", 2231, true, Some(P7))
             );
             assert!(matches!(s.kind, ForwardKind::Remote { ref local_host, local_port: 22 } if local_host == "127.0.0.1"));
         }
@@ -494,7 +496,7 @@ mod tests {
     mod coordination {
         use super::super::*;
         use crate::app::{AutoRole, ForwardEntry};
-        use crate::proto::ReverseTunnel;
+        use crate::proto::{ReverseTunnel, ServerProc};
 
         const T: ReverseTunnel = ReverseTunnel { remote_port: 2231, local_port: 22 };
 
@@ -565,19 +567,20 @@ mod tests {
         }
 
         #[test]
-        fn handover_on_close_carries_last_pid() {
+        fn handover_on_close_carries_last_proc() {
             let mut slot = TunnelSlot::default();
             let mut tabs = vec![tab(1, true), tab(2, true)];
             pass(&mut slot, &mut tabs);
-            tabs[0].forwards.iter_mut().for_each(|f| f.server_pid = Some(77));
+            let p77 = ServerProc { pid: 77, start: 7700 };
+            tabs[0].forwards.iter_mut().for_each(|f| f.server_proc = Some(p77));
             pass(&mut slot, &mut tabs);
-            assert_eq!(slot.last_pid, Some(77));
+            assert_eq!(slot.last_proc, Some(p77));
             tabs.remove(0); // 持有者标签关了
             let sends = pass(&mut slot, &mut tabs);
             assert_eq!(slot.holder, Some(2));
             assert_eq!(auto(&tabs[0]).auto, Some(AutoRole::Holder));
             assert_eq!(sends.len(), 1);
-            assert_eq!((sends[0].0, sends[0].1.stale_pid), (2, Some(77)));
+            assert_eq!((sends[0].0, sends[0].1.stale), (2, Some(p77)));
         }
 
         #[test]
