@@ -189,7 +189,12 @@ impl App {
                                         cancel_del = true;
                                     }
                                 } else {
-                                    if ui.add(egui::Button::new(RichText::new(icon::TRASH).size(12.0).color(Palette::TEXT_DIM)).frame(false)).on_hover_text(crate::i18n::tr("删除", "Delete")).clicked() {
+                                    let del_hover = if fwd.auto.is_some() {
+                                        crate::app::tunnel::auto_delete_hover()
+                                    } else {
+                                        crate::i18n::tr("删除", "Delete")
+                                    };
+                                    if ui.add(egui::Button::new(RichText::new(icon::TRASH).size(12.0).color(Palette::TEXT_DIM)).frame(false)).on_hover_text(del_hover).clicked() {
                                         arm_del = Some(fwd.id);
                                     }
                                     // 编辑：把该条参数回填表单。自动隧道的参数在连接设置里改，不给编辑。
