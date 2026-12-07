@@ -69,7 +69,8 @@ Everything you need for daily SSH work in **one window** — and it stays out of
 - **Working dir restored on reconnect**, so a dropped session comes back where you left it
 
 **Tunneling & batch**
-- **Port forwarding**: local forward + dynamic SOCKS5 proxy
+- **Port forwarding**: local forward + remote forward (-R) + dynamic SOCKS5 proxy
+- **Let AI on the server reach this computer (reverse tunnel)**: tick "Let AI on the server reach this computer" in the connection settings and enter a server port (1024–65535, e.g. `2231`) and a local port (default `22`). Every time you connect to that server, iShell sets up `ssh -R` for you: server `127.0.0.1:2231` → this computer's SSH server, so Claude Code and other programs on the server can reach your projects with `ssh -p 2231 your-local-user@localhost` — no extra terminal window to keep open. This computer needs an SSH server (macOS: System Settings → General → Sharing → Remote Login); on a shared server each person should use a different port. With several tabs on the same server only one holds the tunnel and another takes over when it closes; after a dropped connection iShell recognizes and clears its own stale connection so the tunnel is back within seconds
 - **Jump host / ProxyJump**: reach internal targets through a bastion
 - **Command broadcast**: send a command to every connected session at once
 - **Command snippets**: save frequent commands, send to the current session terminal in one click (optional auto-Enter), persisted
