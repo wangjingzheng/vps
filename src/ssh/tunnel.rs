@@ -131,10 +131,20 @@ pub(super) fn msg_gave_up(port: u16) -> String {
     }
 }
 
+/// 申请监听的结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Listen {
+    Granted,
+    /// 服务器明确拒绝（`RequestDenied`）
+    Denied,
+    /// 连接已经没了（断线中）：不是服务器的问题，安静结束，重连后由重建接着来
+    Gone,
+}
+
 /// 自动隧道要对服务器做的四件事；生产用 [`SshTunnelOps`]，测试用假实现。
 pub(super) trait TunnelOps {
-    /// 申请在服务器 127.0.0.1:port 监听；true = 同意。
-    async fn listen(&mut self, port: u16) -> bool;
+    /// 申请在服务器 127.0.0.1:port 监听。
+    async fn listen(&mut self, port: u16) -> Listen;
     async fn probe(&mut self, port: u16) -> Probe;
     /// 本连接在服务器上的进程号（`echo $PPID`）。
     async fn own_pid(&mut self) -> Option<u32>;
@@ -165,6 +175,8 @@ pub(super) const TIMING: RetryTiming = RetryTiming {
 pub(super) enum Acquire {
     Listening,
     Failed(String),
+    /// 连接断了，什么也不报
+    Gone,
 }
 
 /// 申请监听，直到成功或最终失败。过程中的「等待中」经 `report` 报出。
@@ -184,8 +196,10 @@ pub(super) async fn acquire(
     let mut tried_kill = false;
     let mut free_retry = false;
     loop {
-        if ops.listen(port).await {
-            return Acquire::Listening;
+        match ops.listen(port).await {
+            Listen::Granted => return Acquire::Listening,
+            Listen::Gone => return Acquire::Gone,
+            Listen::Denied => {}
         }
         match ops.probe(port).await {
             Probe::Free if !free_retry => free_retry = true,
@@ -218,8 +232,12 @@ pub(super) struct SshTunnelOps {
 }
 
 impl TunnelOps for SshTunnelOps {
-    async fn listen(&mut self, port: u16) -> bool {
-        self.handle.tcpip_forward("127.0.0.1", port as u32).await.is_ok()
+    async fn listen(&mut self, port: u16) -> Listen {
+        match self.handle.tcpip_forward("127.0.0.1", port as u32).await {
+            Ok(_) => Listen::Granted,
+            Err(russh::Error::RequestDenied) => Listen::Denied,
+            Err(_) => Listen::Gone,
+        }
     }
     async fn probe(&mut self, port: u16) -> Probe {
         match exec_capture(&self.handle, &probe_cmd(port)).await {
@@ -251,9 +269,15 @@ pub async fn run_auto_tunnel(
     let id = spec.id;
     let mut ops = SshTunnelOps { handle: handle.clone() };
     let mut report = |phase, message| sink.send(WorkerEvent::TunnelState { id, phase, message });
-    if let Acquire::Failed(message) = acquire(&mut ops, port, spec.stale_pid, &TIMING, &mut report).await {
-        report(TunnelPhase::Failed, message);
-        return;
+    match acquire(&mut ops, port, spec.stale_pid, &TIMING, &mut report).await {
+        Acquire::Listening => {}
+        Acquire::Gone => return,
+        // 探测途中连接断了，探测会落成「查不出来」：那不是服务器的问题，别弹「服务器拒绝」
+        Acquire::Failed(_) if handle.is_closed() => return,
+        Acquire::Failed(message) => {
+            report(TunnelPhase::Failed, message);
+            return;
+        }
     }
     let key = ("127.0.0.1".to_string(), port as u32);
     remote_fwds
@@ -346,7 +370,7 @@ mod tests {
         /// 假服务器：`listen` 队列取空后一直拒绝；`probe` 队列保留最后一个值反复返回。
         #[derive(Default)]
         struct Fake {
-            listen: VecDeque<bool>,
+            listen: VecDeque<Listen>,
             probe: VecDeque<Probe>,
             own: Option<u32>,
             kill_ok: bool,
@@ -355,9 +379,9 @@ mod tests {
         }
 
         impl TunnelOps for Fake {
-            async fn listen(&mut self, _port: u16) -> bool {
+            async fn listen(&mut self, _port: u16) -> Listen {
                 self.listen_calls += 1;
-                self.listen.pop_front().unwrap_or(false)
+                self.listen.pop_front().unwrap_or(Listen::Denied)
             }
             async fn probe(&mut self, _port: u16) -> Probe {
                 if self.probe.len() > 1 {
@@ -389,7 +413,11 @@ mod tests {
         }
 
         fn fake(listen: &[bool], probe: Vec<Probe>) -> Fake {
-            Fake { listen: listen.iter().copied().collect(), probe: probe.into(), ..Default::default() }
+            Fake {
+                listen: listen.iter().map(|&ok| if ok { Listen::Granted } else { Listen::Denied }).collect(),
+                probe: probe.into(),
+                ..Default::default()
+            }
         }
 
         #[tokio::test]
@@ -473,6 +501,16 @@ mod tests {
             let mut f = fake(&[false, true], vec![Probe::Free]);
             let (r, _) = run(&mut f, None).await;
             assert_eq!(r, Acquire::Listening);
+        }
+
+        #[tokio::test]
+        async fn connection_gone_while_waiting_is_silent() {
+            // 等端口期间网络断了：不能报「服务器拒绝」，安静结束，由重连后的重建接着来
+            let mut f = fake(&[false], vec![Probe::Listening { pid: None }]);
+            f.listen.push_back(Listen::Gone);
+            let (r, reports) = run(&mut f, None).await;
+            assert_eq!(r, Acquire::Gone);
+            assert!(reports.iter().all(|(p, _)| *p == TunnelPhase::Waiting));
         }
 
         #[tokio::test]
