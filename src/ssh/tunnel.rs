@@ -24,23 +24,31 @@ pub(super) enum Probe {
     Unknown,
 }
 
-/// 查端口监听者的远程命令。首行输出用的工具名（SS / NETSTAT / NONE），其后是结果。
+/// 查端口监听者的远程命令。包在 `sh -c` 里（登录 shell 可能是 fish/csh），里面不用单引号。
+/// 输出一行标记 `ISHELL_PROBE=SS|NETSTAT|NONE|FAIL`，其后是结果；登录时打印的杂讯在标记之前，解析时跳过。
+/// 不用 `ss -H`（老版本没有），表头由解析跳过。
 pub(super) fn probe_cmd(port: u16) -> String {
     format!(
-        "if command -v ss >/dev/null 2>&1; then echo SS; ss -Hltnp 'sport = :{port}' 2>/dev/null; \
-         elif command -v netstat >/dev/null 2>&1; then echo NETSTAT; \
-         netstat -an 2>/dev/null | grep -E '[:.]{port}[[:space:]]' | grep -i listen; \
-         else echo NONE; fi"
+        "sh -c 'if command -v ss >/dev/null 2>&1; then \
+         if o=$(ss -ltnp sport = :{port} 2>/dev/null); then echo ISHELL_PROBE=SS; echo \"$o\"; \
+         else echo ISHELL_PROBE=FAIL; fi; \
+         elif command -v netstat >/dev/null 2>&1; then echo ISHELL_PROBE=NETSTAT; \
+         netstat -an 2>/dev/null | grep -E \"[:.]{port}[[:space:]]\" | grep -i listen; \
+         else echo ISHELL_PROBE=NONE; fi'"
     )
 }
 
-/// 解读 [`probe_cmd`] 的输出。
+/// 解读 [`probe_cmd`] 的输出：从最后一个标记行往后读。
 pub(super) fn parse_probe(out: &str, port: u16) -> Probe {
-    let mut lines = out.lines();
-    match lines.next().map(str::trim) {
-        Some("SS") => {
+    let lines: Vec<&str> = out.lines().collect();
+    let Some(at) = lines.iter().rposition(|l| l.trim().starts_with("ISHELL_PROBE=")) else {
+        return Probe::Unknown;
+    };
+    let rest = &lines[at + 1..];
+    match lines[at].trim().trim_start_matches("ISHELL_PROBE=") {
+        "SS" => {
             let suffix = format!(":{port}");
-            for line in lines {
+            for line in rest {
                 let local = line.split_whitespace().nth(3).unwrap_or("");
                 if local.ends_with(&suffix) {
                     let pid = line
@@ -53,8 +61,8 @@ pub(super) fn parse_probe(out: &str, port: u16) -> Probe {
             }
             Probe::Free
         }
-        Some("NETSTAT") => {
-            if lines.any(|l| !l.trim().is_empty()) {
+        "NETSTAT" => {
+            if rest.iter().any(|l| !l.trim().is_empty()) {
                 Probe::Listening { pid: None }
             } else {
                 Probe::Free
@@ -64,16 +72,28 @@ pub(super) fn parse_probe(out: &str, port: u16) -> Probe {
     }
 }
 
-/// 结束旧连接进程的远程命令：只在它确实是 sshd 的连接进程时才 kill；成功时输出 KILLED。
+/// 结束旧连接进程的远程命令：只在它确实是 sshd 的连接进程时才 kill；成功时输出 `ISHELL_KILLED`。
 pub(super) fn kill_cmd(pid: u32) -> String {
     format!(
-        "c=$(cat /proc/{pid}/comm 2>/dev/null); case \"$c\" in sshd-session|sshd) kill {pid} && echo KILLED;; esac"
+        "sh -c 'c=$(cat /proc/{pid}/comm 2>/dev/null); \
+         case \"$c\" in sshd-session|sshd) kill {pid} && echo ISHELL_KILLED;; esac'"
     )
 }
 
-/// 解读 `echo $PPID` 的输出：本连接在服务器上的进程号。
+/// 查本连接在服务器上的进程号：从这个 sh 往上找到第一个 sshd 连接进程（中间隔着几层登录 shell
+/// 都行，fish 也行），输出 `ISHELL_PPID=<pid>`。
+pub(super) const OWN_PID_CMD: &str = "sh -c 'p=$$; while [ \"$p\" -gt 1 ] 2>/dev/null; do \
+     c=$(ps -o comm= -p \"$p\" 2>/dev/null); \
+     case \"$c\" in sshd-session|sshd|*/sshd|*/sshd-session) echo ISHELL_PPID=$p; exit 0;; esac; \
+     p=$(ps -o ppid= -p \"$p\" 2>/dev/null | tr -d \" \"); \
+     done'";
+
+/// 解读 [`OWN_PID_CMD`] 的输出（跳过登录杂讯，只认标记行）。
 pub(super) fn parse_pid(out: &str) -> Option<u32> {
-    out.trim().parse().ok()
+    out.lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("ISHELL_PPID="))
+        .and_then(|v| v.parse().ok())
 }
 
 pub(super) fn msg_listening(port: u16, local_port: u16) -> String {
@@ -146,7 +166,7 @@ pub(super) trait TunnelOps {
     /// 申请在服务器 127.0.0.1:port 监听。
     async fn listen(&mut self, port: u16) -> Listen;
     async fn probe(&mut self, port: u16) -> Probe;
-    /// 本连接在服务器上的进程号（`echo $PPID`）。
+    /// 本连接在服务器上的进程号（[`OWN_PID_CMD`]）。
     async fn own_pid(&mut self) -> Option<u32>;
     /// 结束旧连接进程（远端核对过是 sshd 的连接进程才动手）；true = 已结束。
     async fn kill(&mut self, pid: u32) -> bool;
@@ -248,12 +268,12 @@ impl TunnelOps for SshTunnelOps {
         }
     }
     async fn own_pid(&mut self) -> Option<u32> {
-        exec_capture(&self.handle, "echo $PPID").await.ok().and_then(|o| parse_pid(&o))
+        exec_capture(&self.handle, OWN_PID_CMD).await.ok().and_then(|o| parse_pid(&o))
     }
     async fn kill(&mut self, pid: u32) -> bool {
         exec_capture(&self.handle, &kill_cmd(pid))
             .await
-            .is_ok_and(|o| o.contains("KILLED"))
+            .is_ok_and(|o| o.contains("ISHELL_KILLED"))
     }
 }
 
@@ -296,8 +316,8 @@ pub async fn run_auto_tunnel(
 mod tests {
     use super::*;
 
-    const SS_OWN: &str = "SS\nLISTEN 0      128        127.0.0.1:2231      0.0.0.0:*    users:((\"sshd-session\",pid=307878,fd=12))\n";
-    const SS_OTHER_USER: &str = "SS\nLISTEN 0      128        127.0.0.1:2231      0.0.0.0:*\n";
+    const SS_OWN: &str = "ISHELL_PROBE=SS\nState  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess\nLISTEN 0      128        127.0.0.1:2231      0.0.0.0:*    users:((\"sshd-session\",pid=307878,fd=12))\n";
+    const SS_OTHER_USER: &str = "ISHELL_PROBE=SS\nLISTEN 0      128        127.0.0.1:2231      0.0.0.0:*\n";
 
     #[test]
     fn ss_with_pid() {
@@ -310,51 +330,96 @@ mod tests {
     }
 
     #[test]
-    fn ss_empty_is_free() {
-        assert_eq!(parse_probe("SS\n", 2231), Probe::Free);
+    fn ss_header_only_is_free() {
+        assert_eq!(
+            parse_probe("ISHELL_PROBE=SS\nState  Recv-Q Send-Q Local Address:Port Peer Address:PortProcess\n", 2231),
+            Probe::Free
+        );
     }
 
     #[test]
     fn ss_other_port_is_free() {
-        assert_eq!(parse_probe("SS\nLISTEN 0 128 127.0.0.1:22310 0.0.0.0:*\n", 2231), Probe::Free);
+        assert_eq!(parse_probe("ISHELL_PROBE=SS\nLISTEN 0 128 127.0.0.1:22310 0.0.0.0:*\n", 2231), Probe::Free);
     }
 
     #[test]
     fn ss_ipv6_listener() {
-        assert_eq!(parse_probe("SS\nLISTEN 0 128 [::1]:2231 [::]:*\n", 2231), Probe::Listening { pid: None });
+        assert_eq!(
+            parse_probe("ISHELL_PROBE=SS\nLISTEN 0 128 [::1]:2231 [::]:*\n", 2231),
+            Probe::Listening { pid: None }
+        );
+    }
+
+    #[test]
+    fn ss_several_processes_takes_first_pid() {
+        let out = "ISHELL_PROBE=SS\nLISTEN 0 128 127.0.0.1:2231 0.0.0.0:* users:((\"sshd-session\",pid=5,fd=3),(\"x\",pid=6,fd=4))\n";
+        assert_eq!(parse_probe(out, 2231), Probe::Listening { pid: Some(5) });
+    }
+
+    #[test]
+    fn login_noise_before_marker_is_ignored() {
+        let out = format!("Welcome to the server!\nLISTEN 0 128 127.0.0.1:9 x\n{SS_OWN}");
+        assert_eq!(parse_probe(&out, 2231), Probe::Listening { pid: Some(307878) });
+    }
+
+    #[test]
+    fn ss_failure_is_unknown() {
+        assert_eq!(parse_probe("ISHELL_PROBE=FAIL\n", 2231), Probe::Unknown);
     }
 
     #[test]
     fn netstat_never_has_pid() {
         assert_eq!(
-            parse_probe("NETSTAT\ntcp4 0 0 127.0.0.1.2231 *.* LISTEN\n", 2231),
+            parse_probe("ISHELL_PROBE=NETSTAT\ntcp4 0 0 127.0.0.1.2231 *.* LISTEN\n", 2231),
             Probe::Listening { pid: None }
         );
-        assert_eq!(parse_probe("NETSTAT\n", 2231), Probe::Free);
+        assert_eq!(parse_probe("ISHELL_PROBE=NETSTAT\n", 2231), Probe::Free);
     }
 
     #[test]
     fn no_tool_or_garbage_is_unknown() {
-        assert_eq!(parse_probe("NONE\n", 2231), Probe::Unknown);
+        assert_eq!(parse_probe("ISHELL_PROBE=NONE\n", 2231), Probe::Unknown);
         assert_eq!(parse_probe("", 2231), Probe::Unknown);
+        assert_eq!(parse_probe("SS\nLISTEN 0 128 127.0.0.1:2231 0.0.0.0:*\n", 2231), Probe::Unknown);
+    }
+
+    /// 远程命令都包在 `sh -c '…'` 里（登录 shell 可能是 fish/csh），里面不能再出现单引号。
+    fn wrapped_in_sh(c: &str) -> bool {
+        c.starts_with("sh -c '") && c.ends_with('\'') && c.matches('\'').count() == 2
     }
 
     #[test]
-    fn kill_cmd_checks_comm() {
-        let c = kill_cmd(42);
-        assert!(c.contains("/proc/42/comm") && c.contains("sshd-session|sshd)") && c.contains("kill 42"));
-    }
-
-    #[test]
-    fn pid_parse() {
-        assert_eq!(parse_pid("307878\n"), Some(307878));
-        assert_eq!(parse_pid("x"), None);
+    fn commands_run_under_sh() {
+        assert!(wrapped_in_sh(&probe_cmd(2231)), "{}", probe_cmd(2231));
+        assert!(wrapped_in_sh(&kill_cmd(42)), "{}", kill_cmd(42));
+        assert!(wrapped_in_sh(OWN_PID_CMD), "{OWN_PID_CMD}");
     }
 
     #[test]
     fn probe_cmd_filters_port() {
         let c = probe_cmd(2231);
         assert!(c.contains("sport = :2231") && c.contains("[:.]2231[[:space:]]"));
+        assert!(!c.contains(" -H"), "older ss lacks -H; the parser skips the header");
+    }
+
+    #[test]
+    fn kill_cmd_checks_comm() {
+        let c = kill_cmd(42);
+        assert!(c.contains("/proc/42/comm") && c.contains("sshd-session|sshd)") && c.contains("kill 42"));
+        assert!(c.contains("ISHELL_KILLED"));
+    }
+
+    #[test]
+    fn own_pid_walks_up_to_sshd() {
+        assert!(OWN_PID_CMD.contains("sshd-session") && OWN_PID_CMD.contains("ISHELL_PPID="));
+    }
+
+    #[test]
+    fn pid_parse() {
+        assert_eq!(parse_pid("ISHELL_PPID=307878\n"), Some(307878));
+        assert_eq!(parse_pid("motd line\nISHELL_PPID=12\n"), Some(12));
+        assert_eq!(parse_pid("307878\n"), None);
+        assert_eq!(parse_pid("ISHELL_PPID=x\n"), None);
     }
 
     #[test]
