@@ -23,6 +23,9 @@ pub async fn run_forward(
     sink: UiSink,
 ) {
     match spec.kind.clone() {
+        ForwardKind::Remote { .. } if spec.retry_when_busy => {
+            super::tunnel::run_auto_tunnel(handle, remote_fwds, spec, sink).await;
+        }
         ForwardKind::Remote {
             local_host,
             local_port,
@@ -133,30 +136,33 @@ async fn run_remote_forward(
         },
     });
     // 挂起直到 RemoveForward abort；Drop 时取消远端监听并从表里摘掉。
-    struct Guard {
-        handle: Arc<Handle<ClientHandler>>,
-        remote_fwds: RemoteFwdTable,
-        key: (String, u32),
-    }
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            self.remote_fwds
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&self.key);
-            let h = self.handle.clone();
-            let (addr, port) = self.key.clone();
-            tokio::spawn(async move {
-                let _ = h.cancel_tcpip_forward(addr, port).await;
-            });
-        }
-    }
-    let _guard = Guard {
+    let _guard = RemoteFwdGuard {
         handle,
         remote_fwds,
         key,
     };
     std::future::pending::<()>().await;
+}
+
+/// 远端监听的收尾：任务被 abort（RemoveForward / 断线）时取消远端监听并从表里摘掉。
+pub(super) struct RemoteFwdGuard {
+    pub(super) handle: Arc<Handle<ClientHandler>>,
+    pub(super) remote_fwds: RemoteFwdTable,
+    pub(super) key: (String, u32),
+}
+
+impl Drop for RemoteFwdGuard {
+    fn drop(&mut self) {
+        self.remote_fwds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.key);
+        let h = self.handle.clone();
+        let (addr, port) = self.key.clone();
+        tokio::spawn(async move {
+            let _ = h.cancel_tcpip_forward(addr, port).await;
+        });
+    }
 }
 
 async fn run_local_or_dynamic(handle: Arc<Handle<ClientHandler>>, spec: ForwardSpec, sink: UiSink) {

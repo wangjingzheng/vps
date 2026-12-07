@@ -300,6 +300,8 @@ impl App {
                         remote_host: "127.0.0.1".into(),
                         remote_port: 22,
                     },
+                    retry_when_busy: false,
+                    stale_pid: None,
                 }));
             }
             self.fwd.show = true;

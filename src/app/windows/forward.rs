@@ -141,6 +141,8 @@ impl App {
                                     bind_host: bind,
                                     bind_port: lp,
                                     kind,
+                                    retry_when_busy: false,
+                                    stale_pid: None,
                                 });
                             }
                         }

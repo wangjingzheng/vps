@@ -107,6 +107,8 @@ impl Session {
                             bind_host: f.bind_host.clone(),
                             bind_port: f.bind_port,
                             kind: f.kind.clone(),
+                            retry_when_busy: false,
+                            stale_pid: None,
                         })
                         .collect();
                     for spec in readd {
@@ -173,6 +175,12 @@ impl Session {
                 }
                 WorkerEvent::ProcDetail { pid, cmd, cwd, exe } => {
                     self.proc_detail = Some((pid, cmd, cwd, exe));
+                }
+                WorkerEvent::TunnelState { id, phase, message } => {
+                    if let Some(f) = self.forwards.iter_mut().find(|f| f.id == id) {
+                        f.ok = phase != crate::proto::TunnelPhase::Failed;
+                        f.status = message;
+                    }
                 }
                 WorkerEvent::ForwardStatus { id, ok, message } => {
                     if let Some(f) = self.forwards.iter_mut().find(|f| f.id == id) {

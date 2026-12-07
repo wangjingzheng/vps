@@ -2,12 +2,19 @@
 //! 认出自己之前断开的旧连接并清掉、否则按节奏重试。
 //! 见 docs/superpowers/specs/2026-12-07-auto-reverse-tunnel-design.md 第 5 节。
 
+use std::sync::Arc;
 use std::time::Duration;
 
+use russh::client::Handle;
+
+use super::auth::{exec_capture, RemoteFwdTable};
+use super::forward::RemoteFwdGuard;
+use super::{ClientHandler, UiSink};
 use crate::i18n::{current, Lang};
+use crate::proto::{ForwardKind, ForwardSpec, TunnelPhase, WorkerEvent};
 
 /// 服务器上这个端口的监听情况。
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Probe {
     /// 有人在监听；`pid` 只有在监听者属于本账号且有 `ss -p` 时才拿得到。
     Listening { pid: Option<u32> },
@@ -124,6 +131,141 @@ pub(super) fn msg_gave_up(port: u16) -> String {
     }
 }
 
+/// 自动隧道要对服务器做的四件事；生产用 [`SshTunnelOps`]，测试用假实现。
+pub(super) trait TunnelOps {
+    /// 申请在服务器 127.0.0.1:port 监听；true = 同意。
+    async fn listen(&mut self, port: u16) -> bool;
+    async fn probe(&mut self, port: u16) -> Probe;
+    /// 本连接在服务器上的进程号（`echo $PPID`）。
+    async fn own_pid(&mut self) -> Option<u32>;
+    /// 结束旧连接进程（远端核对过是 sshd 的连接进程才动手）；true = 已结束。
+    async fn kill(&mut self, pid: u32) -> bool;
+}
+
+/// 端口被占用时的重试节奏。
+pub(super) struct RetryTiming {
+    /// 第一次等待（照顾「持有者刚关、端口还没放」的接手）
+    pub first: Duration,
+    /// 之后每次等待
+    pub every: Duration,
+    /// 总时长，超过即放弃
+    pub give_up: Duration,
+    /// 结束旧连接后多久再申请
+    pub after_kill: Duration,
+}
+
+pub(super) const TIMING: RetryTiming = RetryTiming {
+    first: Duration::from_secs(2),
+    every: Duration::from_secs(15),
+    give_up: Duration::from_secs(20 * 60),
+    after_kill: Duration::from_secs(1),
+};
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Acquire {
+    Listening,
+    Failed(String),
+}
+
+/// 申请监听，直到成功或最终失败。过程中的「等待中」经 `report` 报出。
+///
+/// 被拒后查是谁占着端口：是 `stale_pid`（本隧道之前那条已断的连接）且不是当前连接，就结束它再试，
+/// 只试一次；别人占着就等，第一次 `t.first`、之后每 `t.every`，总共 `t.give_up`。没人占着时可能是
+/// 刚放开，立刻再申请一次；仍被拒才判定服务器禁止了转发。
+pub(super) async fn acquire(
+    ops: &mut impl TunnelOps,
+    port: u16,
+    stale_pid: Option<u32>,
+    t: &RetryTiming,
+    report: &mut impl FnMut(TunnelPhase, String),
+) -> Acquire {
+    let start = tokio::time::Instant::now();
+    let mut waited_once = false;
+    let mut tried_kill = false;
+    let mut free_retry = false;
+    loop {
+        if ops.listen(port).await {
+            return Acquire::Listening;
+        }
+        match ops.probe(port).await {
+            Probe::Free if !free_retry => free_retry = true,
+            Probe::Free => return Acquire::Failed(msg_denied(port)),
+            Probe::Unknown => return Acquire::Failed(msg_unknown(port)),
+            Probe::Listening { pid } => {
+                if !tried_kill && pid.is_some() && pid == stale_pid && ops.own_pid().await != stale_pid {
+                    tried_kill = true;
+                    report(TunnelPhase::Waiting, msg_cleaning());
+                    if ops.kill(pid.unwrap_or_default()).await {
+                        tokio::time::sleep(t.after_kill).await;
+                        continue;
+                    }
+                }
+                let waited = start.elapsed();
+                if waited >= t.give_up {
+                    return Acquire::Failed(msg_gave_up(port));
+                }
+                report(TunnelPhase::Waiting, msg_waiting(port, waited));
+                tokio::time::sleep(if waited_once { t.every } else { t.first }).await;
+                waited_once = true;
+            }
+        }
+    }
+}
+
+/// 生产实现：申请监听走 `tcpip-forward`，其余走 exec 通道。
+pub(super) struct SshTunnelOps {
+    pub(super) handle: Arc<Handle<ClientHandler>>,
+}
+
+impl TunnelOps for SshTunnelOps {
+    async fn listen(&mut self, port: u16) -> bool {
+        self.handle.tcpip_forward("127.0.0.1", port as u32).await.is_ok()
+    }
+    async fn probe(&mut self, port: u16) -> Probe {
+        match exec_capture(&self.handle, &probe_cmd(port)).await {
+            Ok(out) => parse_probe(&out, port),
+            Err(_) => Probe::Unknown,
+        }
+    }
+    async fn own_pid(&mut self) -> Option<u32> {
+        exec_capture(&self.handle, "echo $PPID").await.ok().and_then(|o| parse_pid(&o))
+    }
+    async fn kill(&mut self, pid: u32) -> bool {
+        exec_capture(&self.handle, &kill_cmd(pid))
+            .await
+            .is_ok_and(|o| o.contains("KILLED"))
+    }
+}
+
+/// 自动反向隧道任务：申请到监听后登记转发表、报告本连接进程号，然后挂起直到被 abort。
+pub async fn run_auto_tunnel(
+    handle: Arc<Handle<ClientHandler>>,
+    remote_fwds: RemoteFwdTable,
+    spec: ForwardSpec,
+    sink: UiSink,
+) {
+    let ForwardKind::Remote { local_host, local_port } = spec.kind.clone() else {
+        return;
+    };
+    let port = spec.bind_port;
+    let id = spec.id;
+    let mut ops = SshTunnelOps { handle: handle.clone() };
+    let mut report = |phase, message| sink.send(WorkerEvent::TunnelState { id, phase, message });
+    if let Acquire::Failed(message) = acquire(&mut ops, port, spec.stale_pid, &TIMING, &mut report).await {
+        report(TunnelPhase::Failed, message);
+        return;
+    }
+    let key = ("127.0.0.1".to_string(), port as u32);
+    remote_fwds
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone(), (local_host, local_port));
+    let _guard = RemoteFwdGuard { handle, remote_fwds, key };
+    let server_pid = ops.own_pid().await;
+    report(TunnelPhase::Listening { server_pid }, msg_listening(port, local_port));
+    std::future::pending::<()>().await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -193,5 +335,151 @@ mod tests {
     fn waiting_text_units() {
         assert!(msg_waiting(2231, Duration::from_secs(30)).contains("30 秒"));
         assert!(msg_waiting(2231, Duration::from_secs(150)).contains("2 分钟"));
+    }
+
+    mod acquire_loop {
+        use super::super::*;
+        use crate::proto::TunnelPhase;
+        use std::collections::VecDeque;
+        use std::time::Duration;
+
+        /// 假服务器：`listen` 队列取空后一直拒绝；`probe` 队列保留最后一个值反复返回。
+        #[derive(Default)]
+        struct Fake {
+            listen: VecDeque<bool>,
+            probe: VecDeque<Probe>,
+            own: Option<u32>,
+            kill_ok: bool,
+            killed: Vec<u32>,
+            listen_calls: usize,
+        }
+
+        impl TunnelOps for Fake {
+            async fn listen(&mut self, _port: u16) -> bool {
+                self.listen_calls += 1;
+                self.listen.pop_front().unwrap_or(false)
+            }
+            async fn probe(&mut self, _port: u16) -> Probe {
+                if self.probe.len() > 1 {
+                    self.probe.pop_front().unwrap()
+                } else {
+                    self.probe.front().cloned().unwrap_or(Probe::Unknown)
+                }
+            }
+            async fn own_pid(&mut self) -> Option<u32> {
+                self.own
+            }
+            async fn kill(&mut self, pid: u32) -> bool {
+                self.killed.push(pid);
+                self.kill_ok
+            }
+        }
+
+        const FAST: RetryTiming = RetryTiming {
+            first: Duration::from_millis(1),
+            every: Duration::from_millis(2),
+            give_up: Duration::from_millis(30),
+            after_kill: Duration::from_millis(1),
+        };
+
+        async fn run(f: &mut Fake, stale: Option<u32>) -> (Acquire, Vec<(TunnelPhase, String)>) {
+            let mut reports = Vec::new();
+            let r = acquire(f, 2231, stale, &FAST, &mut |p, m| reports.push((p, m))).await;
+            (r, reports)
+        }
+
+        fn fake(listen: &[bool], probe: Vec<Probe>) -> Fake {
+            Fake { listen: listen.iter().copied().collect(), probe: probe.into(), ..Default::default() }
+        }
+
+        #[tokio::test]
+        async fn listens_first_try() {
+            let mut f = fake(&[true], vec![]);
+            let (r, reports) = run(&mut f, None).await;
+            assert_eq!(r, Acquire::Listening);
+            assert!(reports.is_empty());
+        }
+
+        #[tokio::test]
+        async fn kills_own_stale_connection() {
+            let mut f = fake(&[false, true], vec![Probe::Listening { pid: Some(7) }]);
+            f.own = Some(9);
+            f.kill_ok = true;
+            let (r, reports) = run(&mut f, Some(7)).await;
+            assert_eq!(r, Acquire::Listening);
+            assert_eq!(f.killed, vec![7]);
+            assert!(reports.contains(&(TunnelPhase::Waiting, msg_cleaning())));
+        }
+
+        #[tokio::test]
+        async fn never_kills_someone_else() {
+            let mut f = fake(&[false, false, true], vec![Probe::Listening { pid: Some(8) }]);
+            f.own = Some(9);
+            f.kill_ok = true;
+            let (r, _) = run(&mut f, Some(7)).await;
+            assert_eq!(r, Acquire::Listening);
+            assert!(f.killed.is_empty());
+        }
+
+        #[tokio::test]
+        async fn never_kills_without_pid() {
+            let mut f = fake(&[], vec![Probe::Listening { pid: None }]);
+            f.kill_ok = true;
+            let (r, _) = run(&mut f, Some(7)).await;
+            assert_eq!(r, Acquire::Failed(msg_gave_up(2231)));
+            assert!(f.killed.is_empty());
+        }
+
+        #[tokio::test]
+        async fn never_kills_current_connection() {
+            let mut f = fake(&[], vec![Probe::Listening { pid: Some(7) }]);
+            f.own = Some(7);
+            f.kill_ok = true;
+            let (r, _) = run(&mut f, Some(7)).await;
+            assert_eq!(r, Acquire::Failed(msg_gave_up(2231)));
+            assert!(f.killed.is_empty());
+        }
+
+        #[tokio::test]
+        async fn kill_refused_falls_back_to_waiting() {
+            let mut f = fake(&[false, false, true], vec![Probe::Listening { pid: Some(7) }]);
+            f.own = Some(9);
+            f.kill_ok = false;
+            let (r, _) = run(&mut f, Some(7)).await;
+            assert_eq!(r, Acquire::Listening);
+            assert_eq!(f.killed, vec![7], "kill is attempted once only");
+        }
+
+        #[tokio::test]
+        async fn gives_up_after_limit() {
+            let mut f = fake(&[], vec![Probe::Listening { pid: None }]);
+            let t = std::time::Instant::now();
+            let (r, reports) = run(&mut f, None).await;
+            assert_eq!(r, Acquire::Failed(msg_gave_up(2231)));
+            assert!(t.elapsed() >= FAST.give_up);
+            assert!(reports.iter().all(|(p, _)| *p == TunnelPhase::Waiting));
+        }
+
+        #[tokio::test]
+        async fn free_retries_once_then_denied() {
+            let mut f = fake(&[], vec![Probe::Free]);
+            let (r, _) = run(&mut f, None).await;
+            assert_eq!(r, Acquire::Failed(msg_denied(2231)));
+            assert_eq!(f.listen_calls, 2);
+        }
+
+        #[tokio::test]
+        async fn free_then_success() {
+            let mut f = fake(&[false, true], vec![Probe::Free]);
+            let (r, _) = run(&mut f, None).await;
+            assert_eq!(r, Acquire::Listening);
+        }
+
+        #[tokio::test]
+        async fn unknown_fails_fast() {
+            let mut f = fake(&[], vec![Probe::Unknown]);
+            let (r, _) = run(&mut f, None).await;
+            assert_eq!(r, Acquire::Failed(msg_unknown(2231)));
+        }
     }
 }
