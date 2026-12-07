@@ -1,4 +1,4 @@
-use crate::proto::{AuthMethod, ConnectConfig, JumpHost};
+use crate::proto::{AuthMethod, ConnectConfig, JumpHost, ReverseTunnel};
 use crate::store::{self, SavedConnection};
 
 use super::{AuthKind, ConnectForm};
@@ -106,6 +106,9 @@ impl ConnectForm {
         self.forward_agent = false;
         self.forward_x11 = false;
         self.persistent_session = false;
+        self.reverse_tunnel = false;
+        self.rt_remote_port.clear();
+        self.rt_local_port = "22".into();
         self.group.clear();
         self.tags.clear();
         self.use_jump = false;
@@ -141,6 +144,15 @@ impl ConnectForm {
         self.forward_agent = c.forward_agent;
         self.forward_x11 = c.forward_x11;
         self.persistent_session = c.persistent_session;
+        self.reverse_tunnel = c.reverse_tunnel;
+        self.rt_remote_port = match c.reverse_tunnel_remote_port {
+            0 => String::new(),
+            p => p.to_string(),
+        };
+        self.rt_local_port = match c.reverse_tunnel_local_port {
+            0 => "22".into(),
+            p => p.to_string(),
+        };
         self.group = c.group;
         self.tags = c.tags;
         self.use_jump = c.use_jump;
@@ -187,9 +199,9 @@ impl ConnectForm {
             forward_agent: self.forward_agent,
             forward_x11: self.forward_x11,
             persistent_session: self.persistent_session,
-            reverse_tunnel: prev.as_ref().is_some_and(|p| p.reverse_tunnel),
-            reverse_tunnel_remote_port: prev.as_ref().map_or(0, |p| p.reverse_tunnel_remote_port),
-            reverse_tunnel_local_port: prev.as_ref().map_or(22, |p| p.reverse_tunnel_local_port),
+            reverse_tunnel: self.reverse_tunnel,
+            reverse_tunnel_remote_port: self.rt_remote_port.trim().parse().unwrap_or(0),
+            reverse_tunnel_local_port: self.rt_local_port.trim().parse().unwrap_or(22),
             password: self.password.clone(),
             key_path: self.key_path.trim().to_string(),
             passphrase: self.passphrase.clone(),
@@ -378,6 +390,8 @@ impl ConnectForm {
         } else {
             None
         };
+        let reverse_tunnel =
+            parse_tunnel_ports(self.reverse_tunnel, &self.rt_remote_port, &self.rt_local_port)?;
         Ok(ConnectConfig {
             host: self.host.trim().to_string(),
             port,
@@ -390,7 +404,108 @@ impl ConnectForm {
             transport: crate::proto::Transport::Ssh,
             persistent_session: self.persistent_session,
             tmux_session: None,
-            reverse_tunnel: None,
+            reverse_tunnel,
         })
+    }
+}
+
+/// 反向隧道的两个端口：未勾选时忽略（返回 None）；勾选时服务器端口必填、1024–65535
+/// （服务器上普通用户不能监听 1024 以下），本机端口空则 22、须 1–65535。
+pub(super) fn parse_tunnel_ports(
+    enabled: bool,
+    remote: &str,
+    local: &str,
+) -> Result<Option<ReverseTunnel>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    let remote_port = remote
+        .trim()
+        .parse::<u16>()
+        .ok()
+        .filter(|p| *p >= 1024)
+        .ok_or_else(|| {
+            crate::i18n::tr(
+                "隧道的服务器端口需为 1024–65535",
+                "Tunnel server port must be 1024–65535",
+            )
+            .to_string()
+        })?;
+    let local = local.trim();
+    let local_port = if local.is_empty() {
+        22
+    } else {
+        local
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p >= 1)
+            .ok_or_else(|| crate::i18n::tr("隧道的本机端口非法", "Invalid tunnel local port").to_string())?
+    };
+    Ok(Some(ReverseTunnel { remote_port, local_port }))
+}
+
+/// 勾选反向隧道后显示的说明；端口跟着输入框走，未填时用占位。
+pub(super) fn tunnel_hint(remote: &str) -> String {
+    let remote = remote.trim();
+    match crate::i18n::current() {
+        crate::i18n::Lang::Zh => {
+            let port = if remote.is_empty() { "<服务器端口>" } else { remote };
+            format!(
+                "本机需开启 SSH 服务（macOS：系统设置 → 通用 → 共享 → 远程登录）。\
+                 服务器上的程序用 ssh -p {port} 本机用户名@localhost 连回本机。\
+                 服务器多人共用时，每人请用不同的端口。"
+            )
+        }
+        crate::i18n::Lang::En => {
+            let port = if remote.is_empty() { "<server port>" } else { remote };
+            format!(
+                "This computer needs an SSH server (macOS: System Settings → General → Sharing → Remote Login). \
+                 Programs on the server reach this computer with ssh -p {port} your-local-user@localhost. \
+                 If the server is shared, each person should use a different port."
+            )
+        }
+    }
+}
+
+#[cfg(test)]
+mod tunnel_form_tests {
+    use super::{parse_tunnel_ports, tunnel_hint};
+    use crate::proto::ReverseTunnel;
+
+    #[test]
+    fn ports_ignored_when_off() {
+        assert_eq!(parse_tunnel_ports(false, "", "abc"), Ok(None));
+    }
+
+    #[test]
+    fn ports_parsed_when_on() {
+        assert_eq!(
+            parse_tunnel_ports(true, " 2231 ", ""),
+            Ok(Some(ReverseTunnel { remote_port: 2231, local_port: 22 }))
+        );
+        assert_eq!(
+            parse_tunnel_ports(true, "2231", "2200"),
+            Ok(Some(ReverseTunnel { remote_port: 2231, local_port: 2200 }))
+        );
+    }
+
+    #[test]
+    fn remote_port_range_enforced() {
+        for bad in ["", "80", "1023", "65536", "x"] {
+            assert!(parse_tunnel_ports(true, bad, "22").is_err(), "{bad}");
+        }
+        assert!(parse_tunnel_ports(true, "1024", "22").is_ok());
+    }
+
+    #[test]
+    fn local_port_validated() {
+        assert!(parse_tunnel_ports(true, "2231", "0").is_err());
+        assert!(parse_tunnel_ports(true, "2231", "70000").is_err());
+    }
+
+    #[test]
+    fn hint_follows_port() {
+        assert!(tunnel_hint("2231").contains("ssh -p 2231 "));
+        assert!(tunnel_hint("").contains("<服务器端口>"));
     }
 }
