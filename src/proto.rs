@@ -39,6 +39,18 @@ pub struct ConnectConfig {
     /// 本标签的 tmux 会话名。`persistent_session` 时由 `App::spawn_session` 在建标签时定下，
     /// 存在 cfg 里随重连沿用；其余时候为 None。
     pub tmux_session: Option<String>,
+    /// 连上后自动建立的反向隧道（服务器 127.0.0.1:remote_port → 本机 127.0.0.1:local_port）。
+    /// 仅在连接设置里勾选且是 SSH 连接时为 Some。
+    pub reverse_tunnel: Option<ReverseTunnel>,
+}
+
+/// 自动反向隧道的两个端口。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReverseTunnel {
+    /// 服务器上监听的端口（只监听 127.0.0.1）
+    pub remote_port: u16,
+    /// 连回本机的端口（本机 SSH 服务，默认 22）
+    pub local_port: u16,
 }
 
 /// 是否是 [`tmux_session_name`] 生成的名字：`ishell-` 后至少一个 `[A-Za-z0-9_-]`。
@@ -100,6 +112,7 @@ impl ConnectConfig {
             transport: Transport::Local,
             persistent_session: false,
             tmux_session: None,
+            reverse_tunnel: None,
         }
     }
 

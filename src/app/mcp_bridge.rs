@@ -467,6 +467,7 @@ fn connect_config_from_saved(c: &SavedConnection) -> Result<ConnectConfig, Strin
         transport: crate::proto::Transport::Ssh,
         persistent_session: c.persistent_session,
         tmux_session: None,
+        reverse_tunnel: None,
     })
 }
 

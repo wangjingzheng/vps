@@ -44,6 +44,7 @@ impl App {
                         transport: crate::proto::Transport::Ssh,
                         persistent_session: false,
                         tmux_session: None,
+                        reverse_tunnel: None,
                     });
                 }
             }
@@ -336,6 +337,7 @@ impl App {
                     transport: crate::proto::Transport::Ssh,
                     persistent_session: false,
                     tmux_session: None,
+                    reverse_tunnel: None,
                 });
             }
         }
