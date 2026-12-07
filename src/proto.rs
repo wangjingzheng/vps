@@ -427,6 +427,21 @@ pub struct ForwardSpec {
     pub bind_host: String,
     pub bind_port: u16,
     pub kind: ForwardKind,
+    /// 自动反向隧道：被拒且端口被占用时认旧连接、按节奏重试（见 `ssh::tunnel`）。手动转发为 false。
+    pub retry_when_busy: bool,
+    /// 自动反向隧道：之前持有这条隧道的连接在服务器上的进程号；端口正被它占着时可结束它。
+    pub stale_pid: Option<u32>,
+}
+
+/// 自动反向隧道的状态（`WorkerEvent::TunnelState`）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TunnelPhase {
+    /// 已在服务器上监听；`server_pid` 是本连接在服务器上的进程号（查不到为 None）
+    Listening { server_pid: Option<u32> },
+    /// 端口被占用，正在清理旧连接或等待释放
+    Waiting,
+    /// 最终失败（不再自动重试）
+    Failed,
 }
 
 /// Worker -> UI 事件。
@@ -631,6 +646,8 @@ pub enum WorkerEvent {
     },
     /// 端口转发状态更新（监听中 / 失败原因）
     ForwardStatus { id: u64, ok: bool, message: String },
+    /// 自动反向隧道的状态；手动转发仍用 `ForwardStatus`。
+    TunnelState { id: u64, phase: TunnelPhase, message: String },
     /// 错误提示
     Error(String),
     /// 占用分析的一次结果。`id` 对不上窗口里当前那次请求的，直接丢掉。
