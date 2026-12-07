@@ -348,7 +348,15 @@ impl App {
             }
         }
         if let Some(id) = remove_id {
-            if let Some(s) = self.sessions.get_mut(idx) {
+            let is_auto = self
+                .sessions
+                .get(idx)
+                .and_then(|s| s.forwards.iter().find(|f| f.id == id))
+                .is_some_and(|f| f.auto.is_some());
+            if is_auto {
+                // 自动隧道：关掉这台服务器的这条隧道（所有同服务器标签），本次运行不再自动建
+                self.dismiss_tunnel(idx);
+            } else if let Some(s) = self.sessions.get_mut(idx) {
                 s.forwards.retain(|f| f.id != id);
                 let _ = s.cmd_tx.send(UiCommand::RemoveForward(id));
             }
@@ -400,6 +408,9 @@ impl App {
                 bind_host: spec.bind_host.clone(),
                 bind_port: spec.bind_port,
                 kind: spec.kind.clone(),
+                auto: None,
+                waiting: false,
+                server_pid: None,
             });
             let _ = s.cmd_tx.send(UiCommand::AddForward(spec));
         }

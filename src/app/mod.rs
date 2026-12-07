@@ -7,7 +7,7 @@ mod util;
 pub(crate) mod view_state;
 mod widgets;
 pub(in crate::app) use types::{
-    xfer_order, DirectFallback, DirectJob, DocKind, EditorState, EditorTab, FileClip, ForwardEntry,
+    xfer_order, DirectFallback, DirectJob, DocKind, EditorState, EditorTab, FileClip, ForwardEntry, AutoRole,
     ForwardUi, ImageTab, ImageView, KbdPrompt, LocalPeerXfer, PendingPaste, Popups, ProcPopup,
     Relay, RelayPhase, SaveState, Shot, Snippets, TabBar, TabMenu, Transfer, Transfers, XferFilter,
     SAVE_TIMEOUT,
@@ -103,6 +103,8 @@ pub struct App {
     /// 侧栏点了「结束」、等确认的 tmux 会话：(发起的会话 uid, 会话名, 是否有人连着)。
     /// kill 经发起会话的连接执行，确认时该会话已关就作罢。
     pending_tmux_kill: Option<(u64, String, bool)>,
+    /// 自动反向隧道：每个隧道键的持有者与记录（见 `tunnel::reconcile_tunnels`）
+    tunnels: std::collections::HashMap<tunnel::TunnelKey, tunnel::TunnelSlot>,
     /// 已确认可以关闭
     allow_close: bool,
     /// 编辑器状态：放在 Arc<Mutex> 里，供 deferred viewport 回调（'static + Send + Sync，
@@ -254,6 +256,7 @@ impl App {
             pending_close_tab: None,
             pending_close_one: None,
             pending_tmux_kill: None,
+            tunnels: std::collections::HashMap::new(),
             allow_close: false,
             editor_state: Arc::new(Mutex::new(EditorState::default())),
             image: ImageView::default(),

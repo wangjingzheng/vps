@@ -154,6 +154,8 @@ impl App {
         if self.sessions.iter().any(|s| s.connected && s.restore_cwd) {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
         }
+        // 自动反向隧道：标签开关、连上断开之后，确定每台服务器由谁持有隧道。
+        self.reconcile_tunnels();
     }
 
     /// 推进**自动注入**——「重连后恢复工作目录」，以及 AI 专用会话的 OSC 7 / shell 集成片段。

@@ -56,6 +56,8 @@ pub(super) struct Session {
     /// 远端/本机 shell 已发过 `ShellExited`（用户敲 `exit` 等）。随后的 Disconnected
     /// 不得触发自动重连——否则关不掉会话（最多 5 次、~60s）。
     pub(super) shell_exited: bool,
+    /// 断线且不会再自动重连（敲了 exit、自动重连用完、从没连上过）。自动隧道据此改派持有者。
+    pub(super) stopped: bool,
     /// 由 OSC 7 记录的终端工作目录（断线重连后用于 cd 恢复）
     pub(super) last_cwd: String,
     /// 重连后待恢复 cwd
@@ -533,6 +535,7 @@ impl App {
             reconnect_at: None,
             reconnect_tries: 0,
             shell_exited: false,
+            stopped: false,
             last_cwd: String::new(),
             restore_cwd: false,
             restore_cwd_until: None,
@@ -588,6 +591,7 @@ impl App {
         s.kbd_prompt = None;
         s.reconnect_at = None;
         s.shell_exited = false;
+        s.stopped = false;
         s.restore_cwd = wants_cwd_restore(&s.cfg); // 重连成功后尝试 cd 回 last_cwd（保留不清空）
                               // 截止时刻属于**上一轮**连接，必须一并清掉：连接抖动（刚连上又断）时它可能已经
                               // 过期，留着会让这一轮新置下的意图被 `expire_cwd_restore_intents` 当场清掉。
