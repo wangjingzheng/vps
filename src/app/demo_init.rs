@@ -293,7 +293,7 @@ impl App {
                     },
                     auto: None,
                     waiting: false,
-                    server_pid: None,
+                    server_proc: None,
                 });
                 let _ = s.cmd_tx.send(UiCommand::AddForward(ForwardSpec {
                     id,
@@ -304,7 +304,7 @@ impl App {
                         remote_port: 22,
                     },
                     retry_when_busy: false,
-                    stale_pid: None,
+                    stale: None,
                 }));
             }
             self.fwd.show = true;

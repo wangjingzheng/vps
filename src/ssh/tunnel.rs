@@ -11,7 +11,7 @@ use super::auth::{exec_capture, RemoteFwdTable};
 use super::forward::RemoteFwdGuard;
 use super::{ClientHandler, UiSink};
 use crate::i18n::{current, Lang};
-use crate::proto::{ForwardKind, ForwardSpec, TunnelPhase, WorkerEvent};
+use crate::proto::{ForwardKind, ForwardSpec, ServerProc, TunnelPhase, WorkerEvent};
 
 /// 服务器上这个端口的监听情况。
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,28 +72,43 @@ pub(super) fn parse_probe(out: &str, port: u16) -> Probe {
     }
 }
 
-/// 结束旧连接进程的远程命令：只在它确实是 sshd 的连接进程时才 kill；成功时输出 `ISHELL_KILLED`。
-pub(super) fn kill_cmd(pid: u32) -> String {
+/// 结束旧连接进程的远程命令；成功时输出 `ISHELL_KILLED`。
+///
+/// sshd 的连接进程不可转储，普通用户的 `ss -p` 看不到它占着哪个端口，所以在服务器上逐条核对，
+/// 任何一条不满足就什么也不做：
+/// 1. 端口的监听 socket 属于本用户（`/proc/net/tcp{,6}` 的 uid 列；别的用户占着一律不动）；
+/// 2. 进程启动时间和记下的一致（进程号被回收再分配就对不上）；
+/// 3. 进程名是 sshd 的连接进程。
+pub(super) fn kill_cmd(target: ServerProc, port: u16) -> String {
+    let ServerProc { pid, start } = target;
     format!(
-        "sh -c 'c=$(cat /proc/{pid}/comm 2>/dev/null); \
+        "sh -c 'u=$(id -u); \
+         grep -qE \":{port:04X} [0-9A-F]+:[0-9A-F]+ 0A [0-9A-F]+:[0-9A-F]+ [0-9A-F]+:[0-9A-F]+ [0-9A-F]+ +$u \" \
+         /proc/net/tcp /proc/net/tcp6 2>/dev/null || exit 0; \
+         s=$(sed \"s/.*) //\" /proc/{pid}/stat 2>/dev/null | cut -d\" \" -f20); \
+         [ \"$s\" = \"{start}\" ] || exit 0; \
+         c=$(cat /proc/{pid}/comm 2>/dev/null); \
          case \"$c\" in sshd-session|sshd) kill {pid} && echo ISHELL_KILLED;; esac'"
     )
 }
 
-/// 查本连接在服务器上的进程号：从这个 sh 往上找到第一个 sshd 连接进程（中间隔着几层登录 shell
-/// 都行，fish 也行），输出 `ISHELL_PPID=<pid>`。
-pub(super) const OWN_PID_CMD: &str = "sh -c 'p=$$; while [ \"$p\" -gt 1 ] 2>/dev/null; do \
+/// 查本连接在服务器上的进程：从这个 sh 往上找到第一个 sshd 连接进程（中间隔着几层登录 shell
+/// 都行，fish 也行），输出 `ISHELL_PPID=<pid> <启动时间>`；没有 /proc（非 Linux）时启动时间为空。
+pub(super) const OWN_PROC_CMD: &str = "sh -c 'p=$$; while [ \"$p\" -gt 1 ] 2>/dev/null; do \
      c=$(ps -o comm= -p \"$p\" 2>/dev/null); \
-     case \"$c\" in sshd-session|sshd|*/sshd|*/sshd-session) echo ISHELL_PPID=$p; exit 0;; esac; \
+     case \"$c\" in sshd-session|sshd|*/sshd|*/sshd-session) \
+     s=$(sed \"s/.*) //\" /proc/$p/stat 2>/dev/null | cut -d\" \" -f20); \
+     echo ISHELL_PPID=$p $s; exit 0;; esac; \
      p=$(ps -o ppid= -p \"$p\" 2>/dev/null | tr -d \" \"); \
      done'";
 
-/// 解读 [`OWN_PID_CMD`] 的输出（跳过登录杂讯，只认标记行）。
-pub(super) fn parse_pid(out: &str) -> Option<u32> {
-    out.lines()
-        .rev()
-        .find_map(|l| l.trim().strip_prefix("ISHELL_PPID="))
-        .and_then(|v| v.parse().ok())
+/// 解读 [`OWN_PROC_CMD`] 的输出（跳过登录杂讯，只认标记行）。没有启动时间就认不准，返回 None。
+pub(super) fn parse_proc(out: &str) -> Option<ServerProc> {
+    let line = out.lines().rev().find_map(|l| l.trim().strip_prefix("ISHELL_PPID="))?;
+    let mut it = line.split_whitespace();
+    let pid = it.next()?.parse().ok()?;
+    let start = it.next()?.parse().ok()?;
+    Some(ServerProc { pid, start })
 }
 
 pub(super) fn msg_listening(port: u16, local_port: u16) -> String {
@@ -166,10 +181,10 @@ pub(super) trait TunnelOps {
     /// 申请在服务器 127.0.0.1:port 监听。
     async fn listen(&mut self, port: u16) -> Listen;
     async fn probe(&mut self, port: u16) -> Probe;
-    /// 本连接在服务器上的进程号（[`OWN_PID_CMD`]）。
-    async fn own_pid(&mut self) -> Option<u32>;
-    /// 结束旧连接进程（远端核对过是 sshd 的连接进程才动手）；true = 已结束。
-    async fn kill(&mut self, pid: u32) -> bool;
+    /// 本连接在服务器上的进程（[`OWN_PROC_CMD`]）。
+    async fn own_proc(&mut self) -> Option<ServerProc>;
+    /// 结束旧连接进程（服务器端按 [`kill_cmd`] 逐条核对后才动手）；true = 已结束。
+    async fn kill(&mut self, target: ServerProc, port: u16) -> bool;
 }
 
 /// 端口被占用时的重试节奏。
@@ -201,13 +216,14 @@ pub(super) enum Acquire {
 
 /// 申请监听，直到成功或最终失败。过程中的「等待中」经 `report` 报出。
 ///
-/// 被拒后查是谁占着端口：是 `stale_pid`（本隧道之前那条已断的连接）且不是当前连接，就结束它再试，
+/// 被拒后查是谁占着端口：可能是 `stale`（本隧道之前那条已断的连接）且不是当前连接，就请服务器
+/// 核对后结束它再试（看得到占用者时必须正是它；普通用户通常看不到，交给 [`kill_cmd`] 核对），
 /// 只试一次；别人占着就等，第一次 `t.first`、之后每 `t.every`，总共 `t.give_up`。没人占着时可能是
 /// 刚放开，立刻再申请一次；仍被拒才判定服务器禁止了转发。
 pub(super) async fn acquire(
     ops: &mut impl TunnelOps,
     port: u16,
-    stale_pid: Option<u32>,
+    stale: Option<ServerProc>,
     t: &RetryTiming,
     report: &mut impl FnMut(TunnelPhase, String),
 ) -> Acquire {
@@ -226,12 +242,13 @@ pub(super) async fn acquire(
             Probe::Free => return Acquire::Failed(msg_denied(port)),
             Probe::Unknown => return Acquire::Failed(msg_unknown(port)),
             Probe::Listening { pid } => {
-                // 认准了才动：监听者正是记下的旧连接，且查得到当前连接、它不是当前连接
-                let is_stale = pid.is_some() && pid == stale_pid;
-                if !tried_kill && is_stale && ops.own_pid().await.is_some_and(|own| Some(own) != stale_pid) {
+                // 认准了才动：有记下的旧连接；看得到占用者时它必须正是旧连接；查得到当前连接且不是它
+                let target = stale.filter(|s| pid.is_none_or(|p| p == s.pid));
+                let not_me = |own: ServerProc| target.is_some_and(|t| t.pid != own.pid);
+                if !tried_kill && target.is_some() && ops.own_proc().await.is_some_and(not_me) {
                     tried_kill = true;
                     report(TunnelPhase::Waiting, msg_cleaning());
-                    if ops.kill(pid.unwrap_or_default()).await {
+                    if ops.kill(target.unwrap(), port).await {
                         tokio::time::sleep(t.after_kill).await;
                         continue;
                     }
@@ -267,11 +284,11 @@ impl TunnelOps for SshTunnelOps {
             Err(_) => Probe::Unknown,
         }
     }
-    async fn own_pid(&mut self) -> Option<u32> {
-        exec_capture(&self.handle, OWN_PID_CMD).await.ok().and_then(|o| parse_pid(&o))
+    async fn own_proc(&mut self) -> Option<ServerProc> {
+        exec_capture(&self.handle, OWN_PROC_CMD).await.ok().and_then(|o| parse_proc(&o))
     }
-    async fn kill(&mut self, pid: u32) -> bool {
-        exec_capture(&self.handle, &kill_cmd(pid))
+    async fn kill(&mut self, target: ServerProc, port: u16) -> bool {
+        exec_capture(&self.handle, &kill_cmd(target, port))
             .await
             .is_ok_and(|o| o.contains("ISHELL_KILLED"))
     }
@@ -291,7 +308,7 @@ pub async fn run_auto_tunnel(
     let id = spec.id;
     let mut ops = SshTunnelOps { handle: handle.clone() };
     let mut report = |phase, message| sink.send(WorkerEvent::TunnelState { id, phase, message });
-    match acquire(&mut ops, port, spec.stale_pid, &TIMING, &mut report).await {
+    match acquire(&mut ops, port, spec.stale, &TIMING, &mut report).await {
         Acquire::Listening => {}
         Acquire::Gone => return,
         // 探测途中连接断了，探测会落成「查不出来」：那不是服务器的问题，别弹「服务器拒绝」
@@ -307,8 +324,8 @@ pub async fn run_auto_tunnel(
         .unwrap_or_else(|e| e.into_inner())
         .insert(key.clone(), (local_host, local_port));
     let _guard = RemoteFwdGuard { handle, remote_fwds, key };
-    let server_pid = ops.own_pid().await;
-    report(TunnelPhase::Listening { server_pid }, msg_listening(port, local_port));
+    let server_proc = ops.own_proc().await;
+    report(TunnelPhase::Listening { server_proc }, msg_listening(port, local_port));
     std::future::pending::<()>().await;
 }
 
@@ -391,8 +408,8 @@ mod tests {
     #[test]
     fn commands_run_under_sh() {
         assert!(wrapped_in_sh(&probe_cmd(2231)), "{}", probe_cmd(2231));
-        assert!(wrapped_in_sh(&kill_cmd(42)), "{}", kill_cmd(42));
-        assert!(wrapped_in_sh(OWN_PID_CMD), "{OWN_PID_CMD}");
+        assert!(wrapped_in_sh(&kill_cmd(SP, 2231)), "{}", kill_cmd(SP, 2231));
+        assert!(wrapped_in_sh(OWN_PROC_CMD), "{OWN_PROC_CMD}");
     }
 
     #[test]
@@ -402,24 +419,36 @@ mod tests {
         assert!(!c.contains(" -H"), "older ss lacks -H; the parser skips the header");
     }
 
+    const SP: ServerProc = ServerProc { pid: 42, start: 99 };
+
     #[test]
-    fn kill_cmd_checks_comm() {
-        let c = kill_cmd(42);
-        assert!(c.contains("/proc/42/comm") && c.contains("sshd-session|sshd)") && c.contains("kill 42"));
+    fn kill_cmd_checks_identity() {
+        // 普通用户看不到 sshd 连接进程占着哪个端口（进程不可转储），所以在服务器上核对：
+        // 端口的监听 socket 属于本用户、进程启动时间对得上、进程名是 sshd 连接进程
+        let c = kill_cmd(SP, 2231);
+        assert!(c.contains("/proc/net/tcp") && c.contains("/proc/net/tcp6") && c.contains(":08B7 "), "{c}");
+        assert!(c.contains("$(id -u)") && c.contains(" 0A "), "{c}");
+        assert!(c.contains("/proc/42/stat") && c.contains("= \"99\""), "{c}");
+        assert!(c.contains("/proc/42/comm") && c.contains("sshd-session|sshd)") && c.contains("kill 42"), "{c}");
         assert!(c.contains("ISHELL_KILLED"));
     }
 
     #[test]
-    fn own_pid_walks_up_to_sshd() {
-        assert!(OWN_PID_CMD.contains("sshd-session") && OWN_PID_CMD.contains("ISHELL_PPID="));
+    fn own_proc_walks_up_to_sshd() {
+        assert!(OWN_PROC_CMD.contains("sshd-session") && OWN_PROC_CMD.contains("ISHELL_PPID="));
+        assert!(OWN_PROC_CMD.contains("/stat"), "reports the start time too");
     }
 
     #[test]
-    fn pid_parse() {
-        assert_eq!(parse_pid("ISHELL_PPID=307878\n"), Some(307878));
-        assert_eq!(parse_pid("motd line\nISHELL_PPID=12\n"), Some(12));
-        assert_eq!(parse_pid("307878\n"), None);
-        assert_eq!(parse_pid("ISHELL_PPID=x\n"), None);
+    fn proc_parse() {
+        let p = |pid, start| Some(ServerProc { pid, start });
+        assert_eq!(parse_proc("ISHELL_PPID=307878 129964758\n"), p(307878, 129964758));
+        assert_eq!(parse_proc("motd line\nISHELL_PPID=12 34\n"), p(12, 34));
+        // 没有启动时间（不是 Linux）就认不准：不记
+        assert_eq!(parse_proc("ISHELL_PPID=12 \n"), None);
+        assert_eq!(parse_proc("ISHELL_PPID=12 x\n"), None);
+        assert_eq!(parse_proc("307878 1\n"), None);
+        assert_eq!(parse_proc("ISHELL_PPID=x 1\n"), None);
     }
 
     #[test]
@@ -439,9 +468,9 @@ mod tests {
         struct Fake {
             listen: VecDeque<Listen>,
             probe: VecDeque<Probe>,
-            own: Option<u32>,
+            own: Option<ServerProc>,
             kill_ok: bool,
-            killed: Vec<u32>,
+            killed: Vec<ServerProc>,
             listen_calls: usize,
         }
 
@@ -457,11 +486,11 @@ mod tests {
                     self.probe.front().cloned().unwrap_or(Probe::Unknown)
                 }
             }
-            async fn own_pid(&mut self) -> Option<u32> {
+            async fn own_proc(&mut self) -> Option<ServerProc> {
                 self.own
             }
-            async fn kill(&mut self, pid: u32) -> bool {
-                self.killed.push(pid);
+            async fn kill(&mut self, target: ServerProc, _port: u16) -> bool {
+                self.killed.push(target);
                 self.kill_ok
             }
         }
@@ -473,7 +502,11 @@ mod tests {
             after_kill: Duration::from_millis(1),
         };
 
-        async fn run(f: &mut Fake, stale: Option<u32>) -> (Acquire, Vec<(TunnelPhase, String)>) {
+        fn sp(pid: u32) -> ServerProc {
+            ServerProc { pid, start: 1000 + pid as u64 }
+        }
+
+        async fn run(f: &mut Fake, stale: Option<ServerProc>) -> (Acquire, Vec<(TunnelPhase, String)>) {
             let mut reports = Vec::new();
             let r = acquire(f, 2231, stale, &FAST, &mut |p, m| reports.push((p, m))).await;
             (r, reports)
@@ -496,64 +529,80 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn kills_own_stale_connection() {
-            let mut f = fake(&[false, true], vec![Probe::Listening { pid: Some(7) }]);
-            f.own = Some(9);
+        async fn kills_own_stale_connection_when_listener_hidden() {
+            // 真实服务器上普通用户的 ss 看不到 sshd 连接进程：仍按记下的旧连接去清（服务器端再核对）
+            let mut f = fake(&[false, true], vec![Probe::Listening { pid: None }]);
+            f.own = Some(sp(9));
             f.kill_ok = true;
-            let (r, reports) = run(&mut f, Some(7)).await;
+            let (r, reports) = run(&mut f, Some(sp(7))).await;
             assert_eq!(r, Acquire::Listening);
-            assert_eq!(f.killed, vec![7]);
+            assert_eq!(f.killed, vec![sp(7)]);
             assert!(reports.contains(&(TunnelPhase::Waiting, msg_cleaning())));
         }
 
         #[tokio::test]
-        async fn never_kills_someone_else() {
-            let mut f = fake(&[false, false, true], vec![Probe::Listening { pid: Some(8) }]);
-            f.own = Some(9);
+        async fn kills_own_stale_connection_when_listener_visible() {
+            let mut f = fake(&[false, true], vec![Probe::Listening { pid: Some(7) }]);
+            f.own = Some(sp(9));
             f.kill_ok = true;
-            let (r, _) = run(&mut f, Some(7)).await;
+            let (r, _) = run(&mut f, Some(sp(7))).await;
+            assert_eq!(r, Acquire::Listening);
+            assert_eq!(f.killed, vec![sp(7)]);
+        }
+
+        #[tokio::test]
+        async fn never_kills_someone_else() {
+            // 看得到占用者、而且不是记下的旧连接：别人的，不动
+            let mut f = fake(&[false, false, true], vec![Probe::Listening { pid: Some(8) }]);
+            f.own = Some(sp(9));
+            f.kill_ok = true;
+            let (r, _) = run(&mut f, Some(sp(7))).await;
             assert_eq!(r, Acquire::Listening);
             assert!(f.killed.is_empty());
         }
 
         #[tokio::test]
-        async fn never_kills_without_pid() {
+        async fn never_kills_without_remembered_connection() {
             let mut f = fake(&[], vec![Probe::Listening { pid: None }]);
+            f.own = Some(sp(9));
             f.kill_ok = true;
-            let (r, _) = run(&mut f, Some(7)).await;
+            let (r, _) = run(&mut f, None).await;
             assert_eq!(r, Acquire::Failed(msg_gave_up(2231)));
             assert!(f.killed.is_empty());
         }
 
         #[tokio::test]
         async fn never_kills_current_connection() {
-            let mut f = fake(&[], vec![Probe::Listening { pid: Some(7) }]);
-            f.own = Some(7);
-            f.kill_ok = true;
-            let (r, _) = run(&mut f, Some(7)).await;
-            assert_eq!(r, Acquire::Failed(msg_gave_up(2231)));
-            assert!(f.killed.is_empty());
+            for pid in [Some(7), None] {
+                let mut f = fake(&[], vec![Probe::Listening { pid }]);
+                f.own = Some(sp(7));
+                f.kill_ok = true;
+                let (r, _) = run(&mut f, Some(sp(7))).await;
+                assert_eq!(r, Acquire::Failed(msg_gave_up(2231)));
+                assert!(f.killed.is_empty());
+            }
         }
 
         #[tokio::test]
-        async fn never_kills_when_own_pid_unknown() {
+        async fn never_kills_when_own_proc_unknown() {
             // 查不到自己是哪个进程时认不准，一律不动
-            let mut f = fake(&[false, false, true], vec![Probe::Listening { pid: Some(7) }]);
+            let mut f = fake(&[false, false, true], vec![Probe::Listening { pid: None }]);
             f.own = None;
             f.kill_ok = true;
-            let (r, _) = run(&mut f, Some(7)).await;
+            let (r, _) = run(&mut f, Some(sp(7))).await;
             assert_eq!(r, Acquire::Listening);
             assert!(f.killed.is_empty());
         }
 
         #[tokio::test]
         async fn kill_refused_falls_back_to_waiting() {
-            let mut f = fake(&[false, false, true], vec![Probe::Listening { pid: Some(7) }]);
-            f.own = Some(9);
+            // 服务器端核对没通过（不是本用户的监听、启动时间对不上等）：照常等，只试一次
+            let mut f = fake(&[false, false, true], vec![Probe::Listening { pid: None }]);
+            f.own = Some(sp(9));
             f.kill_ok = false;
-            let (r, _) = run(&mut f, Some(7)).await;
+            let (r, _) = run(&mut f, Some(sp(7))).await;
             assert_eq!(r, Acquire::Listening);
-            assert_eq!(f.killed, vec![7], "kill is attempted once only");
+            assert_eq!(f.killed, vec![sp(7)], "kill is attempted once only");
         }
 
         #[tokio::test]
