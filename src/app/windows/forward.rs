@@ -23,6 +23,7 @@ impl App {
         let mut arm_del: Option<u64> = None; // 点垃圾桶 → 进入该行确认态
         let mut cancel_del = false; // 确认态点取消
         let mut edit_id: Option<u64> = None; // 点铅笔 → 把该条回填表单进入编辑
+        let mut retry_click = false; // 自动隧道失败后点「重试」
         let mut cancel_edit = false; // 编辑态点「取消编辑」
         let confirm_del = self.fwd.confirm_del; // 本帧处于确认态的转发 id（快照）
         let mut close_win = false;
@@ -164,8 +165,19 @@ impl App {
                     }
                     for fwd in &s.forwards {
                         ui.horizontal(|ui| {
+                            use crate::app::tunnel::{entry_dot, Dot};
+                            let state = entry_dot(fwd);
                             let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 14.0), Sense::hover());
-                            ui.painter().circle_filled(dot.center(), 4.0, if fwd.ok { Palette::OK } else { Palette::DANGER });
+                            ui.painter().circle_filled(dot.center(), 4.0, match state {
+                                Dot::Ok => Palette::OK,
+                                Dot::Waiting => Palette::WARN,
+                                Dot::Failed => Palette::DANGER,
+                                Dot::Standby => Palette::TEXT_DIM,
+                            });
+                            if fwd.auto.is_some() {
+                                ui.label(RichText::new(crate::i18n::tr("自动", "auto")).color(Palette::ACCENT).size(10.5))
+                                    .on_hover_text(crate::i18n::tr("由连接设置里的反向隧道选项自动建立", "Set up automatically by the connection's reverse tunnel option"));
+                            }
                             ui.label(RichText::new(&fwd.label).size(12.0));
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 if confirm_del == Some(fwd.id) {
@@ -180,14 +192,22 @@ impl App {
                                     if ui.add(egui::Button::new(RichText::new(icon::TRASH).size(12.0).color(Palette::TEXT_DIM)).frame(false)).on_hover_text(crate::i18n::tr("删除", "Delete")).clicked() {
                                         arm_del = Some(fwd.id);
                                     }
-                                    // 编辑：把该条参数回填表单
-                                    if ui.add(egui::Button::new(RichText::new(icon::PENCIL_SIMPLE).size(12.0).color(Palette::TEXT_DIM)).frame(false)).on_hover_text(crate::i18n::tr("编辑", "Edit")).clicked() {
+                                    // 编辑：把该条参数回填表单。自动隧道的参数在连接设置里改，不给编辑。
+                                    if fwd.auto.is_none() && ui.add(egui::Button::new(RichText::new(icon::PENCIL_SIMPLE).size(12.0).color(Palette::TEXT_DIM)).frame(false)).on_hover_text(crate::i18n::tr("编辑", "Edit")).clicked() {
                                         edit_id = Some(fwd.id);
+                                    }
+                                    if fwd.auto == Some(crate::app::AutoRole::Holder) && state == Dot::Failed && ui.add(egui::Button::new(RichText::new(icon::ARROW_CLOCKWISE).size(12.0).color(Palette::TEXT_DIM)).frame(false)).on_hover_text(crate::i18n::tr("重试", "Retry")).clicked() {
+                                        retry_click = true;
                                     }
                                 }
                             });
                         });
-                        ui.label(RichText::new(&fwd.status).color(if fwd.ok { Palette::TEXT_DIM } else { Palette::DANGER }).size(10.5));
+                        let status_color = match crate::app::tunnel::entry_dot(fwd) {
+                            crate::app::tunnel::Dot::Failed => Palette::DANGER,
+                            crate::app::tunnel::Dot::Waiting => Palette::WARN,
+                            _ => Palette::TEXT_DIM,
+                        };
+                        ui.label(RichText::new(&fwd.status).color(status_color).size(10.5));
                         ui.add_space(3.0);
                     }
                 }
@@ -346,6 +366,9 @@ impl App {
             } else if reject {
                 self.fwd.pending_open_bind = None;
             }
+        }
+        if retry_click {
+            self.retry_tunnel(idx);
         }
         if let Some(id) = remove_id {
             let is_auto = self
