@@ -2,6 +2,8 @@
 //! 持有者关闭或不再重连时由仍连着的同服务器标签接手。
 //! 见 docs/superpowers/specs/2026-12-07-auto-reverse-tunnel-design.md 第 4 节。
 
+use std::collections::HashMap;
+
 use super::{App, AutoRole, ForwardEntry};
 use crate::proto::{ConnectConfig, ForwardKind, ForwardSpec, ReverseTunnel, UiCommand};
 
@@ -98,90 +100,143 @@ pub(super) fn auto_spec(id: u64, t: ReverseTunnel, stale_pid: Option<u32>) -> Fo
     }
 }
 
-impl App {
-    /// 每次 `pump_background` 末尾跑一遍：给开了隧道的标签补上自动条目，按隧道键定持有者，
-    /// 只在持有者变化时发 `AddForward`；待命条目写明由哪个标签提供。
-    pub(super) fn reconcile_tunnels(&mut self) {
-        let mut groups: Vec<(TunnelKey, Vec<usize>)> = Vec::new();
-        for (i, s) in self.sessions.iter().enumerate() {
-            let Some(k) = tunnel_key(&s.cfg) else { continue };
-            match groups.iter_mut().find(|(gk, _)| *gk == k) {
-                Some((_, v)) => v.push(i),
-                None => groups.push((k, vec![i])),
+/// 协调时看到的一个标签（只借出要用的字段，便于脱离 App 测试）。
+pub(super) struct TabView<'a> {
+    pub(super) uid: u64,
+    pub(super) title: &'a str,
+    pub(super) connected: bool,
+    pub(super) stopped: bool,
+    pub(super) ever_connected: bool,
+    pub(super) tunnel: ReverseTunnel,
+    pub(super) forwards: &'a mut Vec<ForwardEntry>,
+    pub(super) next_forward: &'a mut u64,
+}
+
+/// 一个隧道键的一次协调：补自动条目、定持有者、写待命说明、记进程号。
+/// 返回要发给各标签 worker 的 `AddForward`（只在持有者变成「已连上的新人」时才有）。
+pub(super) fn reconcile_key(slot: &mut TunnelSlot, tabs: &mut [TabView]) -> Vec<(u64, ForwardSpec)> {
+    let mut sends = Vec::new();
+    if slot.dismissed {
+        return sends;
+    }
+    for t in tabs.iter_mut() {
+        if !t.forwards.iter().any(|f| f.auto.is_some()) {
+            let id = *t.next_forward;
+            *t.next_forward += 1;
+            t.forwards.push(auto_entry(id, t.tunnel));
+        }
+    }
+    let members: Vec<Member> = tabs
+        .iter()
+        .map(|t| Member {
+            uid: t.uid,
+            connected: t.connected,
+            alive: !t.stopped,
+            ever_connected: t.ever_connected,
+        })
+        .collect();
+    let holder = pick_holder(slot.holder, &members);
+    if holder != slot.holder {
+        for t in tabs.iter_mut() {
+            let is_new = Some(t.uid) == holder;
+            let Some(f) = t.forwards.iter_mut().find(|f| f.auto.is_some()) else { continue };
+            if is_new {
+                f.auto = Some(AutoRole::Holder);
+                // 上一任持有者的连接若还占着端口，由新持有者认出并清掉
+                f.server_pid = slot.last_pid.or(f.server_pid);
+                f.ok = true;
+                f.waiting = false;
+                f.status = crate::i18n::tr("启动中 …", "Starting …").into();
+                if t.connected {
+                    sends.push((t.uid, auto_spec(f.id, t.tunnel, f.server_pid)));
+                }
+            } else if f.auto == Some(AutoRole::Holder) {
+                f.auto = Some(AutoRole::Standby);
             }
         }
-        // 该键的标签全关了：忘掉持有者、进程号和「已删除」
-        self.tunnels.retain(|k, _| groups.iter().any(|(gk, _)| gk == k));
+        slot.holder = holder;
+    }
+    let holder_title = holder
+        .and_then(|u| tabs.iter().find(|t| t.uid == u))
+        .map(|t| t.title.to_string());
+    for t in tabs.iter_mut() {
+        for f in t.forwards.iter_mut() {
+            match f.auto {
+                Some(AutoRole::Standby) => {
+                    f.ok = true;
+                    f.waiting = false;
+                    f.status = standby_text(holder_title.as_deref());
+                }
+                Some(AutoRole::Holder) => {
+                    if let Some(pid) = f.server_pid {
+                        slot.last_pid = Some(pid);
+                    }
+                }
+                None => {}
+            }
+        }
+    }
+    sends
+}
 
-        for (key, idxs) in groups {
-            let slot = self.tunnels.entry(key).or_default();
-            if slot.dismissed {
-                continue;
-            }
-            for &i in &idxs {
-                let s = &mut self.sessions[i];
-                let Some(t) = s.cfg.reverse_tunnel else { continue };
-                if !s.forwards.iter().any(|f| f.auto.is_some()) {
-                    let id = s.next_forward;
-                    s.next_forward += 1;
-                    s.forwards.push(auto_entry(id, t));
+/// 用户删掉自动隧道：该键记为已删除、去掉所有标签的自动条目；返回要发 `RemoveForward` 的 `(uid, id)`。
+pub(super) fn dismiss_key(slot: &mut TunnelSlot, tabs: &mut [TabView]) -> Vec<(u64, u64)> {
+    slot.dismissed = true;
+    slot.holder = None;
+    let mut removes = Vec::new();
+    for t in tabs.iter_mut() {
+        for f in t.forwards.iter().filter(|f| f.auto == Some(AutoRole::Holder)) {
+            removes.push((t.uid, f.id));
+        }
+        t.forwards.retain(|f| f.auto.is_none());
+    }
+    removes
+}
+
+/// 该键的标签全关了：忘掉持有者、进程号和「已删除」。
+pub(super) fn prune_slots(slots: &mut HashMap<TunnelKey, TunnelSlot>, live: &[TunnelKey]) {
+    slots.retain(|k, _| live.contains(k));
+}
+
+/// 借出开了隧道、且属于 `key` 的标签。
+fn views_for<'a>(sessions: &'a mut [super::session::Session], key: &TunnelKey) -> Vec<TabView<'a>> {
+    sessions
+        .iter_mut()
+        .filter(|s| tunnel_key(&s.cfg).as_ref() == Some(key))
+        .filter_map(|s| {
+            let tunnel = s.cfg.reverse_tunnel?;
+            Some(TabView {
+                uid: s.uid,
+                title: &s.title,
+                connected: s.connected,
+                stopped: s.stopped,
+                ever_connected: s.was_connected,
+                tunnel,
+                forwards: &mut s.forwards,
+                next_forward: &mut s.next_forward,
+            })
+        })
+        .collect()
+}
+
+impl App {
+    /// 每次 `pump_background` 末尾跑一遍：逐个隧道键协调，只在持有者变化时发 `AddForward`。
+    pub(super) fn reconcile_tunnels(&mut self) {
+        let mut keys: Vec<TunnelKey> = Vec::new();
+        for s in &self.sessions {
+            if let Some(k) = tunnel_key(&s.cfg) {
+                if !keys.contains(&k) {
+                    keys.push(k);
                 }
             }
-            let members: Vec<Member> = idxs
-                .iter()
-                .map(|&i| {
-                    let s = &self.sessions[i];
-                    Member {
-                        uid: s.uid,
-                        connected: s.connected,
-                        alive: !s.stopped,
-                        ever_connected: s.was_connected,
-                    }
-                })
-                .collect();
-            let holder = pick_holder(slot.holder, &members);
-            if holder != slot.holder {
-                for &i in &idxs {
-                    let s = &mut self.sessions[i];
-                    let Some(t) = s.cfg.reverse_tunnel else { continue };
-                    let is_new = Some(s.uid) == holder;
-                    let connected = s.connected;
-                    let Some(f) = s.forwards.iter_mut().find(|f| f.auto.is_some()) else { continue };
-                    if is_new {
-                        f.auto = Some(AutoRole::Holder);
-                        // 上一任持有者的连接若还占着端口，由新持有者认出并清掉
-                        f.server_pid = slot.last_pid.or(f.server_pid);
-                        f.ok = true;
-                        f.waiting = false;
-                        f.status = crate::i18n::tr("启动中 …", "Starting …").into();
-                        if connected {
-                            let _ = s.cmd_tx.send(UiCommand::AddForward(auto_spec(f.id, t, f.server_pid)));
-                        }
-                    } else if f.auto == Some(AutoRole::Holder) {
-                        f.auto = Some(AutoRole::Standby);
-                    }
-                }
-                slot.holder = holder;
-            }
-            let holder_title = holder
-                .and_then(|u| self.sessions.iter().find(|s| s.uid == u))
-                .map(|s| s.title.clone());
-            for &i in &idxs {
-                let s = &mut self.sessions[i];
-                for f in s.forwards.iter_mut() {
-                    match f.auto {
-                        Some(AutoRole::Standby) => {
-                            f.ok = true;
-                            f.waiting = false;
-                            f.status = standby_text(holder_title.as_deref());
-                        }
-                        Some(AutoRole::Holder) => {
-                            if let Some(pid) = f.server_pid {
-                                slot.last_pid = Some(pid);
-                            }
-                        }
-                        None => {}
-                    }
+        }
+        prune_slots(&mut self.tunnels, &keys);
+        for key in keys {
+            let slot = self.tunnels.entry(key.clone()).or_default();
+            let sends = reconcile_key(slot, &mut views_for(&mut self.sessions, &key));
+            for (uid, spec) in sends {
+                if let Some(s) = self.sessions.iter().find(|s| s.uid == uid) {
+                    let _ = s.cmd_tx.send(UiCommand::AddForward(spec));
                 }
             }
         }
@@ -194,16 +249,11 @@ impl App {
             return;
         };
         let slot = self.tunnels.entry(key.clone()).or_default();
-        slot.dismissed = true;
-        slot.holder = None;
-        for s in self.sessions.iter_mut() {
-            if tunnel_key(&s.cfg).as_ref() != Some(&key) {
-                continue;
+        let removes = dismiss_key(slot, &mut views_for(&mut self.sessions, &key));
+        for (uid, id) in removes {
+            if let Some(s) = self.sessions.iter().find(|s| s.uid == uid) {
+                let _ = s.cmd_tx.send(UiCommand::RemoveForward(id));
             }
-            for f in s.forwards.iter().filter(|f| f.auto == Some(AutoRole::Holder)) {
-                let _ = s.cmd_tx.send(UiCommand::RemoveForward(f.id));
-            }
-            s.forwards.retain(|f| f.auto.is_none());
         }
     }
 
@@ -424,6 +474,140 @@ mod tests {
                 (5, "127.0.0.1", 2231, true, Some(9))
             );
             assert!(matches!(s.kind, ForwardKind::Remote { ref local_host, local_port: 22 } if local_host == "127.0.0.1"));
+        }
+    }
+
+    mod coordination {
+        use super::super::*;
+        use crate::app::{AutoRole, ForwardEntry};
+        use crate::proto::ReverseTunnel;
+
+        const T: ReverseTunnel = ReverseTunnel { remote_port: 2231, local_port: 22 };
+
+        struct Tab {
+            uid: u64,
+            title: String,
+            connected: bool,
+            stopped: bool,
+            ever: bool,
+            forwards: Vec<ForwardEntry>,
+            next: u64,
+        }
+
+        fn tab(uid: u64, connected: bool) -> Tab {
+            Tab { uid, title: format!("tab{uid}"), connected, stopped: false, ever: connected, forwards: Vec::new(), next: 1 }
+        }
+
+        fn views(tabs: &mut [Tab]) -> Vec<TabView<'_>> {
+            tabs.iter_mut()
+                .map(|t| TabView {
+                    uid: t.uid,
+                    title: &t.title,
+                    connected: t.connected,
+                    stopped: t.stopped,
+                    ever_connected: t.ever,
+                    tunnel: T,
+                    forwards: &mut t.forwards,
+                    next_forward: &mut t.next,
+                })
+                .collect()
+        }
+
+        fn pass(slot: &mut TunnelSlot, tabs: &mut [Tab]) -> Vec<(u64, crate::proto::ForwardSpec)> {
+            reconcile_key(slot, &mut views(tabs))
+        }
+
+        fn auto(t: &Tab) -> &ForwardEntry {
+            let mut it = t.forwards.iter().filter(|f| f.auto.is_some());
+            let e = it.next().expect("auto entry");
+            assert!(it.next().is_none(), "exactly one auto entry");
+            e
+        }
+
+        #[test]
+        fn one_entry_per_tab_one_holder_one_send() {
+            let mut slot = TunnelSlot::default();
+            let mut tabs = vec![tab(1, true), tab(2, true)];
+            let sends = pass(&mut slot, &mut tabs);
+            assert_eq!(auto(&tabs[0]).auto, Some(AutoRole::Holder));
+            assert_eq!(auto(&tabs[1]).auto, Some(AutoRole::Standby));
+            assert!(auto(&tabs[1]).status.contains("tab1"));
+            assert_eq!(sends.len(), 1);
+            assert_eq!((sends[0].0, sends[0].1.id, sends[0].1.bind_port), (1, auto(&tabs[0]).id, 2231));
+            assert!(pass(&mut slot, &mut tabs).is_empty(), "no resend without a holder change");
+        }
+
+        #[test]
+        fn unconnected_holder_is_left_to_connected_readd() {
+            let mut slot = TunnelSlot::default();
+            let mut tabs = vec![tab(1, false)];
+            assert!(pass(&mut slot, &mut tabs).is_empty());
+            assert_eq!(slot.holder, Some(1));
+            // Connected 到达：readd 负责发，reconcile 不再重复发
+            tabs[0].connected = true;
+            tabs[0].ever = true;
+            assert_eq!(readd_specs(&tabs[0].forwards).len(), 1);
+            assert!(pass(&mut slot, &mut tabs).is_empty());
+        }
+
+        #[test]
+        fn handover_on_close_carries_last_pid() {
+            let mut slot = TunnelSlot::default();
+            let mut tabs = vec![tab(1, true), tab(2, true)];
+            pass(&mut slot, &mut tabs);
+            tabs[0].forwards.iter_mut().for_each(|f| f.server_pid = Some(77));
+            pass(&mut slot, &mut tabs);
+            assert_eq!(slot.last_pid, Some(77));
+            tabs.remove(0); // 持有者标签关了
+            let sends = pass(&mut slot, &mut tabs);
+            assert_eq!(slot.holder, Some(2));
+            assert_eq!(auto(&tabs[0]).auto, Some(AutoRole::Holder));
+            assert_eq!(sends.len(), 1);
+            assert_eq!((sends[0].0, sends[0].1.stale_pid), (2, Some(77)));
+        }
+
+        #[test]
+        fn handover_when_holder_stops() {
+            let mut slot = TunnelSlot::default();
+            let mut tabs = vec![tab(1, true), tab(2, true)];
+            pass(&mut slot, &mut tabs);
+            tabs[0].connected = false;
+            tabs[0].stopped = true;
+            let sends = pass(&mut slot, &mut tabs);
+            assert_eq!(auto(&tabs[0]).auto, Some(AutoRole::Standby));
+            assert_eq!(auto(&tabs[1]).auto, Some(AutoRole::Holder));
+            assert_eq!(sends.iter().map(|(u, _)| *u).collect::<Vec<_>>(), vec![2]);
+        }
+
+        #[test]
+        fn dismissed_key_is_not_rebuilt() {
+            let mut slot = TunnelSlot::default();
+            let mut tabs = vec![tab(1, true), tab(2, true)];
+            pass(&mut slot, &mut tabs);
+            let holder_id = auto(&tabs[0]).id;
+            let removes = dismiss_key(&mut slot, &mut views(&mut tabs));
+            assert_eq!(removes, vec![(1, holder_id)]);
+            assert!(tabs.iter().all(|t| t.forwards.iter().all(|f| f.auto.is_none())));
+            assert!(pass(&mut slot, &mut tabs).is_empty());
+            assert!(tabs.iter().all(|t| t.forwards.is_empty()), "no auto entry recreated");
+        }
+
+        #[test]
+        fn prune_forgets_keys_whose_tabs_all_closed() {
+            let cfg = |port| {
+                let mut c = crate::proto::ConnectConfig::local();
+                c.transport = crate::proto::Transport::Ssh;
+                c.host = "h".into();
+                c.reverse_tunnel = Some(ReverseTunnel { remote_port: port, local_port: 22 });
+                c
+            };
+            let (k1, k2) = (tunnel_key(&cfg(2231)).unwrap(), tunnel_key(&cfg(2232)).unwrap());
+            let mut slots = std::collections::HashMap::new();
+            slots.insert(k1.clone(), TunnelSlot { dismissed: true, ..Default::default() });
+            slots.insert(k2.clone(), TunnelSlot::default());
+            prune_slots(&mut slots, &[k2.clone()]);
+            assert!(!slots.contains_key(&k1));
+            assert!(slots.contains_key(&k2));
         }
     }
 }
