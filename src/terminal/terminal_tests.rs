@@ -1608,6 +1608,35 @@ fn ctrl_c_as_a_copy_event_retracks_the_input_line() {
     assert!(!t.input_untracked);
 }
 
+/// 一帧输入，带上这一帧的修饰键状态（egui 的 `i.modifiers` 来自 `RawInput.modifiers`）。
+fn feed_events_mods(
+    t: &mut Terminal,
+    ctx: &egui::Context,
+    modifiers: egui::Modifiers,
+    events: Vec<egui::Event>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let input = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+        modifiers,
+        events,
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            out = t.collect_input(ui);
+        });
+    });
+    out
+}
+
+/// 用户按住粘贴修饰键（macOS 的 Cmd / 其他平台的 Ctrl）、按下 V 的那一帧：egui-winit 把 V 的
+/// 按下当成粘贴命令吞掉，剪贴板里没有文本时这一帧终端一个事件都收不到，只看得到修饰键按着。
+fn hold_paste_modifier(t: &mut Terminal, ctx: &egui::Context) {
+    let out = feed_events_mods(t, ctx, egui::Modifiers::COMMAND, vec![]);
+    assert!(out.is_empty());
+}
+
 fn key_v(pressed: bool) -> egui::Event {
     egui::Event::Key {
         key: egui::Key::V,
@@ -1646,7 +1675,8 @@ fn a_ctrl_v_swallowed_by_egui_is_recovered_on_release() {
     // 2) 剪贴板里没有文本（图片 / 空）：egui 什么都不发，只剩一个 V 松开。
     //    无头环境里拿不到剪贴板图片，因此走「空剪贴板」那条：补发 0x16。
     let mut t = Terminal::new();
-    let out = feed_events(&mut t, &ctx, vec![key_v(false)]);
+    hold_paste_modifier(&mut t, &ctx);
+    let out = feed_events_mods(&mut t, &ctx, egui::Modifiers::COMMAND, vec![key_v(false)]);
     assert_eq!(
         out,
         vec![0x16],
@@ -1669,6 +1699,7 @@ fn a_ctrl_v_swallowed_by_egui_is_recovered_on_release() {
 fn recovery_does_not_depend_on_which_key_is_released_first() {
     let ctx = egui::Context::default();
     let mut t = Terminal::new();
+    hold_paste_modifier(&mut t, &ctx);
     // 用户先松开 Ctrl（修饰键归零），再松开 V
     let out = feed_events(
         &mut t,
@@ -1682,6 +1713,46 @@ fn recovery_does_not_depend_on_which_key_is_released_first() {
         }],
     );
     assert_eq!(out, vec![0x16], "先松 Ctrl 再松 V 时漏掉了这一下按键");
+}
+
+/// 「打字打着打着自动冒出 [Image #1]」的回归门禁。
+///
+/// macOS 上 winit 对输入法接手的按键**不发按下**，但输入法回到空闲后**照发松开**。拼音里
+/// ü 写作 v（考虑 kaolv、效率 xiaolv、策略 celve、女 nv……），手快时空格（上屏）先按下、
+/// v 后松开：终端就看到「V 的松开、没有 V 的按下」。旧判据把它当成被 egui 吞掉的 Ctrl+V，
+/// 剪贴板里恰好有图（截图、拷过的文件图标）就把图贴了出去；没有图就往远端发一个 0x16。
+/// 被吞的粘贴一定按着粘贴修饰键，打字的这一下没有。
+#[test]
+fn ime_commit_before_v_release_is_not_a_paste() {
+    let ctx = egui::Context::default();
+    let mut t = Terminal::new();
+    let _ = feed_events(&mut t, &ctx, vec![egui::Event::Ime(egui::ImeEvent::Preedit("kao lü".into()))]);
+    let out = feed_events(
+        &mut t,
+        &ctx,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit(String::new())),
+            egui::Event::Ime(egui::ImeEvent::Commit("考虑".into())),
+            key_v(false),
+        ],
+    );
+    assert_eq!(out, "考虑".as_bytes().to_vec(), "拼音里的 v 松开被当成了粘贴（贴图或补发 0x16）");
+}
+
+/// 之前按过别的 Cmd 快捷键（如 Cmd+C 拷贝），随后打中文时同样不能误判：修饰键松开以后
+/// 又有了输入，那一次「按住」就作废了。
+#[test]
+fn an_earlier_shortcut_does_not_arm_a_later_v_release() {
+    let ctx = egui::Context::default();
+    let mut t = Terminal::new();
+    hold_paste_modifier(&mut t, &ctx); // 例如 Cmd+C
+    let _ = feed_events(&mut t, &ctx, vec![egui::Event::Ime(egui::ImeEvent::Preedit("nü".into()))]);
+    let out = feed_events(
+        &mut t,
+        &ctx,
+        vec![egui::Event::Ime(egui::ImeEvent::Commit("女".into())), key_v(false)],
+    );
+    assert_eq!(out, "女".as_bytes().to_vec(), "早先按过的 Cmd 让后来打字的 v 被当成了粘贴");
 }
 
 /// 输入法在组字**半路没了**（fcitx 崩溃/重启、远程桌面会话切换）时，`Ime(Disabled)` 永远
@@ -2500,6 +2571,7 @@ fn mouse_reports_and_swallowed_paste_count_as_user_input() {
 
     // 被 egui-winit 吞掉按下事件的 Ctrl+V：只有松开事件到达，补发 0x16
     let mut t = Terminal::new();
+    hold_paste_modifier(&mut t, &ctx);
     let out = feed_events(&mut t, &ctx, vec![key_v(false)]);
     assert_eq!(out, vec![0x16], "前提：补发了 0x16");
     assert!(!t.never_typed());

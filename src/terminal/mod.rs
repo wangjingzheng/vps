@@ -130,9 +130,14 @@ pub struct Terminal {
     /// 里那段关于 egui-winit 在按下时就吞掉 Ctrl+V 的说明。
     saw_text_paste: bool,
     /// 上一次 V **按下**的事件有没有到达过我们。裸 V 会到；被 egui-winit 当成粘贴命令吞掉的
-    /// Ctrl+V / Ctrl+Shift+V 不会到。这正是「这一下 V 是不是粘贴」的判据，且不依赖修饰键
-    /// 状态——松开 Ctrl 和松开 V 的先后是任意的，按修饰键判会时灵时不灵。
+    /// Ctrl+V / Ctrl+Shift+V 不会到。这是「这一下 V 是不是粘贴」的判据之一，另一条是
+    /// `paste_chord`（输入法吞掉的 v 也没有按下）。不看**松开时**的修饰键——松开 Ctrl 和
+    /// 松开 V 的先后是任意的，按松开时的修饰键判会时灵时不灵。
     saw_v_press: bool,
+    /// 粘贴修饰键（macOS 的 Cmd / 其他平台的 Ctrl，即 egui 的 `modifiers.command`）按着、
+    /// 之后还没有别的输入。egui 只在按着它时才吞掉 V 的按下，所以「被吞的粘贴」必须有它；
+    /// 输入法吞掉 v 的按下、只留下松开（拼音 ü）时没有它。见 `collect_input` 里 V 松开的分支。
+    paste_chord: bool,
     /// 终端配色索引（见 TERM_THEMES）；全局共享，切一个即全部同步
     theme: u8,
     /// 当前输入行的影子缓冲（用于前缀历史搜索）
@@ -346,6 +351,7 @@ impl Terminal {
             paste_image: None,
             saw_text_paste: false,
             saw_v_press: false,
+            paste_chord: false,
             held_btns: HeldButtons::default(),
             right_fwd: false,
             clipboard_note: None,
@@ -801,6 +807,7 @@ impl Terminal {
             // 焦点换了，这对标记就不成对了，留着会让下一次粘贴判断出错。
             self.saw_v_press = false;
             self.saw_text_paste = false;
+            self.paste_chord = false;
         }
 
         // 关键：终端聚焦时锁定 Tab / 方向键 / Esc，使其传给 shell（修复 Tab 补全），
