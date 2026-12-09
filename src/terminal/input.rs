@@ -27,6 +27,10 @@ impl Terminal {
         }
         // 组字状态自愈的两个信号（判定放在循环后，见那里的说明）
         let ime_seen = events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
+        // 这一帧粘贴修饰键按着：之后的 V 松开才可能是被 egui 吞掉按下的粘贴（见 V 松开分支）
+        if ui.input(|i| i.modifiers.command) {
+            self.paste_chord = true;
+        }
         let plain_text_seen = events.iter().any(|e| matches!(e, egui::Event::Text(_)));
         for ev in events {
             // 记录用户输入时刻：自动注入（如 MCP 配对 export）必须等用户停笔的安全信号
@@ -38,6 +42,16 @@ impl Terminal {
                     self.last_input_at = Some(std::time::Instant::now());
                 }
                 _ => {}
+            }
+            // 按住修饰键之后又有了别的输入（打字、组字、别的快捷键）：那一次「按住」作废
+            if matches!(
+                &ev,
+                egui::Event::Text(_)
+                    | egui::Event::Paste(_)
+                    | egui::Event::Ime(egui::ImeEvent::Preedit(_) | egui::ImeEvent::Commit(_))
+                    | egui::Event::Key { pressed: true, .. }
+            ) {
+                self.paste_chord = false;
             }
             // 诊断（`RUST_LOG=ishell=trace` 可见）：把到达终端的按键/文本/IME 事件原样记下。
             // 输入法类问题（组字不显示、按 Shift 丢字等）光看现象必然靠猜——必须先知道
@@ -127,7 +141,12 @@ impl Terminal {
                     // 粘贴命令（Ctrl+V 或 Ctrl+Shift+V，`is_paste_command` 只看 command 不看
                     // shift）。**不能**改看松开时的 `modifiers.ctrl`——先松 Ctrl 还是先松 V
                     // 完全取决于用户手指，先松 Ctrl 的话这里读到的 ctrl 已经是 false 了。
-                    let was_swallowed_paste = !self.saw_v_press;
+                    //
+                    // 还要有粘贴修饰键：macOS 上 winit 对输入法接手的按键不发按下、却照发松开。
+                    // 拼音的 ü 写作 v，手快时空格上屏先于 v 松开，就是一个「没有按下的 V 松开」；
+                    // 只看按下有没有到，会把这一下当成粘贴，剪贴板里有图就自动贴出 [Image #1]。
+                    let was_swallowed_paste =
+                        !self.saw_v_press && (self.paste_chord || modifiers.command);
                     if was_swallowed_paste && !self.saw_text_paste {
                         self.grab_clipboard_image();
                         // 连图都没有（空剪贴板）：裸 Ctrl+V 按普通终端的样子发 0x16；
@@ -141,6 +160,7 @@ impl Terminal {
                     }
                     self.saw_text_paste = false;
                     self.saw_v_press = false;
+                    self.paste_chord = false;
                 }
                 egui::Event::Copy => {
                     let insert = physical_key_down(VK_INSERT);
