@@ -11,6 +11,15 @@ use super::view_state::*;
 /// 侧栏右键菜单的最小宽度（pt，随 UI 缩放一起放大）。
 const MENU_MIN_W: f32 = 190.0;
 
+/// 本 fork（非官方修改版）的仓库：朋友从这里的 Releases 下载更新。
+const FORK_REPO_URL: &str = "https://github.com/wangjingzheng/vps";
+/// 原版仓库，「关于」里注明出处。
+const UPSTREAM_REPO_URL: &str = "https://github.com/wqkx/ishell";
+
+fn fork_releases_url() -> String {
+    format!("{FORK_REPO_URL}/releases")
+}
+
 pub fn view_context_menu(resp: &egui::Response) {
     resp.context_menu(|ui| {
         // 菜单项不换行，避免较长英文项折行
@@ -460,7 +469,18 @@ pub(crate) fn about_window(ctx: &egui::Context) {
                         RichText::new(crate::i18n::tr("项目主页", "Repository"))
                             .color(Palette::TEXT_DIM),
                     );
-                    ui.hyperlink_to("github.com/wqkx/ishell", "https://github.com/wqkx/ishell");
+                    ui.hyperlink_to(
+                        FORK_REPO_URL.trim_start_matches("https://"),
+                        FORK_REPO_URL,
+                    );
+                    ui.end_row();
+                    ui.label(
+                        RichText::new(crate::i18n::tr("基于", "Based on")).color(Palette::TEXT_DIM),
+                    );
+                    ui.hyperlink_to(
+                        crate::i18n::tr("wqkx/ishell（原版）", "wqkx/ishell (upstream)"),
+                        UPSTREAM_REPO_URL,
+                    );
                     ui.end_row();
                     ui.label(
                         RichText::new(crate::i18n::tr("下载发布", "Releases"))
@@ -468,7 +488,7 @@ pub(crate) fn about_window(ctx: &egui::Context) {
                     );
                     ui.hyperlink_to(
                         crate::i18n::tr("最新版本与各平台包", "Latest & platform builds"),
-                        "https://github.com/wqkx/ishell/releases",
+                        fork_releases_url(),
                     );
                     ui.end_row();
                     ui.label(
@@ -800,4 +820,15 @@ pub(crate) fn flat_button(ui: &mut egui::Ui, text: &RichText, tip: &str) -> bool
             .clicked();
     });
     clicked
+}
+
+#[cfg(test)]
+mod fork_link_tests {
+    /// 「关于」里的项目主页和下载链接指向本 fork（朋友从这里下载更新），同时注明原版出处。
+    #[test]
+    fn about_links_point_to_the_fork_and_credit_upstream() {
+        assert_eq!(super::FORK_REPO_URL, "https://github.com/wangjingzheng/vps");
+        assert_eq!(super::fork_releases_url(), "https://github.com/wangjingzheng/vps/releases");
+        assert_eq!(super::UPSTREAM_REPO_URL, "https://github.com/wqkx/ishell");
+    }
 }
