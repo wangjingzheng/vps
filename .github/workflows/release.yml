@@ -28,8 +28,13 @@ jobs:
           # 用它是否非空来判断要不要处理。
           - { os: ubuntu-22.04,     target: x86_64-unknown-linux-gnu,  asset: ishell-linux-x86_64,  mcp_asset: ishell-mcp-linux-x86_64 }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, asset: ishell-linux-aarch64, mcp_asset: ishell-mcp-linux-aarch64 }
-          - { os: macos-15,         target: aarch64-apple-darwin,     asset: ishell-macos-aarch64, mcp_asset: ishell-mcp-macos-aarch64 }
-          - { os: macos-15,         target: x86_64-apple-darwin,      asset: ishell-macos-x86_64,  mcp_asset: ishell-mcp-macos-x86_64 }
+          # 两个 Mac 包都在 Intel 机器（macos-15-intel）上编：Apple 芯片的包是交叉编译出来的。
+          # 2026-11 起 GitHub 的 Apple 芯片编译机（macos-15 / macos-26）长期不够用，任务常排队
+          # 15 分钟后被取消（"The job was not acquired by Runner of type hosted even after
+          # multiple attempts"），见 actions/runner-images#15291；Intel 机器基本不受影响。
+          # macos-15-intel 是最后一个 Intel 镜像，GitHub 停用它之后改回 macos-15。
+          - { os: macos-15-intel,   target: aarch64-apple-darwin,     asset: ishell-macos-aarch64, mcp_asset: ishell-mcp-macos-aarch64 }
+          - { os: macos-15-intel,   target: x86_64-apple-darwin,      asset: ishell-macos-x86_64,  mcp_asset: ishell-mcp-macos-x86_64 }
           - { os: windows-latest,   target: x86_64-pc-windows-msvc,   asset: ishell-windows-x86_64,  mcp_asset: "" }
     runs-on: ${{ matrix.os }}
     steps:

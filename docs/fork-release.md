@@ -52,6 +52,7 @@ git push -f github feature/improvements && git push github v0.30.4-vps.1
     git tag -d vX && git push github :refs/tags/vX
     ```
     然后在 GitHub 网页上删除那个 Release。
+- **Mac 任务排队 15 分钟后被取消**，提示「The job was not acquired by Runner of type hosted even after multiple attempts」：这是 GitHub 的 Mac 编译机器不够用，任务一步都没执行，不是代码的问题（见 actions/runner-images#15291）。在这次运行的页面右上角点「Re-run jobs → Re-run failed jobs」，只重跑失败的任务；已经编好的平台不用重编，正式发版时最后的发布步骤会跟着自动重跑。发布流程目前把两个 Mac 包都放在 Intel 机器上编，就是为了避开这个问题。
 - **标签和 Cargo.toml 的版本对不上**：用脚本发版不会出现这种情况。手动改过版本号的话，按上面的方法删掉标签，再用脚本重发。
 
 ## 只属于 fork 的提交
