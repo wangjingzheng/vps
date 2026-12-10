@@ -960,14 +960,18 @@ fn cap_output_for_ai(output: String) -> String {
     format!("[输出过长，已截断保留末尾部分]\n{}", &output[start..])
 }
 
-/// 4 字节随机后缀（十六进制），拼进跨会话拷贝的一次性 marker——`op_id`（纳秒时间戳）本身
-/// 已经足够不重复，这里只是防止极端情况下同一纳秒内发起多次调用导致 marker 撞车。
+/// 8 字节（64 位）随机后缀（16 位十六进制），用于 `run_command` 回退哨兵防伪造及跨会话拷贝
+/// 的一次性 marker 防撞车。
 fn rand_marker_suffix() -> String {
-    let mut b = [0_u8; 4];
+    let mut b = [0_u8; 8];
     if getrandom::getrandom(&mut b).is_err() {
-        // 极罕见回退：不追求密码学随机性，只要求不同并发调用之间大概率不撞车即可。
-        let seed = (std::process::id() as u64) ^ (&b as *const _ as u64);
-        b.copy_from_slice(&seed.to_le_bytes()[..4]);
+        // 极罕见回退：混入时间、PID 与栈地址，确保不同并发调用之间大概率不撞车。
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        let seed = t ^ ((std::process::id() as u64) << 32) ^ (&b as *const _ as u64);
+        b.copy_from_slice(&seed.to_le_bytes());
     }
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -1145,7 +1149,11 @@ where
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if g.len() > 256 {
-            g.retain(|_, sem| sem.available_permits() < MAX_REMOTE_HANDSHAKES_PER_SESSION);
+            // 仅清理既无人持有 Arc 引用（规避刚 clone 尚未 try_acquire 的竞态）又无占用名额的空闲会话桶。
+            g.retain(|_, sem| {
+                Arc::strong_count(sem) > 1
+                    || sem.available_permits() < MAX_REMOTE_HANDSHAKES_PER_SESSION
+            });
         }
         Arc::clone(
             g.entry(session_uid)
@@ -1357,7 +1365,10 @@ const MAX_MCP_HANDSHAKES: usize = 64;
 /// 文件流一起限死。别把那段"多余的"拆包代码优化掉。
 const MAX_MCP_LINE_BYTES: u64 = 32 * 1024 * 1024;
 /// 首行读取超时：连上但迟迟不发完整一行的连接（占位攻击/半开连接）不能无限占着任务和 fd。
-const FIRST_LINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 已通过认证的连接在发送业务请求行（含大 `write_file` JSON）前的超时：与代理侧写大请求的
+/// 放宽上限（约 158s）对齐，避免慢链路上的大 `write_file` 在 30s 时被服务端提前掐断。
+/// 注意未认证握手阶段使用单独的 `AUTH_LINE_TIMEOUT`（5s/15s），不受此值影响。
+const FIRST_LINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(180);
 
 /// 等 worker 给出下载传输判定（trailer）的上限。字节流都已经发完才轮到它，正常是立等可取；
 /// 这个超时只防「worker 卡死导致连接和信号量名额被永久占住」，不该在正常使用中被触发。
@@ -1877,20 +1888,10 @@ async fn serve_conn<R, W>(
             return;
         }
         ctx.request_repaint();
-        let mut wake = tokio::time::interval(std::time::Duration::from_millis(150));
-        wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        wake.tick().await;
-        let mut resp_rx = resp_rx;
-        let resp = loop {
-            tokio::select! {
-                biased;
-                r = &mut resp_rx => break r.unwrap_or(McpResponse {
-                    id,
-                    result: Err("iShell 未能处理该请求（可能已关闭）".into()),
-                }),
-                _ = wake.tick() => ctx.request_repaint(),
-            }
-        };
+        let resp = resp_rx.await.unwrap_or(McpResponse {
+            id,
+            result: Err("iShell 未能处理该请求（可能已关闭）".into()),
+        });
         let is_err = resp.result.is_err();
         write_json_line(w, &resp).await;
         // App 校验拒绝（会话不存在/路径非法/并发满/未授权）或传输中途失败时，调用方此刻
@@ -1944,14 +1945,10 @@ async fn serve_conn<R, W>(
             return;
         }
         ctx.request_repaint();
-        // 拆掉 Take 后监听对端断开，避免下载准备期间调用方已取消却一直占着 work_limit；
-        // 等待期间每 150ms 补催一帧，避免 0 会话空闲窗口丢失单次跨线程 request_repaint。
+        // 拆掉 Take 后监听对端断开，避免下载准备期间调用方已取消却一直占着 work_limit。
         let mut raw_r = lines.into_inner().into_inner().into_inner();
         let mut probe = [0u8; 256];
         let mut dl_rx = dl_rx;
-        let mut wake = tokio::time::interval(std::time::Duration::from_millis(150));
-        wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        wake.tick().await;
         let dl_res = loop {
             tokio::select! {
                 biased;
@@ -1963,7 +1960,6 @@ async fn serve_conn<R, W>(
                     }
                     Ok(_) => {}
                 },
-                _ = wake.tick() => ctx.request_repaint(),
             }
         };
         let outcome: Result<crate::proto::DownloadStreamSource, String> = match dl_res {
@@ -2031,7 +2027,7 @@ async fn serve_conn<R, W>(
         }
         return;
     }
-    let (resp_tx, mut resp_rx) = oneshot::channel();
+    let (resp_tx, resp_rx) = oneshot::channel();
     if tx
         .send(McpCall {
             req,
@@ -2048,12 +2044,9 @@ async fn serve_conn<R, W>(
     ctx.request_repaint(); // 唤醒 UI 线程尽快排空这条请求
     // 摘掉 Take 包装：若请求行恰好等于 MAX_MCP_LINE_BYTES，继续读 Take 会立刻返回合成 EOF 误杀请求；
     // 同时忽略对端多发的字节，只在读到真实 EOF 或错误时判定调用方已断开。
-    // 仅在请求在途期间每 150ms 补催一帧（彻底替代空闲窗口常驻 150ms 重绘），既防单次唤醒丢失又零空闲功耗。
     let mut raw_r = lines.into_inner().into_inner().into_inner();
     let mut probe = [0u8; 256];
-    let mut wake = tokio::time::interval(std::time::Duration::from_millis(150));
-    wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    wake.tick().await;
+    let mut resp_rx = resp_rx;
     let resp = loop {
         tokio::select! {
             biased;
@@ -2068,7 +2061,6 @@ async fn serve_conn<R, W>(
                 }
                 Ok(_) => {}
             },
-            _ = wake.tick() => ctx.request_repaint(),
         }
     };
     write_json_line(w, &resp).await;
@@ -5401,5 +5393,39 @@ mod forwarded_conn_tests {
         let resp = read_reply(r).await;
         assert_eq!(resp.id, 12);
         assert!(matches!(resp.result, Ok(McpReqResult::Sessions(ref v)) if v.is_empty()));
+    }
+
+    /// 单个远端 SSH 会话打满自己的 16 个握手名额后会被拒绝，但绝不饿死其它远端会话。
+    #[tokio::test]
+    async fn per_session_remote_handshake_limit_does_not_starve_other_sessions() {
+        let (hub, _rx) = test_hub(MAX_MCP_HANDSHAKES);
+        let mut hold = Vec::new();
+        for _ in 0..MAX_REMOTE_HANDSHAKES_PER_SESSION {
+            let (caller, ours) = tokio::io::duplex(256);
+            assert!(
+                serve_forwarded_on(&hub, ours, 101),
+                "会话 101 在 16 个名额以内应被接下"
+            );
+            hold.push(caller);
+        }
+        let (_caller_over, ours_over) = tokio::io::duplex(256);
+        assert!(
+            !serve_forwarded_on(&hub, ours_over, 101),
+            "会话 101 超过单会话 16 个握手名额应被静默拒绝"
+        );
+        let (_caller_other, ours_other) = tokio::io::duplex(256);
+        assert!(
+            serve_forwarded_on(&hub, ours_other, 202),
+            "会话 101 满额后不得饿死会话 202"
+        );
+        drop(hold);
+    }
+
+    /// 哨兵/中转 marker 的随机后缀必须达到 64 位（16 个十六进制字符）。
+    #[test]
+    fn rand_marker_suffix_is_64_bits_hex() {
+        let s = rand_marker_suffix();
+        assert_eq!(s.len(), 16, "应为 64 位（16 hex chars）：{s}");
+        assert!(s.bytes().all(|b| b.is_ascii_hexdigit()), "{s}");
     }
 }

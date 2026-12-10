@@ -326,10 +326,45 @@ impl App {
                                 ui.close();
                             }
                             // 仅对「本次确实下载成功、非跳过、非中转临时目录」的本地目标开放「删除文件并移除」，
-                            // 防止对失败/取消/跳过的传输误删用户原本就存在的同名本地文件。
+                            // 防止对失败/取消/跳过的传输误删用户原本就存在的同名本地文件；若目标是目录，
+                            // 套一层二级确认避免手滑一键递归删光整个文件夹。
                             if t.ok == Some(true) && !t.is_relay && !t.skipped {
                                 if let Some(local) = &t.local {
-                                    if ui.button(RichText::new(crate::i18n::tr("删除文件并移除记录", "Delete file & remove")).color(Palette::DANGER)).clicked() {
+                                    let is_dir = std::fs::symlink_metadata(local)
+                                        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+                                    if is_dir {
+                                        ui.menu_button(
+                                            RichText::new(crate::i18n::tr(
+                                                "删除文件夹并移除记录",
+                                                "Delete folder & remove",
+                                            ))
+                                            .color(Palette::DANGER),
+                                            |ui| {
+                                                if ui
+                                                    .button(
+                                                        RichText::new(crate::i18n::tr(
+                                                            "确认删除整个文件夹",
+                                                            "Confirm delete folder",
+                                                        ))
+                                                        .color(Palette::DANGER),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    delete_id = Some((uid, t.id, local.clone()));
+                                                    ui.close();
+                                                }
+                                            },
+                                        );
+                                    } else if ui
+                                        .button(
+                                            RichText::new(crate::i18n::tr(
+                                                "删除文件并移除记录",
+                                                "Delete file & remove",
+                                            ))
+                                            .color(Palette::DANGER),
+                                        )
+                                        .clicked()
+                                    {
                                         delete_id = Some((uid, t.id, local.clone()));
                                         ui.close();
                                     }
@@ -410,64 +445,82 @@ impl App {
             }
             self.xfer_just_opened = true;
         }
-        // 重试全部失败：对同服务器各会话每个有重发规格的失败任务重新发起（续传语义，覆盖）
+        // 重试全部失败：对同服务器各会话每个有重发规格的失败任务重新发起（续传语义，覆盖），
+        // 并与单条重试一致做跨会话目标去重，避免两任务并发写同一 .ishellpart。
         if retry_all {
+            let mut skipped_busy = 0usize;
             for &i in &server_idxs {
-                if let Some(s) = self.sessions.get_mut(i) {
-                    if !s.connected {
-                        continue;
-                    }
-                    let targets: Vec<(u64, XferSpec)> = s
+                let targets: Vec<(u64, XferSpec)> = match self.sessions.get(i) {
+                    Some(s) if s.connected => s
                         .transfers
                         .iter()
                         .filter(|t| t.ok == Some(false))
                         .filter_map(|t| t.spec.clone().map(|sp| (t.id, sp)))
-                        .collect();
-                    for (id, spec) in targets {
-                        let sent = match spec {
-                            XferSpec::Download {
+                        .collect(),
+                    _ => continue,
+                };
+                for (id, spec) in targets {
+                    if self.transfer_target_busy_elsewhere(i, id, &spec, true) {
+                        skipped_busy += 1;
+                        continue;
+                    }
+                    let Some(s) = self.sessions.get_mut(i) else {
+                        continue;
+                    };
+                    let sent = match spec {
+                        XferSpec::Download {
+                            remote,
+                            local,
+                            policy,
+                        } => s
+                            .cmd_tx
+                            .send(UiCommand::Download {
+                                id,
                                 remote,
                                 local,
                                 policy,
-                            } => s
-                                .cmd_tx
-                                .send(UiCommand::Download {
-                                    id,
-                                    remote,
-                                    local,
-                                    policy,
-                                })
-                                .is_ok(),
-                            XferSpec::Upload {
+                            })
+                            .is_ok(),
+                        XferSpec::Upload {
+                            local,
+                            remote_dir,
+                            remote_name,
+                            policy,
+                        } => s
+                            .cmd_tx
+                            .send(UiCommand::Upload {
+                                id,
                                 local,
                                 remote_dir,
                                 remote_name,
                                 policy,
-                            } => s
-                                .cmd_tx
-                                .send(UiCommand::Upload {
-                                    id,
-                                    local,
-                                    remote_dir,
-                                    remote_name,
-                                    policy,
-                                })
-                                .is_ok(),
-                        };
-                        if sent {
-                            if let Some(t) = s.transfers.iter_mut().find(|t| t.id == id) {
-                                t.ok = None;
-                                t.paused = false;
-                                t.show_err = false;
-                                t.speed = 0.0;
-                                t.last_done = 0;
-                                t.last_t = None;
-                                t.note.clear();
-                                t.message = crate::i18n::tr("重试中 …", "Retrying …").into();
-                            }
+                            })
+                            .is_ok(),
+                    };
+                    if sent {
+                        if let Some(t) = s.transfers.iter_mut().find(|t| t.id == id) {
+                            t.ok = None;
+                            t.skipped = false;
+                            t.paused = false;
+                            t.show_err = false;
+                            t.speed = 0.0;
+                            t.last_done = 0;
+                            t.last_t = None;
+                            t.note.clear();
+                            t.message = crate::i18n::tr("重试中 …", "Retrying …").into();
                         }
                     }
                 }
+            }
+            if skipped_busy > 0 {
+                self.toast = Some((
+                    crate::i18n::tr(
+                        "部分任务因另一会话正在传输同一目标而暂缓重试",
+                        "Some tasks skipped because another session is transferring the same target",
+                    )
+                    .into(),
+                    ctx.input(|inp| inp.time),
+                ));
             }
             self.xfer_just_opened = true;
         }
@@ -496,7 +549,7 @@ impl App {
                     None
                 };
                 if let Some(spec) = spec_if_conn {
-                    if self.transfer_target_busy_elsewhere(i, id, &spec) {
+                    if self.transfer_target_busy_elsewhere(i, id, &spec, true) {
                         self.toast = Some((
                             crate::i18n::tr(
                                 "另一会话正在传输同一目标，请稍后重试",

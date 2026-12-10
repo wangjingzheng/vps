@@ -26,18 +26,29 @@ fn load_favorites_map_checked() -> Result<HashMap<String, Vec<String>>, String> 
         Ok(map) => Ok(map),
         Err(e) => {
             let bak = p.with_extension("json.bak");
-            let _ = std::fs::copy(&p, &bak);
-            log::warn!(
-                "收藏文件解析失败（已备份到 {}），拒绝覆盖: {e}",
-                bak.display()
-            );
-            Err(match crate::i18n::current() {
-                crate::i18n::Lang::Zh => {
+            let backed_up = std::fs::copy(&p, &bak).is_ok();
+            if backed_up {
+                log::warn!(
+                    "收藏文件解析失败（已备份到 {}），拒绝覆盖: {e}",
+                    bak.display()
+                );
+            } else {
+                log::warn!("收藏文件解析失败（备份到 {} 失败），拒绝覆盖: {e}", bak.display());
+            }
+            Err(match (backed_up, crate::i18n::current()) {
+                (true, crate::i18n::Lang::Zh) => {
                     format!("⚠ 收藏文件已损坏（已备份至 {}），本次未修改", bak.display())
                 }
-                crate::i18n::Lang::En => format!(
+                (true, crate::i18n::Lang::En) => format!(
                     "⚠ Favorites file is corrupt (backed up to {}); change not saved",
                     bak.display()
+                ),
+                (false, crate::i18n::Lang::Zh) => {
+                    format!("⚠ 收藏文件已损坏（原文件位于 {}，备份失败），本次未修改", p.display())
+                }
+                (false, crate::i18n::Lang::En) => format!(
+                    "⚠ Favorites file is corrupt (at {}; backup failed); change not saved",
+                    p.display()
                 ),
             })
         }

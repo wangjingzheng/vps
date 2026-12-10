@@ -565,6 +565,7 @@ pub(super) fn untrust_cmd(marker: &str, auth_keys: &str, tmp_path: &str, lock: &
     // 也不能把一个权限不对的文件 rename 成 authorized_keys。
     format!(
         "( flock 9 2>/dev/null || true; \
+         if [ ! -f {ak} ]; then exit 0; fi; \
          grep -vF {marker} {ak} > {tmp} 2>/dev/null; code=$?; \
          if [ \"$code\" -le 1 ]; then chmod 600 {tmp} && mv {tmp} {ak} || {{ rm -f {tmp}; exit 1; }}; \
          else rm -f {tmp}; exit \"$code\"; fi ) 9>{lock}",
@@ -617,6 +618,14 @@ pub(crate) async fn direct_relay_copy(
             return;
         }
     }
+    if cancel.load(Ordering::Relaxed) {
+        sink.send(WorkerEvent::DirectRelayDone {
+            op_id,
+            ok: false,
+            message: crate::i18n::tr("已取消", "Canceled").into(),
+        });
+        return;
+    }
     let tmp_dir = format!("/tmp/.ishell_relay_{op_id}_{}", rand_hex(8));
     if !matches!(
         exec_status(&handle, &format!("mkdir -m 700 {}", sh_quote(&tmp_dir))).await,
@@ -629,7 +638,9 @@ pub(crate) async fn direct_relay_copy(
         });
         return;
     }
+    let mut key_guard = TmpKeyGuard::new(handle.clone(), tmp_dir.clone(), &key_tracker);
     if cancel.load(Ordering::Relaxed) {
+        key_guard.cleanup().await;
         sink.send(WorkerEvent::DirectRelayDone {
             op_id,
             ok: false,
@@ -637,7 +648,6 @@ pub(crate) async fn direct_relay_copy(
         });
         return;
     }
-    let mut key_guard = TmpKeyGuard::new(handle.clone(), tmp_dir.clone(), &key_tracker);
     let tmp_key = format!("{tmp_dir}/key");
     if let Err(e) = sftp_overwrite(&sftp, &tmp_key, &priv_key_pem).await {
         key_guard.cleanup().await;
@@ -841,6 +851,16 @@ mod untrust_cmd_tests {
         assert!(
             c.contains("'/home/a b/.ssh/authorized_keys'"),
             "路径未加引号：\n{c}"
+        );
+    }
+
+    /// authorized_keys 不存在时（已被清理或尚未创建）必须静默 exit 0，不得误报失败。
+    #[test]
+    fn untrust_cmd_handles_missing_authorized_keys() {
+        let c = cmd();
+        assert!(
+            c.contains("if [ ! -f '/home/u/.ssh/authorized_keys' ]; then exit 0; fi;"),
+            "缺少对 authorized_keys 不存在时的提前正常退出：\n{c}"
         );
     }
 }

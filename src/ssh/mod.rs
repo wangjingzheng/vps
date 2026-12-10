@@ -956,11 +956,7 @@ pub async fn run(
                             let sftp = sftp.clone();
                             let s = sink.clone();
                             let (prev_done, next_tx) = if let UiCommand::WriteFile { path, .. } = &cmd {
-                                if write_tails.len() > 256 {
-                                    write_tails.retain(|_, rx| rx.try_recv().is_err());
-                                }
-                                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-                                let prev = write_tails.insert(path.clone(), rx);
+                                let (prev, tx) = enqueue_write_tail(&mut write_tails, path);
                                 (prev, Some(tx))
                             } else {
                                 (None, None)
@@ -1226,9 +1222,10 @@ pub async fn run(
     // 超时、不无限等），让它有机会把 remote_path 落进槽位，再 take 清理。
     if let Some(task) = mcp_forward_task {
         // 等注册尝试落地（成功则路径已进槽位），最多 3 秒；到点或提前完成后停掉 keepalive
-        // 心跳（注册成功时任务会一直循环，不会自行结束，必须主动 abort）。
+        // 心跳并等待任务真正退出，杜绝旧任务在 teardown 之后才写入/覆写本会话密钥。
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), reg_done_rx).await;
         task.abort();
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(1), task).await;
     }
     // 先关闭 mcp_forward_path 拒绝新连入，再按当前 worker 的密钥精确撤销（不误伤重连后新 worker 密钥）。
     let forward_cleanup = mcp_forward_path.lock().unwrap_or_else(|e| e.into_inner()).take();
@@ -1450,6 +1447,87 @@ Encrypted: no
         assert!(matches!(second, WorkerEvent::TerminalData(b) if b == b"also-kept"));
         producer.join().expect("producer");
     }
+
+    #[tokio::test]
+    async fn write_tail_prune_drops_closed_entries_without_panicking() {
+        let mut tails = std::collections::HashMap::new();
+        // 写入超过 256 个不同路径并立即结束，触发清理分支
+        for i in 0..300 {
+            let path = format!("/tmp/file-{i}.txt");
+            let (prev, tx) = super::enqueue_write_tail(&mut tails, &path);
+            assert!(prev.is_none());
+            drop(tx);
+        }
+        // 已完成的旧条目应被清理掉，不会保留已消费的 Receiver
+        assert!(
+            tails.len() <= 257,
+            "已完成的写尾条目未被清理：len={}",
+            tails.len()
+        );
+        // 再次写入早期路径并 await prev：若旧 Receiver 曾被错误保留且已 try_recv，这里会 panic
+        for i in 0..300 {
+            let path = format!("/tmp/file-{i}.txt");
+            let (prev, tx) = super::enqueue_write_tail(&mut tails, &path);
+            if let Some(p) = prev {
+                let _ = p.await;
+            }
+            drop(tx);
+        }
+    }
+
+    #[tokio::test]
+    async fn write_tail_preserves_in_flight_fifo_order_across_prune() {
+        let mut tails = std::collections::HashMap::new();
+        let (p0, tx0) = super::enqueue_write_tail(&mut tails, "/tmp/hot.txt");
+        assert!(p0.is_none());
+        // 制造 >256 个已完成路径触发清理，但 /tmp/hot.txt 仍在途（tx0 未 drop）
+        for i in 0..270 {
+            let (_p, tx) = super::enqueue_write_tail(&mut tails, &format!("/tmp/other-{i}.txt"));
+            drop(tx);
+        }
+        let (p1, tx1) = super::enqueue_write_tail(&mut tails, "/tmp/hot.txt");
+        let p1 = p1.expect("在途写入的尾端必须保留");
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_c = done.clone();
+        let waiter = tokio::spawn(async move {
+            let _ = p1.await;
+            done_c.store(true, std::sync::atomic::Ordering::SeqCst);
+            drop(tx1);
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "第二次写入不得抢在第一次之前开始"
+        );
+        drop(tx0);
+        waiter.await.expect("waiter");
+        assert!(done.load(std::sync::atomic::Ordering::SeqCst));
+    }
+}
+
+/// 为按路径串行化的 `WriteFile` 分配本次写入的尾端信号，并返回上一笔在途写入的完成接收端。
+///
+/// 清理超过 256 项的历史键时，只保留仍处于 `TryRecvError::Empty`（尚在途）的条目；
+/// `Err(TryRecvError::Closed)` 表示上一笔写入已结束（tx 已 drop），必须清除——
+/// 若误用 `rx.try_recv().is_err()` 会把已消费的 `Closed` 接收端留在表里，下次 `prev.await` 直接 panic。
+pub(crate) fn enqueue_write_tail(
+    write_tails: &mut std::collections::HashMap<String, tokio::sync::oneshot::Receiver<()>>,
+    path: &str,
+) -> (
+    Option<tokio::sync::oneshot::Receiver<()>>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    if write_tails.len() > 256 {
+        write_tails.retain(|_, rx| {
+            matches!(
+                rx.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            )
+        });
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let prev = write_tails.insert(path.to_string(), rx);
+    (prev, tx)
 }
 
 /// 退化成原地覆盖写成功后的提示。`⚠` 前缀让主窗口弹 toast——「保存并关闭」时标签马上关掉，

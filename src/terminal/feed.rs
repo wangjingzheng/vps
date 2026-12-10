@@ -1376,7 +1376,18 @@ impl Terminal {
         // - 若本包尚未闭合（超 1 MiB sixel 进行中，或未收尾 `ESC P` 后紧跟彩色提示符/`ESC c`）：
         //   将续片原样交给 vte，由 vte 以 O(1) 状态吞掉长 sixel 并在遇非 ST ESC 时立即恢复显示。
         if lead > 0 && !open_is_tmux {
-            let to_feed: &[u8] = if dcs_closed { b"\x18" } else { &data[..lead] };
+            // 与改动前保持一致：将续片原样交给 vte（孤立 `ESC P` 后紧跟的彩色提示符、
+            // `ESC[32mhello ESC]0;t ESC\` 等会在 vte 遇首个非 ST ESC 时立即退出 DCS 并正常渲染，
+            // 超 1 MiB sixel 则由 vte 在 DcsPassthrough 里 O(1) 静默吸收）。
+            // 唯一例外：若 `dcs_closed` 且负载内碰巧含 `ESC[3J`，滤掉这 4 字节避免 vt100 的 ED 3
+            // 误清历史回滚（见 `a_string_payload_continued_in_the_next_packet_is_still_payload`）。
+            let stripped;
+            let to_feed: &[u8] = if dcs_closed && data[..lead].windows(4).any(|w| w == b"\x1b[3J") {
+                stripped = strip_ed3_bytes(&data[..lead]);
+                &stripped
+            } else {
+                &data[..lead]
+            };
             if self.sync_active {
                 self.sync_buf.extend_from_slice(to_feed);
                 if self.sync_buf.len() >= SYNC_BUF_CAP {
@@ -1689,6 +1700,9 @@ impl Terminal {
         if !old.alternate_scroll() {
             out.extend_from_slice(b"\x1b[?1007l");
         }
+        if old.grapheme_clustering() {
+            out.extend_from_slice(b"\x1b[?2027h");
+        }
         match old.cursor_shape() {
             vt100::CursorShape::Default => {}
             vt100::CursorShape::BlinkingBlock => out.extend_from_slice(b"\x1b[1 q"),
@@ -1751,7 +1765,11 @@ impl Terminal {
             // 但不能按更高的视口重放（见上面的说明：历史行会被吸回可见区）。所以按**原来的
             // 行数**和新宽度回流，再原地加高——加出来的是底部空白，回滚缓冲原样保留。
             let reflow_rows = rows.min(self.rows);
+            let old_grapheme = old_screen.grapheme_clustering();
             let mut np = vt100::Parser::new(reflow_rows, cols, DEFAULT_SCROLLBACK);
+            if old_grapheme {
+                np.process(b"\x1b[?2027h");
+            }
             // 重放到光标处，记下它的绝对位置（累计历史行数 + 屏幕行）；再重放光标之后的内容
             //（可能把屏幕往上顶），最后按新的累计行数换算回屏幕行，把光标放回去。
             np.process(&before);
@@ -1814,4 +1832,20 @@ impl Terminal {
         }
         true
     }
+}
+
+/// 从已闭合 DCS 续片中剔除 4 字节 `ESC[3J`（ED 3），防止 DCS 负载里碰巧出现的清回滚序列
+/// 在 `vt100` 里误清空历史；其它内容（如孤立 `ESC P` 后紧跟的彩色正文与 OSC）原样透传给 vte。
+fn strip_ed3_bytes(slice: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(slice.len());
+    let mut i = 0;
+    while i < slice.len() {
+        if slice[i..].starts_with(b"\x1b[3J") {
+            i += 4;
+        } else {
+            out.push(slice[i]);
+            i += 1;
+        }
+    }
+    out
 }

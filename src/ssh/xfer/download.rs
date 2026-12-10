@@ -285,7 +285,7 @@ pub(super) async fn download(
                 sink.send(WorkerEvent::TransferDone {
                     id,
                     ok: true,
-                    skipped: false,
+                    skipped: skipped > 0,
                     message: if skipped > 0 {
                         match crate::i18n::current() {
                             crate::i18n::Lang::Zh => {
@@ -327,9 +327,18 @@ pub(super) async fn download(
         // 全部完成后再由 place_extracted_dir 原子换入，避免中途失败损坏本地已有目录。
         let mut files: Vec<(String, std::path::PathBuf, u64)> = Vec::new();
         let mut dirs: Vec<std::path::PathBuf> = Vec::new();
+        struct StageDirGuard(Option<std::path::PathBuf>);
+        impl Drop for StageDirGuard {
+            fn drop(&mut self) {
+                if let Some(dir) = self.0.take() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
         let stage_dir = is_dir.then(|| {
             std::path::PathBuf::from(format!("{local}.ishelldl-stage-{}", rand_hex(6)))
         });
+        let mut stage_guard = StageDirGuard(stage_dir.clone());
         let base_local = stage_dir
             .as_deref()
             .unwrap_or_else(|| std::path::Path::new(&local));
@@ -445,15 +454,14 @@ pub(super) async fn download(
                     place_extracted_dir(&stage_owned, &target_owned)
                 })
                 .await??;
+                stage_guard.0 = None;
             }
             Ok::<(), anyhow::Error>(())
         }
         .await;
 
         if result.is_err() {
-            if let Some(stage) = &stage_dir {
-                let _ = std::fs::remove_dir_all(stage);
-            }
+            drop(stage_guard);
         }
         stop.store(true, Ordering::Relaxed);
         drop(prog);
@@ -469,7 +477,7 @@ pub(super) async fn download(
         Ok(_) => sink.send(WorkerEvent::TransferDone {
             id,
             ok: true,
-            skipped: false,
+            skipped: fallback_skipped > 0,
             message: if fallback_skipped > 0 {
                 match crate::i18n::current() {
                     crate::i18n::Lang::Zh => {

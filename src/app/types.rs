@@ -238,6 +238,8 @@ pub(super) struct Relay {
     pub(super) phase: RelayPhase,
     /// 目标会话里预占的上传传输 id（粘贴时即登记「等待」占位行，源端下载完才真正发起上传）
     pub(super) up_id: u64,
+    /// 源端下载阶段是否跳过过任何条目（如外部符号链接/特殊项）：剪切时为 true 绝不删源。
+    pub(super) dl_skipped: bool,
 }
 
 /// 中转任务阶段：保存对应会话里的传输 id，用于轮询完成状态。

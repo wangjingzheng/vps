@@ -3643,3 +3643,38 @@ fn unterminated_dcs_recovers_large_sixel_no_garbage_and_ed2_preserves_scrollback
     p2.process("👍🏽".as_bytes());
     assert_eq!(p2.screen().cursor_position(), (0, 2));
 }
+
+#[test]
+fn stray_dcs_followed_by_colored_text_and_osc_st_keeps_text() {
+    let mut t = Terminal::new();
+    t.feed(b"\x1bP");
+    t.feed(b"\x1b[32mhello\x1b]0;t\x1b\\world");
+    assert!(
+        t.screen_text().contains("helloworld"),
+        "孤立 ESC P 后紧跟带 ESC \\ 的包时前面正文被吞：{}",
+        t.screen_text()
+    );
+}
+
+#[test]
+fn mode_2027_survives_decrc_and_resize() {
+    let mut t = Terminal::new();
+    t.feed(b"\x1b[?2027h");
+    assert_eq!(
+        t.feed(b"\x1b[?2027$p"),
+        b"\x1b[?2027;1$y",
+        "开启 ?2027h 后 DECRQM 应回报 1（已设）"
+    );
+    t.feed(b"\x1b7\x1b8");
+    assert_eq!(
+        t.feed(b"\x1b[?2027$p"),
+        b"\x1b[?2027;1$y",
+        "DECSC/DECRC 不得悄悄关掉 ?2027h"
+    );
+    assert!(t.resize(40, 10));
+    assert_eq!(
+        t.feed(b"\x1b[?2027$p"),
+        b"\x1b[?2027;1$y",
+        "窗口缩放重放后必须保留 ?2027h"
+    );
+}

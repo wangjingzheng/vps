@@ -669,9 +669,6 @@ async fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, preauth: OwnedSemap
     // 只有读到 EOF / 出错才算“走了”：对端多发的字节（流水线的下一条请求等）读掉丢弃，请求照常等结果——
     // 此刻命令已经排进队列，不该因为多余的字节就不给调用方应答。
     let mut probe = [0u8; 256];
-    let mut wake = tokio::time::interval(std::time::Duration::from_millis(150));
-    wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    wake.tick().await;
     let resp = loop {
         tokio::select! {
             biased;
@@ -686,7 +683,6 @@ async fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, preauth: OwnedSemap
                 }
                 Ok(_) => {}
             },
-            _ = wake.tick() => sh.ctx.request_repaint(),
         }
     };
     match resp.result {
@@ -747,17 +743,7 @@ async fn download_to_local(sh: &Shared, req: McpRequest, d: DownloadArgs) -> Res
     sh.ctx.request_repaint();
     // `dl_rx` 是权威结果；它被丢弃而未发送，只会发生在 App 层校验就失败（会话不存在/非本调用方的会话…），
     // 此时真正的错误在 `resp_rx` 里。
-    let mut dl_rx = dl_rx;
-    let mut wake = tokio::time::interval(std::time::Duration::from_millis(150));
-    wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    wake.tick().await;
-    let dl_res = loop {
-        tokio::select! {
-            biased;
-            r = &mut dl_rx => break r,
-            _ = wake.tick() => sh.ctx.request_repaint(),
-        }
-    };
+    let dl_res = dl_rx.await;
     let source = match dl_res {
         Ok(Ok(s)) => s,
         Ok(Err(m)) => return Err(m),

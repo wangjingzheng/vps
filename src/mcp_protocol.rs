@@ -51,7 +51,8 @@ where
         .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "写出文件流结束标记超时"))?
 }
 
-/// 读一段 `write_framed_stream` 写出来的分块字节流，写进 `dest`，返回总字节数。
+/// 读一段 `write_framed_stream` 写出来的分块字节流（格式：每块 `<len>\n` + `<len>` 字节，
+/// 以 `0\n` 结束，之后紧跟一行判定 JSON），写入 `dest` 并返回总字节数。
 /// `max_bytes` 为可选总字节硬上限（超过即立刻中止，避免恶意或异常对端在校验前撑爆磁盘）。
 #[allow(dead_code)] // 只有 ishell-mcp 那个 crate 用；本文件被两个 crate 各编一遍
 pub async fn read_framed_stream_capped<R, W>(

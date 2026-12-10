@@ -84,10 +84,12 @@ pub(super) fn tree(ui: &mut egui::Ui, state: &mut FilePanelState, actions: &mut 
             actions.push(FileAction::List(p));
         }
     }
-    // 应用导航（具体的加载/展开由 sync_tree 统一处理），同时把键盘焦点切到文件列表方便 ↑↓/Delete
+    // 应用导航（具体的加载/展开由 sync_tree 统一处理），同时把键盘焦点切到文件列表方便 ↑↓/Delete；
+    // 若目标目录尚未缓存，首帧列表区不会渲染 bg，置 want_list_focus 待列表就绪后补焦。
     if let Some(p) = select {
         state.cwd = p;
         state.selected.clear();
+        state.want_list_focus = true;
         ui.memory_mut(|m| m.request_focus(super::list::list_focus_id()));
     }
     // 应用拖入树节点的移动：按源项各自父目录乐观移除（兼容弹簧跳转后 cwd == dest_dir 的场景），

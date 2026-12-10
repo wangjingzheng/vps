@@ -824,7 +824,6 @@ impl Screen {
             self.set_mode(MODE_NO_AUTOWRAP);
         } else {
             self.clear_mode(MODE_NO_AUTOWRAP);
-        self.clear_mode(MODE_GRAPHEME_CLUSTERING);
         }
         self.g0_acs = g0;
         self.g1_acs = g1;

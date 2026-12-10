@@ -54,6 +54,9 @@ pub struct FilePanelState {
     pub dialog_focus_tag: Option<u8>,
     /// App 侧存在模态弹窗（连接、主机密钥、删除/粘贴确认等），屏蔽文件列表快捷键并让出列表焦点。
     pub modal_blocked: bool,
+    /// 待落地的列表焦点请求：当目标目录正在加载且尚无缓存时，`table.rs` 提前返回未渲染 `bg`，
+    /// 此时直接 `request_focus(list_focus_id())` 会因控件不存在而丢失；置位后在 `bg` 渲染出来时补焦。
+    pub want_list_focus: bool,
     /// 对话框输入框的 IME 组字范围（字节位，绕开 egui Commit 门自绘 IME 用），跨帧维护
     pub dialog_ime: Option<(usize, usize)>,
     /// 路径栏编辑框的 IME 组字范围（与 dialog_ime 同理）

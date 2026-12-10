@@ -498,6 +498,7 @@ pub(super) fn dialogs(
         state.dialog = None;
         state.dialog_focus_tag = None;
         // 关闭文件面板对话框后把键盘焦点还给文件列表，避免 ↑↓/Delete/Ctrl+A 无声失效
+        state.want_list_focus = true;
         ctx.memory_mut(|m| m.request_focus(super::list::list_focus_id()));
     }
     // 写回 IME 组字状态（对话框已关则清空，避免下次打开残留旧组字范围）

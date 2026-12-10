@@ -113,17 +113,11 @@ pub async fn run(
     // 否则子目录大小来不及记下来。
     let mut usage_level: Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)> = None;
     let mut usage_list: Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)> = None;
-    // 变更类本机文件操作走独立 FIFO 队列任务（不在终端退出时 abort，避免中断在途写入/复制留下半截损坏文件）；
-    // 只读类文件操作进 `read_tasks`，随终端退出统一中止。
-    let (mut_tx, mut mut_rx) = tokio::sync::mpsc::unbounded_channel::<UiCommand>();
-    {
-        let s = sink.clone();
-        tokio::spawn(async move {
-            while let Some(cmd) = mut_rx.recv().await {
-                files::handle(cmd, &s).await;
-            }
-        });
-    }
+    // 变更类本机文件操作脱离 `read_tasks` 独立 `tokio::spawn`（终端退出时不强杀在途写/复制，
+    // 单个任务即使意外 panic 也不会带死后续变更）；同一路径的 `WriteFile` 用 per-path oneshot
+    // 尾端链保持严格 FIFO，避免大目录复制把单文件编辑器保存堵进 30 秒超时。
+    let mut write_tails: std::collections::HashMap<String, tokio::sync::oneshot::Receiver<()>> =
+        std::collections::HashMap::new();
     let mut read_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
     loop {
@@ -209,28 +203,11 @@ pub async fn run(
                     ));
                     break;
                 }
-                // 文件浏览/读写/增删改：变更类入 FIFO 串行通道（严格按到达顺序执行，且终端退出时不强杀在途写）；
-                // 只读类并行执行并随终端退出中止。
+                // 文件浏览/读写/增删改：变更类脱离 `read_tasks` 并对同路径 `WriteFile` 按到达顺序排队
+                // （互不阻塞大复制、单任务 panic 不波及后续、终端退出时不强杀在途写）；只读类并行执行并随终端退出中止。
                 Some(other) => {
                     while read_tasks.try_join_next().is_some() {}
-                    let is_mutation = matches!(
-                        other,
-                        UiCommand::WriteFile { .. }
-                            | UiCommand::Mkdir(_)
-                            | UiCommand::CreateFile(_)
-                            | UiCommand::Chmod { .. }
-                            | UiCommand::Rename { .. }
-                            | UiCommand::DeleteMany { .. }
-                            | UiCommand::CopyMove { .. }
-                    );
-                    if is_mutation {
-                        let _ = mut_tx.send(other);
-                    } else {
-                        let s = sink.clone();
-                        read_tasks.spawn(async move {
-                            files::handle(other, &s).await;
-                        });
-                    }
+                    dispatch_local_file_cmd(other, &sink, &mut write_tails, &mut read_tasks);
                 }
             },
             // PTY 输出 → 终端。通道关闭（None）= 读线程收到 EOF = shell 已退出。
@@ -238,7 +215,8 @@ pub async fn run(
                 Some(bytes) => sink.send(WorkerEvent::TerminalData(bytes)),
                 None => {
                     // 读线程 EOF：把阻塞 wait 挪到 blocking 线程，并在循环内持续监听 Disconnect，
-                    // 防止其它杂项命令（Resize/ListDir 等）先到达后丧失响应 Disconnect 的能力。
+                    // 防止其它杂项命令（Resize/ListDir 等）先到达后丧失响应 Disconnect 的能力；
+                    // 期间到达的文件变更命令（如保存编辑器）仍照常派发，不静默吞掉。
                     let mut killer = child.clone_killer();
                     let mut wait_task = tokio::task::spawn_blocking(move || {
                         child.wait().map(|s| s.exit_code() as i32).unwrap_or(-1)
@@ -246,11 +224,28 @@ pub async fn run(
                     let code = loop {
                         tokio::select! {
                             res = &mut wait_task => break res.unwrap_or(-1),
-                            cmd = cmd_rx.recv() => {
-                                if matches!(cmd, Some(UiCommand::Disconnect) | None) {
+                            cmd = cmd_rx.recv() => match cmd {
+                                Some(UiCommand::Disconnect) | None => {
                                     let _ = killer.kill();
                                     break wait_task.await.unwrap_or(-1);
                                 }
+                                Some(
+                                    other @ (UiCommand::WriteFile { .. }
+                                    | UiCommand::Mkdir(_)
+                                    | UiCommand::CreateFile(_)
+                                    | UiCommand::Chmod { .. }
+                                    | UiCommand::Rename { .. }
+                                    | UiCommand::DeleteMany { .. }
+                                    | UiCommand::CopyMove { .. }),
+                                ) => {
+                                    dispatch_local_file_cmd(
+                                        other,
+                                        &sink,
+                                        &mut write_tails,
+                                        &mut read_tasks,
+                                    );
+                                }
+                                Some(_) => {}
                             }
                         }
                     };
@@ -280,8 +275,8 @@ pub async fn run(
             },
         }
     }
-    // 循环退出：停掉只读文件任务与系统信息采样任务；变更类任务已脱离且 mut_tx 在此 drop，
-    // 让排队的写/改/复制自然收尾不留损坏文件；master/in_tx 在此 drop → PTY 关闭、写线程结束。
+    // 循环退出：停掉只读文件任务与系统信息采样任务；变更类任务已独立 spawn，让在途写/改/复制
+    // 自然收尾不留损坏文件；master/in_tx 在此 drop → PTY 关闭、写线程结束。
     read_tasks.abort_all();
     for mut slot in [usage_level.take(), usage_list.take()] {
         if let Some((task, flag)) = slot.take() {
@@ -291,6 +286,46 @@ pub async fn run(
     }
     if let Some(t) = sysinfo_task {
         t.abort();
+    }
+}
+
+/// 派发本机会话的文件命令：变更类脱离 `read_tasks` 独立运行，其中同路径 `WriteFile`
+/// 经 `enqueue_write_tail` 串行排队，防止并发写互踩且不被大目录复制阻塞；只读类进 `read_tasks`。
+fn dispatch_local_file_cmd(
+    cmd: UiCommand,
+    sink: &UiSink,
+    write_tails: &mut std::collections::HashMap<String, tokio::sync::oneshot::Receiver<()>>,
+    read_tasks: &mut tokio::task::JoinSet<()>,
+) {
+    let is_mutation = matches!(
+        cmd,
+        UiCommand::WriteFile { .. }
+            | UiCommand::Mkdir(_)
+            | UiCommand::CreateFile(_)
+            | UiCommand::Chmod { .. }
+            | UiCommand::Rename { .. }
+            | UiCommand::DeleteMany { .. }
+            | UiCommand::CopyMove { .. }
+    );
+    let s = sink.clone();
+    if is_mutation {
+        let (prev_done, next_tx) = if let UiCommand::WriteFile { path, .. } = &cmd {
+            let (prev, tx) = crate::ssh::enqueue_write_tail(write_tails, path);
+            (prev, Some(tx))
+        } else {
+            (None, None)
+        };
+        tokio::spawn(async move {
+            if let Some(prev) = prev_done {
+                let _ = prev.await;
+            }
+            files::handle(cmd, &s).await;
+            drop(next_tx);
+        });
+    } else {
+        read_tasks.spawn(async move {
+            files::handle(cmd, &s).await;
+        });
     }
 }
 

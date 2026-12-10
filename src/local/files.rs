@@ -1210,11 +1210,17 @@ async fn copy_move(
                 }
                 ConflictPolicy::Rename => {
                     let target_str = target.to_string_lossy().into_owned();
-                    let next = tokio::task::spawn_blocking(move || {
+                    let next = match tokio::task::spawn_blocking(move || {
                         crate::ssh::local_nonexistent(&target_str)
                     })
                     .await
-                    .unwrap_or_else(|_| target.to_string_lossy().into_owned());
+                    {
+                        Ok(p) => p,
+                        Err(e) => {
+                            failed = Some(format!("生成不冲突目标文件名失败：{e}"));
+                            continue;
+                        }
+                    };
                     PathBuf::from(next)
                 }
                 ConflictPolicy::Overwrite => target,

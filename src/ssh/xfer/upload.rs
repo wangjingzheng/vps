@@ -88,6 +88,7 @@ pub(super) async fn upload(
         }
     };
 
+    let mut upload_skipped: usize = 0;
     let res: anyhow::Result<()> = async {
         // 收集待上传文件：(本地路径, 远程路径, 大小)；目录则递归并记录要创建的远端目录
         let mut files: Vec<(std::path::PathBuf, String, u64)> = Vec::new();
@@ -114,6 +115,8 @@ pub(super) async fn upload(
                     } else if ft.is_file() {
                         let sz = entry.metadata().await.map(|m| m.len()).unwrap_or(0);
                         files.push((p, rpath, sz));
+                    } else {
+                        upload_skipped += 1;
                     }
                 }
             }
@@ -221,10 +224,21 @@ pub(super) async fn upload(
         Ok(_) => sink.send(WorkerEvent::TransferDone {
             id,
             ok: true,
-            skipped: false,
-            message: match crate::i18n::current() {
-                crate::i18n::Lang::Zh => format!("已上传 {name}"),
-                crate::i18n::Lang::En => format!("Uploaded {name}"),
+            skipped: upload_skipped > 0,
+            message: if upload_skipped > 0 {
+                match crate::i18n::current() {
+                    crate::i18n::Lang::Zh => {
+                        format!("已上传 {name}（已跳过 {upload_skipped} 个符号链接/特殊项）")
+                    }
+                    crate::i18n::Lang::En => {
+                        format!("Uploaded {name} (skipped {upload_skipped} symlink/special item(s))")
+                    }
+                }
+            } else {
+                match crate::i18n::current() {
+                    crate::i18n::Lang::Zh => format!("已上传 {name}"),
+                    crate::i18n::Lang::En => format!("Uploaded {name}"),
+                }
             },
             refresh_dir: Some(remote_dir),
         }),

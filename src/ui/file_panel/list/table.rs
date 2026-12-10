@@ -71,7 +71,29 @@ pub(super) fn file_table(
         });
     }
 
+    // 加载/未缓存提前返回期间若列表原本持焦，保留待补焦标记；若用户期间点了面板外/模态框打开则取消。
+    let press_pos = ui.input(|i| {
+        if i.pointer.any_pressed() {
+            i.pointer.interact_pos()
+        } else {
+            None
+        }
+    });
+    let clicked_outside = press_pos.is_some_and(|p| {
+        !panel_rect.contains(p)
+            || ui
+                .ctx()
+                .layer_id_at(p)
+                .is_some_and(|lid| lid != ui.layer_id())
+    });
+    if state.modal_blocked || clicked_outside {
+        state.want_list_focus = false;
+    }
+
     if state.loading.contains(&state.cwd) && !state.listings.contains_key(&state.cwd) {
+        if !state.modal_blocked && !clicked_outside && ui.memory(|m| m.has_focus(focus_id)) {
+            state.want_list_focus = true;
+        }
         // 已重试过（att>1）即视为弱网，给出「网络较慢，正在重试」提示，避免看似卡死无反馈
         let slow = state
             .load_at
@@ -111,6 +133,9 @@ pub(super) fn file_table(
                 );
                 let clear_w = if state.filter.is_empty() { 0.0 } else { 22.0 };
                 let filter_id = ui.make_persistent_id("file_panel_filter");
+                if ui.memory(|m| m.has_focus(filter_id)) {
+                    state.want_list_focus = false;
+                }
                 let prev_filter = state.filter.clone();
                 super::super::ime::ime_apply_events(
                     ui,
@@ -145,6 +170,7 @@ pub(super) fn file_table(
                     // 清除过滤会改变行索引，同步清空选择避免 Delete/右键误操作其它文件，并将焦点还给文件列表
                     state.selected.clear();
                     state.anchor = None;
+                    state.want_list_focus = true;
                     ui.memory_mut(|m| m.request_focus(focus_id));
                 }
             });
@@ -167,7 +193,12 @@ pub(super) fn file_table(
     } else {
         let mut entries = match state.listings.get(&cwd) {
             Some(e) => e.clone(),
-            None => return,
+            None => {
+                if !state.modal_blocked && !clicked_outside && ui.memory(|m| m.has_focus(focus_id)) {
+                    state.want_list_focus = true;
+                }
+                return;
+            }
         };
         sort_entries(&mut entries, state.sort_key, state.sort_desc);
         // 应用名称过滤
@@ -277,24 +308,21 @@ pub(super) fn file_table(
     // 点击落在文件面板内部（目录树/工具栏/面包屑/表头等）则保留列表焦点（若是输入框由 egui 自然切走焦点）。
     // 注意：绝不能在 `ui.input(...)` 闭包内调用 `ui.ctx().layer_id_at(...)`——egui 0.34 中
     // `Context::input` 持写锁而 `layer_id_at`（经 `memory`）取读锁，嵌套调用会直接自死锁！
-    if ui.memory(|m| m.has_focus(focus_id)) {
-        let press_pos = ui.input(|i| {
-            if i.pointer.any_pressed() {
-                i.pointer.interact_pos()
-            } else {
-                None
-            }
-        });
-        let clicked_outside = press_pos.is_some_and(|p| {
-            !panel_rect.contains(p)
-                || ui
-                    .ctx()
-                    .layer_id_at(p)
-                    .is_some_and(|lid| lid != ui.layer_id())
-        });
-        if state.modal_blocked || clicked_outside {
-            ui.memory_mut(|m| m.surrender_focus(focus_id));
+    if state.want_list_focus {
+        state.want_list_focus = false;
+        let filter_id = ui.make_persistent_id("file_panel_filter");
+        if !state.modal_blocked
+            && !clicked_outside
+            && state.dialog.is_none()
+            && state.renaming.is_none()
+            && state.path_edit.is_none()
+            && !ui.memory(|m| m.has_focus(filter_id))
+        {
+            ui.memory_mut(|m| m.request_focus(focus_id));
         }
+    }
+    if ui.memory(|m| m.has_focus(focus_id)) && (state.modal_blocked || clicked_outside) {
+        ui.memory_mut(|m| m.surrender_focus(focus_id));
     }
     // 点击/右键列表空白 → 夺取文件列表焦点（用 clicked_by(Primary) 而非 clicked()，避免 Enter/Space 触发 egui 伪点击）。
     if bg.clicked_by(egui::PointerButton::Primary) || bg.secondary_clicked() {

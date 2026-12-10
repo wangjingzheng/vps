@@ -338,18 +338,23 @@ impl App {
             return;
         }
         let mut need_names: Option<String> = None;
+        let mut need_level: Option<String> = None;
         if let Some(w) = self.usage.as_mut() {
+            let had_level = w.level.is_some();
             drop_deleted(w, &paths);
-            if matches!(w.mode, Mode::Level)
-                && w.level.is_none()
-                && w.names.is_none()
-                && w.names_id.is_none()
-                && !w.scan_on_page()
-            {
-                need_names = Some(w.path.clone());
+            if matches!(w.mode, Mode::Level) && w.level.is_none() && !w.scan_on_page() {
+                if had_level {
+                    // 深层删除使原 LevelReport 失效并降级为 NameReport：保留当前目录列表的同时
+                    // 立刻重扫本层大小，避免受影响祖先目录一直停在 0 且总计偏小。
+                    need_level = Some(w.path.clone());
+                } else if w.names.is_none() && w.names_id.is_none() {
+                    need_names = Some(w.path.clone());
+                }
             }
         }
-        if let Some(path) = need_names {
+        if let Some(path) = need_level {
+            self.usage_go(UsageKind::Level { path });
+        } else if let Some(path) = need_names {
             self.usage_go(UsageKind::Names { path });
         }
     }

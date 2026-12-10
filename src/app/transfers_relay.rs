@@ -44,19 +44,23 @@ impl App {
             .is_some_and(|t| t.skipped)
     }
 
-    /// 检查 `spec` 目标路径是否正被其它进行中的传输（非 `(session_idx, self_id)`）占用：
+    /// 检查 `spec` 目标路径是否正被其它进行中（可选含已暂停待续传）的传输（非 `(session_idx, self_id)`）占用：
     /// 下载按本地目标路径跨全会话判重；上传按同服务器 `(local, remote_dir)` 判重。
     pub(in crate::app) fn transfer_target_busy_elsewhere(
         &self,
         session_idx: usize,
         self_id: u64,
         spec: &crate::app::XferSpec,
+        include_paused: bool,
     ) -> bool {
         match spec {
             crate::app::XferSpec::Download { local, .. } => {
                 self.sessions.iter().enumerate().any(|(si, sess)| {
                     sess.transfers.iter().any(|t| {
-                        if t.ok.is_some() || t.paused || (si == session_idx && t.id == self_id) {
+                        if t.ok.is_some()
+                            || (!include_paused && t.paused)
+                            || (si == session_idx && t.id == self_id)
+                        {
                             return false;
                         }
                         t.local.as_deref() == Some(local.as_str())
@@ -74,7 +78,10 @@ impl App {
                 peers.into_iter().any(|pi| {
                     self.sessions.get(pi).is_some_and(|sess| {
                         sess.transfers.iter().any(|t| {
-                            if t.ok.is_some() || t.paused || (pi == session_idx && t.id == self_id) {
+                            if t.ok.is_some()
+                                || (!include_paused && t.paused)
+                                || (pi == session_idx && t.id == self_id)
+                            {
                                 return false;
                             }
                             matches!(
@@ -102,7 +109,7 @@ impl App {
                 .filter_map(|t| t.spec.clone().map(|spec| (t.id, spec)))
                 .collect();
             for (id, spec) in pending {
-                if self.transfer_target_busy_elsewhere(si, id, &spec) {
+                if self.transfer_target_busy_elsewhere(si, id, &spec, false) {
                     continue;
                 }
                 let sent = match &spec {
@@ -284,6 +291,12 @@ impl App {
                     i += 1;
                 }
                 Step::ToUpload => {
+                    let dl_skipped = if let RelayPhase::Down(dl_id) = self.xfer.relays[i].phase {
+                        self.transfer_skipped(self.xfer.relays[i].src_uid, dl_id)
+                    } else {
+                        false
+                    };
+                    self.xfer.relays[i].dl_skipped = dl_skipped;
                     let dest_uid = self.xfer.relays[i].dest_uid;
                     let tmp = self.xfer.relays[i].tmp.to_string_lossy().into_owned();
                     let dest_dir = self.xfer.relays[i].dest_dir.clone();
@@ -361,17 +374,18 @@ impl App {
                     }
                 }
                 Step::Done => {
-                    let (t, d, is_cut, src_uid, src_path, dest_uid, up_id) = (
+                    let (t, d, is_cut, dl_skipped, src_uid, src_path, dest_uid, up_id) = (
                         self.xfer.relays[i].tmp.clone(),
                         self.xfer.relays[i].is_dir,
                         self.xfer.relays[i].is_cut,
+                        self.xfer.relays[i].dl_skipped,
                         self.xfer.relays[i].src_uid,
                         self.xfer.relays[i].src_path.clone(),
                         self.xfer.relays[i].dest_uid,
                         self.xfer.relays[i].up_id,
                     );
-                    // 剪切：上传成功且未被 Skip 时才删源（安全）
-                    if is_cut && !self.transfer_skipped(dest_uid, up_id) {
+                    // 剪切：下载和上传均未跳过任何条目（目标冲突 Skip / 外指符号链接 / 特殊项）时才删源（安全）
+                    if is_cut && !dl_skipped && !self.transfer_skipped(dest_uid, up_id) {
                         if let Some(sidx) = self.session_idx_by_uid(src_uid) {
                             let _ = self.sessions[sidx].cmd_tx.send(UiCommand::DeleteMany {
                                 paths: vec![src_path],

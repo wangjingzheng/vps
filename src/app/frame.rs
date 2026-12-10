@@ -152,8 +152,8 @@ impl App {
         // 不转帧，它们就永远不被求值。这一下按最近的 deadline 排定时重绘，保证到点必有一帧。
         self.arm_timeout_repaint();
 
-        // 远端输出唤醒 UI 的可靠心跳（仅当有已连接会话时续帧；MCP/本机 API 请求改由在途等待循环
-        // 自己按需补催 150ms，0 会话空闲窗口不再持续空转重绘）。
+        // 远端输出唤醒 UI 的可靠心跳（仅当有已连接会话时续帧；0 会话空闲窗口不持续空转重绘，
+        // MCP/本机 API 请求到达时直接由 `ctx.request_repaint()` 唤醒事件循环）。
         if self.sessions.iter().any(|s| s.connected) {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }

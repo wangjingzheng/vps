@@ -279,6 +279,7 @@ impl App {
                     tmp,
                     phase: RelayPhase::Down(dlid),
                     up_id,
+                    dl_skipped: false,
                 });
             }
             if started_any {
@@ -420,6 +421,20 @@ impl App {
                     .join(&base)
                     .to_string_lossy()
                     .into_owned();
+                let spec = XferSpec::Download {
+                    remote: src_path.clone(),
+                    local: local.clone(),
+                    policy,
+                };
+                if self.transfer_target_busy_elsewhere(si, u64::MAX, &spec, true) {
+                    let msg = crate::i18n::tr(
+                        "另一会话正在下载同一目标文件，已跳过重复发起",
+                        "Another session is already downloading this target; skipped duplicate",
+                    );
+                    self.sessions[di].status = msg.into();
+                    self.toast = Some((msg.into(), self.ctx.input(|i| i.time)));
+                    continue;
+                }
                 let Some(id) = ({
                     let s = &mut self.sessions[si];
                     let id = s.next_xfer;
@@ -439,11 +454,7 @@ impl App {
                             TransferDir::Download,
                             0,
                             Some(local.clone()),
-                            Some(XferSpec::Download {
-                                remote: src_path.clone(),
-                                local,
-                                policy,
-                            }),
+                            Some(spec),
                         ));
                         Some(id)
                     } else {
