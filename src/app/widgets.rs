@@ -308,8 +308,19 @@ pub fn view_context_menu(resp: &egui::Response) {
             },
         );
 
-        // —— 关于 ——
+        // —— 使用帮助 / 关于 ——
         ui.separator();
+        if ui
+            .button(format!(
+                "{}  {}",
+                egui_phosphor::regular::QUESTION,
+                crate::i18n::tr("使用帮助", "Help")
+            ))
+            .clicked()
+        {
+            crate::app::open_help(crate::app::HelpEntry::Menu);
+            ui.close();
+        }
         if ui
             .button(format!(
                 "{}  {}",

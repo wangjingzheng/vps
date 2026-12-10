@@ -26,6 +26,21 @@ impl App {
                     let mut reorder: Option<(usize, usize)> = None;
                     // 右侧按钮固定占位（传输 / 转发 / 群发 / 新建），剩余空间给可滚动标签条
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        // 使用帮助：最先加入 = 最右侧，任何时候都看得到（不会用的人第一眼要能找到）
+                        if flat_button(
+                            ui,
+                            &RichText::new(format!(
+                                "{} {}",
+                                icon::QUESTION,
+                                crate::i18n::tr("帮助", "Help")
+                            )),
+                            crate::i18n::tr(
+                                "使用帮助：从第一次连接到在服务器上用 Claude Code",
+                                "Help: from the first connection to using Claude Code on a server",
+                            ),
+                        ) {
+                            crate::app::open_help(crate::app::HelpEntry::Toolbar);
+                        }
                         let active_xfers = self
                             .active
                             .and_then(|i| self.sessions.get(i))
