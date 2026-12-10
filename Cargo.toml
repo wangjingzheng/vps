@@ -1,6 +1,6 @@
 [package]
 name = "ishell"
-version = "0.30.4"
+version = "0.30.5"
 edition = "2021"
 license = "MIT"
 description = "现代化 Rust SSH 客户端：系统信息侧栏 + 终端 + SFTP 文件管理 + 代码/文档查看"
