@@ -28,6 +28,7 @@ mod editor_window_view;
 mod file_actions;
 mod frame;
 mod frame_editor;
+mod help_window;
 mod layout;
 mod layout_body;
 mod layout_tabs;
@@ -46,6 +47,7 @@ mod windows;
 pub(in crate::app) use mcp_bridge::{PendingAiFileOp, PendingAiRun};
 pub(in crate::app) use session::{Session, XferSpec};
 pub use widgets::view_context_menu;
+pub(crate) use help_window::{open_help, HelpEntry};
 
 use std::sync::{Arc, Mutex};
 
@@ -644,6 +646,9 @@ impl App {
 
         // 「关于」弹框（右键菜单触发）
         about_window(&ctx);
+
+        // 使用帮助：独立的系统窗口（标签栏 / 欢迎页 / 连接窗口 / 右键菜单都能打开）
+        help_window::help_window(&ctx);
 
         // GPU 详情小窗
         self.gpu_popup_window(&ctx);
