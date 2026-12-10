@@ -33,7 +33,9 @@ mod layout_body;
 mod layout_tabs;
 mod local_api;
 mod mcp_bridge;
-pub(crate) use mcp_bridge::{mcp_remote_enabled, serve_forwarded};
+pub(crate) use mcp_bridge::{
+    mcp_remote_enabled, register_session_mcp_key, serve_forwarded, unregister_session_mcp_key,
+};
 mod pending;
 mod screenshot;
 mod session;
@@ -156,6 +158,15 @@ pub struct App {
     /// worker（源读、目标写），单个会话的 `pending_file_op` 忙碌位不足以描述多阶段状态，
     /// 所以单独用这个列表跟踪（见 mcp_bridge.rs 的 `CrossCopyJob`）。
     cross_copy_jobs: Vec<mcp_bridge::CrossCopyJob>,
+    /// 已发出的在途 `TrustTempKey` 登记（`op_id -> (dest_uid, marker)`）：直到收到对应
+    /// `TempKeyTrusted` 回执才移除（独立于 `cross_copy_jobs` 与 `pending_temp_key_untrusts` 生命周期），
+    /// 确保即便先发出的 `UntrustTempKey` 先完成，迟到的 `TempKeyTrusted { ok: true }` 仍能触发二次补撤。
+    inflight_temp_key_trusts: std::collections::HashMap<u64, (u64, String)>,
+    inflight_temp_key_trust_order: std::collections::VecDeque<u64>,
+    /// 已发出的在途临时公钥撤销登记（`op_id -> (dest_uid, marker, inflight_count)`）：记录每个 op 的
+    /// 在途撤销次数，仅归零时才移除，防止首次撤销回执误清第二次补撤的追踪与 `trust_established`。
+    pending_temp_key_untrusts: std::collections::HashMap<u64, (u64, String, usize)>,
+    pending_temp_key_untrust_order: std::collections::VecDeque<u64>,
     /// 终端通知浮层（BEL 响铃 / OSC 9/777：AI CLI 等待确认、任务完成、脚本通知）。
     /// 右上角纵排，点击跳转对应会话，右键可逐条/全部删除。
     ai_notices: Vec<AiNotice>,
@@ -174,6 +185,9 @@ pub struct App {
     /// 沿用它，避免 X11 上 XDestroyIC/XCreateIC 把部分输入法的中文模式打回英文
     /// （见 `ui::ime_keepalive`）。
     ime_sticky: Option<egui::output::IMEOutput>,
+    /// 上一帧是否实际执行过 `ui()`：仅在 `hidden && !ui_ran_last_frame`（eframe 真正跳过 `ui` 时）
+    /// 才于 `logic()` 中计入 `crash::on_frame_ok()`，防止被遮挡但仍跑 `ui()` 的平台清零连续崩溃计数。
+    ui_ran_last_frame: bool,
 }
 
 /// 一条终端通知浮层卡片。
@@ -201,9 +215,12 @@ impl App {
         if let Some(code) = crate::store::load_lang() {
             crate::i18n::set(crate::i18n::Lang::from_code(&code));
         }
+        let worker_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 8))
+            .unwrap_or(4);
         let runtime = Arc::new(
             tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
+                .worker_threads(worker_threads)
                 .enable_all()
                 .build()
                 .expect("无法创建 tokio 运行时"),
@@ -278,11 +295,16 @@ impl App {
             pending_open_consent: None,
             mcp_open_approved: std::collections::HashSet::new(),
             cross_copy_jobs: Vec::new(),
+            inflight_temp_key_trusts: std::collections::HashMap::new(),
+            inflight_temp_key_trust_order: std::collections::VecDeque::new(),
+            pending_temp_key_untrusts: std::collections::HashMap::new(),
+            pending_temp_key_untrust_order: std::collections::VecDeque::new(),
             ai_notices: Vec::new(),
             usage: None,
             last_focused_tab: None,
             term_rect: None,
             ime_sticky: None,
+            ui_ran_last_frame: false,
         };
 
         app.apply_demo_flags(cc);
@@ -312,19 +334,25 @@ impl eframe::App for App {
         // 卡死看门狗：记「事件循环还活着」。必须记在 logic 而不是 ui——最小化时 ui 不再被
         // 调用，记在那边会把「窗口最小化」误判成「UI 线程卡死」。
         crate::stall::spawn(ctx.clone());
+        let hidden = ctx.input(|i| {
+            let vp = i.viewport();
+            vp.minimized == Some(true) || vp.occluded == Some(true)
+        });
         crate::stall::note_frame(
             ctx.input(|i| !i.events.is_empty()),
             // 最小化/被遮挡：卡死时据此判断该不该把账算到输入法头上（见 stall::on_stall）
-            ctx.input(|i| {
-                let vp = i.viewport();
-                vp.minimized == Some(true) || vp.occluded == Some(true)
-            }),
+            hidden,
         );
+        let ui_ran = std::mem::replace(&mut self.ui_ran_last_frame, false);
+        crate::crash::begin_frame();
         // 同 `ui` 的理由兜住 panic：这里跑的是 MCP 请求处理，一次意外不该带走整个进程。
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.pump_background(ctx)))
             .is_err()
         {
             crate::crash::on_frame_panic(ctx);
+        } else if hidden && !ui_ran {
+            // 仅当窗口隐藏且 eframe 真正跳过了 ui 时，才把干净的 logic 帧计入恢复
+            crate::crash::on_frame_ok();
         }
     }
 
@@ -333,6 +361,15 @@ impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.revoke_temp_keys_on_exit();
         self.local_api.stop(); // 发现文件里是活的令牌，退出时必须删
+        if let Some(sock) = crate::store::mcp_socket_path() {
+            let _ = std::fs::remove_file(sock);
+        }
+        for s in &self.sessions {
+            let _ = s.cmd_tx.send(UiCommand::Disconnect);
+        }
+        for r in self.xfer.relays.drain(..) {
+            Self::cleanup_relay_tmp(&r.tmp, r.is_dir);
+        }
     }
 
     /// eframe 0.34 的现代入口。这里只是兜底外壳，真正的绘制在 [`App::ui_impl`]。
@@ -342,6 +379,7 @@ impl eframe::App for App {
     /// 只从我们自己的闭包里展开出来，eframe/egui 该收尾的 `end_pass` 照常执行，不会把
     /// egui 卡在半开的帧上。连续崩太多帧则不再兜底，详见 `crash::on_frame_panic`。
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.ui_ran_last_frame = true;
         let ctx = ui.ctx().clone();
         // AssertUnwindSafe：&mut self / &mut Ui 本就不是 UnwindSafe，我们接受「接住后状态
         // 可能是半截的」——横幅会明确提示用户尽快保存重启。
@@ -424,6 +462,7 @@ impl App {
             self.active_uid_prev = cur_active_uid;
             self.fwd.confirm_del = None;
             self.fwd.editing = None;
+            self.fwd.pending_open_bind = None;
             self.fwd.error = None;
             self.popups.proc = None;
         }
@@ -471,7 +510,7 @@ impl App {
                             sidebar::show(
                                 ui,
                                 s.sysinfo.as_ref(),
-                                &s.net_hist,
+                                &mut s.net_hist,
                                 &mut s.selected_nic,
                                 &mut s.proc_sort_mem,
                                 &mut proc_click,
@@ -570,8 +609,8 @@ impl App {
             self.popups.gpu_just_opened = true;
         }
 
-        // Ctrl+Tab / Ctrl+Shift+Tab 切换会话标签（consume 以免终端把 Tab 发往远端）
-        if !self.sessions.is_empty() {
+        // Ctrl+Tab / Ctrl+Shift+Tab 切换会话标签（仅存在多标签时消费，单标签时透传给终端内 TUI/tmux）
+        if session::tab_root_indices(&self.sessions).len() > 1 {
             let ctx = ui.ctx();
             if ctx.input_mut(|i| {
                 i.consume_key(

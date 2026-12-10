@@ -1,13 +1,40 @@
 use crate::term::BufWrite as _;
 use unicode_width::UnicodeWidthChar as _;
 
-const MODE_APPLICATION_KEYPAD: u8 = 0b0000_0001;
-const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
-const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
-const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
-const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
+const MODE_APPLICATION_KEYPAD: u16 = 0b0000_0000_0001;
+const MODE_APPLICATION_CURSOR: u16 = 0b0000_0000_0010;
+const MODE_HIDE_CURSOR: u16 = 0b0000_0000_0100;
+const MODE_ALTERNATE_SCREEN: u16 = 0b0000_0000_1000;
+const MODE_BRACKETED_PASTE: u16 = 0b0000_0001_0000;
 /// DECAWM 关闭时置位：行末不再自动折行，改为覆盖末列（xterm `CSI ? 7 l`）。
-const MODE_NO_AUTOWRAP: u8 = 0b0010_0000;
+const MODE_NO_AUTOWRAP: u16 = 0b0000_0010_0000;
+/// 焦点上报开启时置位（xterm `CSI ? 1004 h`）。
+const MODE_FOCUS_REPORTING: u16 = 0b0000_0100_0000;
+/// 备用屏滚轮模拟方向键关闭时置位（xterm `CSI ? 1007 l`；默认开启）。
+const MODE_NO_ALTERNATE_SCROLL: u16 = 0b0000_1000_0000;
+/// ishell 补丁：DEC 私有模式 `?2027h`（Unicode grapheme clustering）。默认关闭以严格匹配 POSIX `wcwidth()`，
+/// 避免与 readline/zsh/tmux/vim 发生光标宽度错位；远端显式开启 `?2027h` 后才启用 ZWJ/肤色/VS16 合并。
+const MODE_GRAPHEME_CLUSTERING: u16 = 0b0001_0000_0000;
+
+/// Cursor style configured via `DECSCUSR` (`CSI Ps SP q`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
+pub enum CursorShape {
+    /// Terminal default cursor style (`Ps = 0`).
+    #[default]
+    Default,
+    /// Blinking block cursor (`Ps = 1`).
+    BlinkingBlock,
+    /// Steady block cursor (`Ps = 2`).
+    SteadyBlock,
+    /// Blinking underline cursor (`Ps = 3`).
+    BlinkingUnderline,
+    /// Steady underline cursor (`Ps = 4`).
+    SteadyUnderline,
+    /// Blinking vertical bar cursor (`Ps = 5`).
+    BlinkingBar,
+    /// Steady vertical bar cursor (`Ps = 6`).
+    SteadyBar,
+}
 
 /// The xterm mouse handling mode currently in use.
 #[derive(Copy, Clone, Debug, Eq, PartialEq, Default)]
@@ -59,11 +86,19 @@ pub struct Screen {
     alternate_grid: crate::grid::Grid,
 
     attrs: crate::attrs::Attrs,
-    saved_attrs: crate::attrs::Attrs,
 
-    modes: u8,
+    modes: u16,
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
+    cursor_shape: CursorShape,
+    last_printed: Option<char>,
+    g0_acs: bool,
+    g1_acs: bool,
+    use_g1: bool,
+    /// ishell 补丁：清回滚 / RIS 完整重置的单调代数（ED 3 / ESC c），供宿主清空全部选区与 OSC 8 链接。
+    reset_gen: u64,
+    /// ishell 补丁：主屏整屏擦除（独立 ED 2，如 bash Ctrl-L）的单调代数，仅清除可见视口内的选区与链接，保留回滚历史。
+    screen_erase_gen: u64,
 }
 
 impl Screen {
@@ -78,12 +113,30 @@ impl Screen {
             alternate_grid: crate::grid::Grid::new(size, 0),
 
             attrs: crate::attrs::Attrs::default(),
-            saved_attrs: crate::attrs::Attrs::default(),
 
             modes: 0,
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
+            cursor_shape: CursorShape::default(),
+            last_printed: None,
+            g0_acs: false,
+            g1_acs: false,
+            use_g1: false,
+            reset_gen: 0,
+            screen_erase_gen: 0,
         }
+    }
+
+    /// ishell 补丁：清回滚 / RIS 完整重置单调递增代数。
+    #[must_use]
+    pub fn reset_gen(&self) -> u64 {
+        self.reset_gen
+    }
+
+    /// ishell 补丁：主屏独立 ED 2 整屏擦除的单调递增代数。
+    #[must_use]
+    pub fn screen_erase_gen(&self) -> u64 {
+        self.screen_erase_gen
     }
 
     /// Resizes the terminal.
@@ -647,6 +700,89 @@ impl Screen {
         self.attrs.inverse()
     }
 
+    /// Returns whether newly drawn text should blink.
+    #[must_use]
+    pub fn blink(&self) -> bool {
+        self.attrs.blink()
+    }
+
+    /// Returns whether newly drawn text should be rendered struck through.
+    #[must_use]
+    pub fn strikethrough(&self) -> bool {
+        self.attrs.strikethrough()
+    }
+
+    /// Returns whether newly drawn text should use a double underline.
+    #[must_use]
+    pub fn double_underline(&self) -> bool {
+        self.attrs.double_underline()
+    }
+
+    /// Returns whether newly drawn text should use a curly underline.
+    #[must_use]
+    pub fn curly_underline(&self) -> bool {
+        self.attrs.curly_underline()
+    }
+
+    /// Returns whether newly drawn text is concealed (SGR 8).
+    #[must_use]
+    pub fn hidden(&self) -> bool {
+        self.attrs.hidden()
+    }
+
+    /// Returns whether newly drawn text has an overline (SGR 53).
+    #[must_use]
+    pub fn overline(&self) -> bool {
+        self.attrs.overline()
+    }
+
+    /// Returns whether focus-in/focus-out reporting (`CSI ? 1004 h`) is enabled.
+    #[must_use]
+    pub fn focus_reporting(&self) -> bool {
+        self.mode(MODE_FOCUS_REPORTING)
+    }
+
+    /// Returns whether alternate-screen wheel-to-arrow scrolling (`CSI ? 1007`) is enabled.
+    #[must_use]
+    pub fn alternate_scroll(&self) -> bool {
+        !self.mode(MODE_NO_ALTERNATE_SCROLL)
+    }
+
+    /// Returns whether auto-wrap (`DECAWM`, `CSI ? 7`) is enabled.
+    #[must_use]
+    pub fn autowrap(&self) -> bool {
+        !self.mode(MODE_NO_AUTOWRAP)
+    }
+
+    /// Returns whether Unicode grapheme clustering (`CSI ? 2027 h`) is enabled.
+    #[must_use]
+    pub fn grapheme_clustering(&self) -> bool {
+        self.mode(MODE_GRAPHEME_CLUSTERING)
+    }
+
+    /// Returns the currently active `DECSCUSR` cursor shape.
+    #[must_use]
+    pub fn cursor_shape(&self) -> CursorShape {
+        self.cursor_shape
+    }
+
+    /// Returns the active scrolling region `(top, bottom)` (0-based inclusive).
+    #[must_use]
+    pub fn scroll_region(&self) -> (u16, u16) {
+        self.grid().scroll_region()
+    }
+
+    /// Returns whether `DECOM` origin mode (`CSI ? 6 h`) is enabled on the active grid.
+    #[must_use]
+    pub fn origin_mode(&self) -> bool {
+        self.grid().origin_mode()
+    }
+
+    /// Returns the active grid's BCE erase attributes (background color only).
+    fn bce_attrs(&self) -> crate::attrs::Attrs {
+        self.attrs.bce()
+    }
+
     pub(crate) fn grid(&self) -> &crate::grid::Grid {
         if self.mode(MODE_ALTERNATE_SCREEN) {
             &self.alternate_grid
@@ -674,24 +810,36 @@ impl Screen {
     }
 
     fn save_cursor(&mut self) {
-        self.grid_mut().save_cursor();
-        self.saved_attrs = self.attrs;
+        let attrs = self.attrs;
+        let no_autowrap = self.mode(MODE_NO_AUTOWRAP);
+        let charset = (self.g0_acs, self.g1_acs, self.use_g1);
+        self.grid_mut().save_cursor(attrs, no_autowrap, charset);
     }
 
     fn restore_cursor(&mut self) {
-        self.grid_mut().restore_cursor();
-        self.attrs = self.saved_attrs;
+        let (attrs, no_autowrap, (g0, g1, use_g1)) =
+            self.grid_mut().restore_cursor();
+        self.attrs = attrs;
+        if no_autowrap {
+            self.set_mode(MODE_NO_AUTOWRAP);
+        } else {
+            self.clear_mode(MODE_NO_AUTOWRAP);
+        self.clear_mode(MODE_GRAPHEME_CLUSTERING);
+        }
+        self.g0_acs = g0;
+        self.g1_acs = g1;
+        self.use_g1 = use_g1;
     }
 
-    fn set_mode(&mut self, mode: u8) {
+    fn set_mode(&mut self, mode: u16) {
         self.modes |= mode;
     }
 
-    fn clear_mode(&mut self, mode: u8) {
+    fn clear_mode(&mut self, mode: u16) {
         self.modes &= !mode;
     }
 
-    fn mode(&self, mode: u8) -> bool {
+    fn mode(&self, mode: u16) -> bool {
         self.modes & mode != 0
     }
 
@@ -718,29 +866,54 @@ impl Screen {
 
 impl Screen {
     pub(crate) fn text(&mut self, c: char) {
+        let acs = if self.use_g1 { self.g1_acs } else { self.g0_acs };
+        let c = if acs { map_dec_special_graphics(c) } else { c };
         let pos = self.grid().pos();
         let size = self.grid().size();
         let attrs = self.attrs;
+        let bce = self.bce_attrs();
 
         let width = c.width();
         if width.is_none() && (u32::from(c)) < 256 {
             // don't even try to draw control characters
             return;
         }
-        let width = width
+        // 仅在远端显式开启 DEC 私有模式 `?2027h`（grapheme clustering）时合并 Emoji ZWJ / 肤色修饰符，
+        // 默认关闭以与 POSIX wcwidth() 严格一致（不引起 readline/zsh/tmux 光标错位）；
+        // 且仅允许 Emoji / Pictographic 参与 ZWJ 合并，避免误合并天城文/阿拉伯文等正常脚本的 ZWJ。
+        let grapheme = self.mode(MODE_GRAPHEME_CLUSTERING);
+        let is_skin_tone = grapheme && ('\u{1F3FB}'..='\u{1F3FF}').contains(&c);
+        let is_zwj_cont = grapheme
+            && is_emoji_zwj_part(c)
+            && self.prev_cell_ends_with_emoji_zwj(pos);
+        if pos.col > 0 && (is_skin_tone || is_zwj_cont) {
+            if let Some(prev_col) = self.prev_cell_col(pos) {
+                if let Some(prev_cell) = self.grid_mut().drawing_cell_mut(
+                    crate::grid::Pos {
+                        row: pos.row,
+                        col: prev_col,
+                    },
+                ) {
+                    if (is_skin_tone && prev_cell.has_contents()) || is_zwj_cont {
+                        if prev_cell.append(c) {
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        let width: u16 = width
             .unwrap_or(1)
             .try_into()
             // width() can only return 0, 1, or 2
             .unwrap();
+        if width > size.cols {
+            return;
+        }
+        if width > 0 {
+            self.last_printed = Some(c);
+        }
 
-        // it doesn't make any sense to wrap if the last column in a row
-        // didn't already have contents. don't try to handle the case where a
-        // character wraps because there was only one column left in the
-        // previous row - literally everything handles this case differently,
-        // and this is tmux behavior (and also the simplest). i'm open to
-        // reconsidering this behavior, but only with a really good reason
-        // (xterm handles this by introducing the concept of triple width
-        // cells, which i really don't want to do).
         let mut wrap = false;
         if pos.col > size.cols - width {
             if self.mode(MODE_NO_AUTOWRAP) {
@@ -753,59 +926,90 @@ impl Screen {
                         row: pos.row,
                         col: size.cols - 1,
                     })
-                    // pos.row is valid, since it comes directly from
-                    // self.grid().pos() which we assume to always have a valid
-                    // row value. size.cols - 1 is also always a valid column.
                     .unwrap();
                 // ishell 补丁：宽字符因为行尾只剩一格而被推到下一行，同样是自动折行
                 //（末格是空的，原判据因此不认）。不标记的话，这一行会被当成硬换行：复制中文
                 // 长行在这里多出一个换行，查找与缩放重排也把它当成两行。
                 let pushed_wide = width == 2 && pos.col == size.cols - 1;
-                if last_cell.has_contents() || last_cell.is_wide_continuation() || pushed_wide {
+                if last_cell.has_contents()
+                    || last_cell.is_wide_continuation()
+                    || pushed_wide
+                {
                     wrap = true;
+                }
+                if pushed_wide {
+                    // Clear stale contents in the skipped last column before wrapping.
+                    if let Some(row) = self.grid_mut().drawing_row_mut(pos.row)
+                    {
+                        row.erase(size.cols - 1, bce);
+                    }
                 }
             }
         }
-        self.grid_mut().col_wrap(width, wrap);
+        self.grid_mut().col_wrap(width, wrap, bce);
         let pos = self.grid().pos();
 
         if width == 0 {
             if pos.col > 0 {
-                let mut prev_cell = self
-                    .grid_mut()
-                    .drawing_cell_mut(crate::grid::Pos {
+                let prev_col = if self
+                    .grid()
+                    .drawing_cell(crate::grid::Pos {
                         row: pos.row,
                         col: pos.col - 1,
                     })
-                    // pos.row is valid, since it comes directly from
-                    // self.grid().pos() which we assume to always have a
-                    // valid row value. pos.col - 1 is valid because we just
-                    // checked for pos.col > 0.
-                    .unwrap();
-                if prev_cell.is_wide_continuation() {
-                    prev_cell = self
-                        .grid_mut()
-                        .drawing_cell_mut(crate::grid::Pos {
+                    .is_some_and(crate::Cell::is_wide_continuation)
+                {
+                    pos.col - 2
+                } else {
+                    pos.col - 1
+                };
+                let should_upgrade_wide = grapheme
+                    && c == '\u{FE0F}'
+                    && pos.col < size.cols
+                    && self
+                        .grid()
+                        .drawing_cell(crate::grid::Pos {
                             row: pos.row,
-                            col: pos.col - 2,
+                            col: prev_col,
                         })
-                        // pos.row is valid, since it comes directly from
-                        // self.grid().pos() which we assume to always have a
-                        // valid row value. we know pos.col - 2 is valid
-                        // because the cell at pos.col - 1 is a wide
-                        // continuation character, which means there must be
-                        // the first half of the wide character before it.
-                        .unwrap();
+                        .is_some_and(|cell| {
+                            !cell.is_wide()
+                                && is_emoji_presentation_upgrade(cell.contents())
+                        });
+                if let Some(prev_cell) = self.grid_mut().drawing_cell_mut(
+                    crate::grid::Pos {
+                        row: pos.row,
+                        col: prev_col,
+                    },
+                ) {
+                    prev_cell.append(c);
+                    if should_upgrade_wide {
+                        prev_cell.set_wide(true);
+                    }
                 }
-                prev_cell.append(c);
+                if should_upgrade_wide {
+                    let cont_attrs = *self
+                        .grid()
+                        .drawing_cell(crate::grid::Pos {
+                            row: pos.row,
+                            col: prev_col,
+                        })
+                        .unwrap()
+                        .attrs();
+                    if let Some(row) = self.grid_mut().drawing_row_mut(pos.row)
+                    {
+                        row.clear_wide(pos.col);
+                        if let Some(cont) = row.get_mut(pos.col) {
+                            cont.clear(cont_attrs);
+                            cont.set_wide_continuation(true);
+                        }
+                    }
+                    self.grid_mut().col_inc(1);
+                }
             } else if pos.row > 0 {
                 let prev_row = self
                     .grid()
                     .drawing_row(pos.row - 1)
-                    // pos.row is valid, since it comes directly from
-                    // self.grid().pos() which we assume to always have a
-                    // valid row value. pos.row - 1 is valid because we just
-                    // checked for pos.row > 0.
                     .unwrap();
                 if prev_row.wrapped() {
                     let mut prev_cell = self
@@ -814,27 +1018,14 @@ impl Screen {
                             row: pos.row - 1,
                             col: size.cols - 1,
                         })
-                        // pos.row is valid, since it comes directly from
-                        // self.grid().pos() which we assume to always have a
-                        // valid row value. pos.row - 1 is valid because we
-                        // just checked for pos.row > 0. col of size.cols - 1
-                        // is always valid.
                         .unwrap();
-                    if prev_cell.is_wide_continuation() {
+                    if prev_cell.is_wide_continuation() && size.cols >= 2 {
                         prev_cell = self
                             .grid_mut()
                             .drawing_cell_mut(crate::grid::Pos {
                                 row: pos.row - 1,
                                 col: size.cols - 2,
                             })
-                            // pos.row is valid, since it comes directly from
-                            // self.grid().pos() which we assume to always
-                            // have a valid row value. pos.row - 1 is valid
-                            // because we just checked for pos.row > 0. col of
-                            // size.cols - 2 is valid because the cell at
-                            // size.cols - 1 is a wide continuation character,
-                            // so it must have the first half of the wide
-                            // character before it.
                             .unwrap();
                     }
                     prev_cell.append(c);
@@ -844,10 +1035,6 @@ impl Screen {
             if self
                 .grid()
                 .drawing_cell(pos)
-                // pos.row is valid because we assume self.grid().pos() to
-                // always have a valid row value. pos.col is valid because we
-                // called col_wrap() immediately before this, which ensures
-                // that self.grid().pos().col has a valid value.
                 .unwrap()
                 .is_wide_continuation()
             {
@@ -857,112 +1044,79 @@ impl Screen {
                         row: pos.row,
                         col: pos.col - 1,
                     })
-                    // pos.row is valid because we assume self.grid().pos() to
-                    // always have a valid row value. pos.col is valid because
-                    // we called col_wrap() immediately before this, which
-                    // ensures that self.grid().pos().col has a valid value.
-                    // pos.col - 1 is valid because the cell at pos.col is a
-                    // wide continuation character, so it must have the first
-                    // half of the wide character before it.
                     .unwrap();
-                prev_cell.clear(attrs);
+                let old_attrs = *prev_cell.attrs();
+                prev_cell.clear(old_attrs);
             }
 
-            if self
-                .grid()
-                .drawing_cell(pos)
-                // pos.row is valid because we assume self.grid().pos() to
-                // always have a valid row value. pos.col is valid because we
-                // called col_wrap() immediately before this, which ensures
-                // that self.grid().pos().col has a valid value.
-                .unwrap()
-                .is_wide()
-            {
+            if self.grid().drawing_cell(pos).unwrap().is_wide() {
                 let next_cell = self
                     .grid_mut()
                     .drawing_cell_mut(crate::grid::Pos {
                         row: pos.row,
                         col: pos.col + 1,
                     })
-                    // pos.row is valid because we assume self.grid().pos() to
-                    // always have a valid row value. pos.col is valid because
-                    // we called col_wrap() immediately before this, which
-                    // ensures that self.grid().pos().col has a valid value.
-                    // pos.col + 1 is valid because the cell at pos.col is a
-                    // wide character, so it must have the second half of the
-                    // wide character after it.
                     .unwrap();
-                next_cell.set(' ', attrs);
+                let old_attrs = *next_cell.attrs();
+                next_cell.set(' ', old_attrs);
             }
 
-            let cell = self
-                .grid_mut()
-                .drawing_cell_mut(pos)
-                // pos.row is valid because we assume self.grid().pos() to
-                // always have a valid row value. pos.col is valid because we
-                // called col_wrap() immediately before this, which ensures
-                // that self.grid().pos().col has a valid value.
-                .unwrap();
+            let cell = self.grid_mut().drawing_cell_mut(pos).unwrap();
             cell.set(c, attrs);
             self.grid_mut().col_inc(1);
             if width > 1 {
                 let pos = self.grid().pos();
-                if self
-                    .grid()
-                    .drawing_cell(pos)
-                    // pos.row is valid because we assume self.grid().pos() to
-                    // always have a valid row value. pos.col is valid because
-                    // we called col_wrap() earlier, which ensures that
-                    // self.grid().pos().col has a valid value. this is true
-                    // even though we just called col_inc, because this branch
-                    // only happens if width > 1, and col_wrap takes width
-                    // into account.
-                    .unwrap()
-                    .is_wide()
-                {
+                if self.grid().drawing_cell(pos).unwrap().is_wide() {
                     let next_next_pos = crate::grid::Pos {
                         row: pos.row,
                         col: pos.col + 1,
                     };
-                    let next_next_cell = self
-                        .grid_mut()
-                        .drawing_cell_mut(next_next_pos)
-                        // pos.row is valid because we assume
-                        // self.grid().pos() to always have a valid row value.
-                        // pos.col is valid because we called col_wrap()
-                        // earlier, which ensures that self.grid().pos().col
-                        // has a valid value. this is true even though we just
-                        // called col_inc, because this branch only happens if
-                        // width > 1, and col_wrap takes width into account.
-                        // pos.col + 1 is valid because the cell at pos.col is
-                        // wide, and so it must have the second half of the
-                        // wide character after it.
-                        .unwrap();
-                    next_next_cell.clear(attrs);
+                    let next_next_cell =
+                        self.grid_mut().drawing_cell_mut(next_next_pos).unwrap();
+                    let old_attrs = *next_next_cell.attrs();
+                    next_next_cell.clear(old_attrs);
                     if next_next_pos.col == size.cols - 1 {
                         self.grid_mut()
                             .drawing_row_mut(pos.row)
-                            // we assume self.grid().pos().row is always valid
                             .unwrap()
                             .wrap(false);
                     }
                 }
-                let next_cell = self
-                    .grid_mut()
-                    .drawing_cell_mut(pos)
-                    // pos.row is valid because we assume self.grid().pos() to
-                    // always have a valid row value. pos.col is valid because
-                    // we called col_wrap() earlier, which ensures that
-                    // self.grid().pos().col has a valid value. this is true
-                    // even though we just called col_inc, because this branch
-                    // only happens if width > 1, and col_wrap takes width
-                    // into account.
-                    .unwrap();
-                next_cell.clear(crate::attrs::Attrs::default());
+                let next_cell = self.grid_mut().drawing_cell_mut(pos).unwrap();
+                next_cell.clear(attrs);
                 next_cell.set_wide_continuation(true);
                 self.grid_mut().col_inc(1);
             }
         }
+    }
+
+    fn prev_cell_col(&self, pos: crate::grid::Pos) -> Option<u16> {
+        if pos.col == 0 {
+            return None;
+        }
+        let col = pos.col - 1;
+        if self
+            .grid()
+            .drawing_cell(crate::grid::Pos { row: pos.row, col })
+            .is_some_and(crate::Cell::is_wide_continuation)
+        {
+            col.checked_sub(1)
+        } else {
+            Some(col)
+        }
+    }
+
+    fn prev_cell_ends_with_emoji_zwj(&self, pos: crate::grid::Pos) -> bool {
+        let Some(col) = self.prev_cell_col(pos) else {
+            return false;
+        };
+        self.grid()
+            .drawing_cell(crate::grid::Pos { row: pos.row, col })
+            .is_some_and(|cell| {
+                let s = cell.contents();
+                s.ends_with('\u{200D}')
+                    && s.chars().next().is_some_and(is_emoji_zwj_part)
+            })
     }
 
     // control codes
@@ -976,7 +1130,33 @@ impl Screen {
     }
 
     pub(crate) fn lf(&mut self) {
-        self.grid_mut().row_inc_scroll(1);
+        let bce = self.bce_attrs();
+        self.grid_mut().row_inc_scroll(1, bce);
+    }
+
+    pub(crate) fn ind(&mut self) {
+        self.lf();
+    }
+
+    pub(crate) fn nel(&mut self) {
+        self.cr();
+        self.lf();
+    }
+
+    pub(crate) fn shift_in(&mut self) {
+        self.use_g1 = false;
+    }
+
+    pub(crate) fn shift_out(&mut self) {
+        self.use_g1 = true;
+    }
+
+    pub(crate) fn set_g0_acs(&mut self, acs: bool) {
+        self.g0_acs = acs;
+    }
+
+    pub(crate) fn set_g1_acs(&mut self, acs: bool) {
+        self.g1_acs = acs;
     }
 
     pub(crate) fn vt(&mut self) {
@@ -1015,19 +1195,25 @@ impl Screen {
 
     // ESC M
     pub(crate) fn ri(&mut self) {
-        self.grid_mut().row_dec_scroll(1);
+        let bce = self.bce_attrs();
+        self.grid_mut().row_dec_scroll(1, bce);
     }
 
     // ESC c
     pub(crate) fn ris(&mut self) {
+        let next_gen = self.reset_gen.wrapping_add(1);
+        let next_erase = self.screen_erase_gen.wrapping_add(1);
         *self = Self::new(self.grid.size(), self.grid.scrollback_len());
+        self.reset_gen = next_gen;
+        self.screen_erase_gen = next_erase;
     }
 
     // csi codes
 
     // CSI @
     pub(crate) fn ich(&mut self, count: u16) {
-        self.grid_mut().insert_cells(count);
+        let bce = self.bce_attrs();
+        self.grid_mut().insert_cells(count, bce);
     }
 
     // CSI A
@@ -1081,11 +1267,20 @@ impl Screen {
         mode: u16,
         mut unhandled: impl FnMut(&mut Self),
     ) {
-        let attrs = self.attrs;
+        let attrs = self.bce_attrs();
         match mode {
             0 => self.grid_mut().erase_all_forward(attrs),
             1 => self.grid_mut().erase_all_backward(attrs),
-            2 => self.grid_mut().erase_all(attrs),
+            2 => {
+                self.grid_mut().erase_all(attrs);
+                if !self.alternate_screen() {
+                    self.screen_erase_gen = self.screen_erase_gen.wrapping_add(1);
+                }
+            }
+            3 => {
+                self.grid_mut().clear_scrollback();
+                self.reset_gen = self.reset_gen.wrapping_add(1);
+            }
             _ => unhandled(self),
         }
     }
@@ -1105,7 +1300,7 @@ impl Screen {
         mode: u16,
         mut unhandled: impl FnMut(&mut Self),
     ) {
-        let attrs = self.attrs;
+        let attrs = self.bce_attrs();
         match mode {
             0 => self.grid_mut().erase_row_forward(attrs),
             1 => self.grid_mut().erase_row_backward(attrs),
@@ -1125,33 +1320,91 @@ impl Screen {
 
     // CSI L
     pub(crate) fn il(&mut self, count: u16) {
-        self.grid_mut().insert_lines(count);
+        let bce = self.bce_attrs();
+        self.grid_mut().insert_lines(count, bce);
     }
 
     // CSI M
     pub(crate) fn dl(&mut self, count: u16) {
-        self.grid_mut().delete_lines(count);
+        let bce = self.bce_attrs();
+        self.grid_mut().delete_lines(count, bce);
     }
 
     // CSI P
     pub(crate) fn dch(&mut self, count: u16) {
-        self.grid_mut().delete_cells(count);
+        let bce = self.bce_attrs();
+        self.grid_mut().delete_cells(count, bce);
     }
 
     // CSI S
     pub(crate) fn su(&mut self, count: u16) {
-        self.grid_mut().scroll_up(count);
+        let bce = self.bce_attrs();
+        self.grid_mut().scroll_up(count, bce);
     }
 
     // CSI T
     pub(crate) fn sd(&mut self, count: u16) {
-        self.grid_mut().scroll_down(count);
+        let bce = self.bce_attrs();
+        self.grid_mut().scroll_down(count, bce);
     }
 
     // CSI X
     pub(crate) fn ech(&mut self, count: u16) {
-        let attrs = self.attrs;
+        let attrs = self.bce_attrs();
         self.grid_mut().erase_cells(count, attrs);
+    }
+
+    // CSI I
+    pub(crate) fn cht(&mut self, count: u16) {
+        self.grid_mut().col_tab_forward(count);
+    }
+
+    // CSI Z
+    pub(crate) fn cbt(&mut self, count: u16) {
+        self.grid_mut().col_tab_backward(count);
+    }
+
+    // CSI b (REP — repeat preceding graphic character)
+    pub(crate) fn rep(&mut self, count: u16) {
+        let Some(c) = self.last_printed else {
+            return;
+        };
+        let size = self.grid().size();
+        let cap = usize::from(size.rows).saturating_mul(usize::from(size.cols));
+        let n = usize::from(count).min(cap);
+        for _ in 0..n {
+            self.text(c);
+        }
+    }
+
+    // CSI Ps SP q (DECSCUSR)
+    pub(crate) fn decscusr(&mut self, style: u16) {
+        self.cursor_shape = match style {
+            0 => CursorShape::Default,
+            1 => CursorShape::BlinkingBlock,
+            2 => CursorShape::SteadyBlock,
+            3 => CursorShape::BlinkingUnderline,
+            4 => CursorShape::SteadyUnderline,
+            5 => CursorShape::BlinkingBar,
+            6 => CursorShape::SteadyBar,
+            _ => return,
+        };
+    }
+
+    // CSI ! p (DECSTR — soft terminal reset)
+    pub(crate) fn decstr(&mut self) {
+        self.attrs = crate::attrs::Attrs::default();
+        self.clear_mode(MODE_HIDE_CURSOR);
+        self.clear_mode(MODE_APPLICATION_CURSOR);
+        self.clear_mode(MODE_APPLICATION_KEYPAD);
+        self.clear_mode(MODE_NO_AUTOWRAP);
+        self.clear_mode(MODE_GRAPHEME_CLUSTERING);
+        self.g0_acs = false;
+        self.g1_acs = false;
+        self.use_g1 = false;
+        self.cursor_shape = CursorShape::Default;
+        self.last_printed = None;
+        self.grid_mut().reset_margins_and_saved();
     }
 
     // CSI d
@@ -1180,23 +1433,28 @@ impl Screen {
                     self.set_mouse_mode(MouseProtocolMode::ButtonMotion);
                 }
                 [1003] => self.set_mouse_mode(MouseProtocolMode::AnyMotion),
+                [1004] => self.set_mode(MODE_FOCUS_REPORTING),
                 [1005] => {
                     self.set_mouse_encoding(MouseProtocolEncoding::Utf8);
                 }
                 [1006] => {
                     self.set_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
+                [1007] => self.clear_mode(MODE_NO_ALTERNATE_SCROLL),
                 [1047] => {
                     // 进备用屏（不清屏、不存光标）；老程序 / screen 用这条。
                     self.enter_alternate_grid();
                 }
                 [1048] => self.decsc(),
                 [1049] => {
-                    self.decsc();
-                    self.alternate_grid.clear();
-                    self.enter_alternate_grid();
+                    if !self.alternate_screen() {
+                        self.decsc();
+                        self.alternate_grid.clear();
+                        self.enter_alternate_grid();
+                    }
                 }
                 [2004] => self.set_mode(MODE_BRACKETED_PASTE),
+                [2027] => self.set_mode(MODE_GRAPHEME_CLUSTERING),
                 _ => unhandled(self),
             }
         }
@@ -1227,12 +1485,14 @@ impl Screen {
                 [1003] => {
                     self.clear_mouse_mode(MouseProtocolMode::AnyMotion);
                 }
+                [1004] => self.clear_mode(MODE_FOCUS_REPORTING),
                 [1005] => {
                     self.clear_mouse_encoding(MouseProtocolEncoding::Utf8);
                 }
                 [1006] => {
                     self.clear_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
+                [1007] => self.set_mode(MODE_NO_ALTERNATE_SCROLL),
                 [1047] => {
                     // 退出备用屏并清空备用缓冲（xterm 行为）
                     self.exit_alternate_grid();
@@ -1240,10 +1500,14 @@ impl Screen {
                 }
                 [1048] => self.decrc(),
                 [1049] => {
-                    self.exit_alternate_grid();
-                    self.decrc();
+                    if self.alternate_screen() {
+                        self.exit_alternate_grid();
+                        self.alternate_grid.clear();
+                        self.decrc();
+                    }
                 }
                 [2004] => self.clear_mode(MODE_BRACKETED_PASTE),
+                [2027] => self.clear_mode(MODE_GRAPHEME_CLUSTERING),
                 _ => unhandled(self),
             }
         }
@@ -1255,9 +1519,6 @@ impl Screen {
         params: &vte::Params,
         mut unhandled: impl FnMut(&mut Self),
     ) {
-        // XXX really i want to just be able to pass in a default Params
-        // instance with a 0 in it, but vte doesn't allow creating new Params
-        // instances
         if params.is_empty() {
             self.attrs = crate::attrs::Attrs::default();
             return;
@@ -1274,109 +1535,139 @@ impl Screen {
             };
         }
 
-        macro_rules! to_u8 {
-            ($n:expr) => {
-                if let Some(n) = u16_to_u8($n) {
-                    n
-                } else {
-                    return;
-                }
-            };
-        }
-
-        macro_rules! next_param_u8 {
-            () => {
-                if let &[n] = next_param!() {
-                    to_u8!(n)
-                } else {
-                    return;
-                }
-            };
-        }
-
         loop {
             match next_param!() {
                 [0] => self.attrs = crate::attrs::Attrs::default(),
                 [1] => self.attrs.set_bold(),
                 [2] => self.attrs.set_dim(),
                 [3] => self.attrs.set_italic(true),
-                [4] => self.attrs.set_underline(true),
-                [5] | [6] => self.attrs.set_blink(true), // 慢/快闪烁
+                [4] | [4, 1 | 4 | 5] => self.attrs.set_underline(true),
+                [4, 0] | [24] => self.attrs.set_underline(false),
+                [4, 2] | [21] => self.attrs.set_double_underline(true),
+                [4, 3] => self.attrs.set_curly_underline(true),
+                [5 | 6] => self.attrs.set_blink(true), // 慢/快闪烁
                 [7] => self.attrs.set_inverse(true),
+                [8] => self.attrs.set_hidden(true),
                 [9] => self.attrs.set_strikethrough(true),
-                [21] => self.attrs.set_double_underline(true),
                 [22] => self.attrs.set_normal_intensity(),
                 [23] => self.attrs.set_italic(false),
-                [24] => {
-                    self.attrs.set_underline(false);
-                    self.attrs.set_double_underline(false);
-                }
                 [25] => self.attrs.set_blink(false),
                 [27] => self.attrs.set_inverse(false),
+                [28] => self.attrs.set_hidden(false),
                 [29] => self.attrs.set_strikethrough(false),
+                [53] => self.attrs.set_overline(true),
+                [55] => self.attrs.set_overline(false),
                 [n] if (30..=37).contains(n) => {
-                    self.attrs.fgcolor = crate::Color::Idx(to_u8!(*n) - 30);
+                    if let Some(v) = u16_to_u8(*n) {
+                        self.attrs.fgcolor = crate::Color::Idx(v - 30);
+                    }
                 }
-                [38, 2, r, g, b] => {
-                    self.attrs.fgcolor =
-                        crate::Color::Rgb(to_u8!(*r), to_u8!(*g), to_u8!(*b));
+                [38, 2, r, g, b] | [38, 2, _, r, g, b, ..] => {
+                    if let (Some(r), Some(g), Some(b)) =
+                        (u16_to_u8(*r), u16_to_u8(*g), u16_to_u8(*b))
+                    {
+                        self.attrs.fgcolor = crate::Color::Rgb(r, g, b);
+                    }
                 }
                 [38, 5, i] => {
-                    self.attrs.fgcolor = crate::Color::Idx(to_u8!(*i));
+                    if let Some(i) = u16_to_u8(*i) {
+                        self.attrs.fgcolor = crate::Color::Idx(i);
+                    }
                 }
                 [38] => match next_param!() {
                     [2] => {
-                        let r = next_param_u8!();
-                        let g = next_param_u8!();
-                        let b = next_param_u8!();
-                        self.attrs.fgcolor = crate::Color::Rgb(r, g, b);
+                        if let (Some(&[r]), Some(&[g]), Some(&[b])) =
+                            (iter.next(), iter.next(), iter.next())
+                        {
+                            if let (Some(r), Some(g), Some(b)) =
+                                (u16_to_u8(r), u16_to_u8(g), u16_to_u8(b))
+                            {
+                                self.attrs.fgcolor = crate::Color::Rgb(r, g, b);
+                            }
+                        } else {
+                            return;
+                        }
                     }
                     [5] => {
-                        self.attrs.fgcolor =
-                            crate::Color::Idx(next_param_u8!());
+                        if let Some(&[i]) = iter.next() {
+                            if let Some(i) = u16_to_u8(i) {
+                                self.attrs.fgcolor = crate::Color::Idx(i);
+                            }
+                        } else {
+                            return;
+                        }
                     }
-                    _ => {
-                        unhandled(self);
-                        return;
-                    }
+                    _ => unhandled(self),
                 },
                 [39] => {
                     self.attrs.fgcolor = crate::Color::Default;
                 }
                 [n] if (40..=47).contains(n) => {
-                    self.attrs.bgcolor = crate::Color::Idx(to_u8!(*n) - 40);
+                    if let Some(v) = u16_to_u8(*n) {
+                        self.attrs.bgcolor = crate::Color::Idx(v - 40);
+                    }
                 }
-                [48, 2, r, g, b] => {
-                    self.attrs.bgcolor =
-                        crate::Color::Rgb(to_u8!(*r), to_u8!(*g), to_u8!(*b));
+                [48, 2, r, g, b] | [48, 2, _, r, g, b, ..] => {
+                    if let (Some(r), Some(g), Some(b)) =
+                        (u16_to_u8(*r), u16_to_u8(*g), u16_to_u8(*b))
+                    {
+                        self.attrs.bgcolor = crate::Color::Rgb(r, g, b);
+                    }
                 }
                 [48, 5, i] => {
-                    self.attrs.bgcolor = crate::Color::Idx(to_u8!(*i));
+                    if let Some(i) = u16_to_u8(*i) {
+                        self.attrs.bgcolor = crate::Color::Idx(i);
+                    }
                 }
                 [48] => match next_param!() {
                     [2] => {
-                        let r = next_param_u8!();
-                        let g = next_param_u8!();
-                        let b = next_param_u8!();
-                        self.attrs.bgcolor = crate::Color::Rgb(r, g, b);
+                        if let (Some(&[r]), Some(&[g]), Some(&[b])) =
+                            (iter.next(), iter.next(), iter.next())
+                        {
+                            if let (Some(r), Some(g), Some(b)) =
+                                (u16_to_u8(r), u16_to_u8(g), u16_to_u8(b))
+                            {
+                                self.attrs.bgcolor = crate::Color::Rgb(r, g, b);
+                            }
+                        } else {
+                            return;
+                        }
                     }
                     [5] => {
-                        self.attrs.bgcolor =
-                            crate::Color::Idx(next_param_u8!());
+                        if let Some(&[i]) = iter.next() {
+                            if let Some(i) = u16_to_u8(i) {
+                                self.attrs.bgcolor = crate::Color::Idx(i);
+                            }
+                        } else {
+                            return;
+                        }
                     }
-                    _ => {
-                        unhandled(self);
-                        return;
-                    }
+                    _ => unhandled(self),
                 },
                 [49] => {
                     self.attrs.bgcolor = crate::Color::Default;
                 }
+                // SGR 58 (underline color): consume color sub-params cleanly so
+                // trailing `2`/`5`/`0` do not corrupt dim/blink/reset state.
+                [58] => match next_param!() {
+                    [2] => {
+                        let _ = (iter.next(), iter.next(), iter.next());
+                    }
+                    [5] => {
+                        let _ = iter.next();
+                    }
+                    _ => {}
+                },
+                [58, _, ..] | [59] => {}
                 [n] if (90..=97).contains(n) => {
-                    self.attrs.fgcolor = crate::Color::Idx(to_u8!(*n) - 82);
+                    if let Some(v) = u16_to_u8(*n) {
+                        self.attrs.fgcolor = crate::Color::Idx(v - 82);
+                    }
                 }
                 [n] if (100..=107).contains(n) => {
-                    self.attrs.bgcolor = crate::Color::Idx(to_u8!(*n) - 92);
+                    if let Some(v) = u16_to_u8(*n) {
+                        self.attrs.bgcolor = crate::Color::Idx(v - 92);
+                    }
                 }
                 _ => unhandled(self),
             }
@@ -1384,9 +1675,105 @@ impl Screen {
     }
 
     // CSI r
-    pub(crate) fn decstbm(&mut self, (top, bottom): (u16, u16)) {
-        self.grid_mut().set_scroll_region(top - 1, bottom - 1);
+    pub(crate) fn decstbm(&mut self, (top, bottom): (u16, u16), explicit: bool) {
+        self.grid_mut()
+            .set_scroll_region(top - 1, bottom - 1, explicit);
     }
+}
+
+fn map_dec_special_graphics(c: char) -> char {
+    match c {
+        '_' => ' ',
+        '`' => '◆',
+        'a' => '▒',
+        'b' => '␉',
+        'c' => '␌',
+        'd' => '␍',
+        'e' => '␊',
+        'f' => '°',
+        'g' => '±',
+        'h' => '␤',
+        'i' => '␋',
+        'j' => '┘',
+        'k' => '┐',
+        'l' => '┌',
+        'm' => '└',
+        'n' => '┼',
+        'o' => '⎺',
+        'p' => '⎻',
+        'q' => '─',
+        'r' => '⎼',
+        's' => '⎽',
+        't' => '├',
+        'u' => '┤',
+        'v' => '┴',
+        'w' => '┬',
+        'x' => '│',
+        'y' => '≤',
+        'z' => '≥',
+        '{' => 'π',
+        '|' => '≠',
+        '}' => '£',
+        '~' => '·',
+        _ => c,
+    }
+}
+
+fn is_emoji_zwj_part(c: char) -> bool {
+    matches!(
+        c,
+        '\u{231A}'..='\u{231B}'
+            | '\u{23E9}'..='\u{23F3}'
+            | '\u{23F8}'..='\u{23FA}'
+            | '\u{2600}'..='\u{27BF}'
+            | '\u{2B05}'..='\u{2B07}'
+            | '\u{2B1B}'..='\u{2B1C}'
+            | '\u{2B50}'
+            | '\u{2B55}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    )
+}
+
+fn is_emoji_presentation_upgrade(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if chars.next().is_some() {
+        return false;
+    }
+    matches!(
+        first,
+        '\u{00A9}'
+            | '\u{00AE}'
+            | '\u{203C}'
+            | '\u{2049}'
+            | '\u{2122}'
+            | '\u{2139}'
+            | '\u{2194}'..='\u{2199}'
+            | '\u{21A9}'..='\u{21AA}'
+            | '\u{231A}'..='\u{231B}'
+            | '\u{2328}'
+            | '\u{23CF}'
+            | '\u{23E9}'..='\u{23F3}'
+            | '\u{23F8}'..='\u{23FA}'
+            | '\u{24C2}'
+            | '\u{25AA}'..='\u{25AB}'
+            | '\u{25B6}'
+            | '\u{25C0}'
+            | '\u{25FB}'..='\u{25FE}'
+            | '\u{2600}'..='\u{27BF}'
+            | '\u{2934}'..='\u{2935}'
+            | '\u{2B05}'..='\u{2B07}'
+            | '\u{2B1B}'..='\u{2B1C}'
+            | '\u{2B50}'
+            | '\u{2B55}'
+            | '\u{3030}'
+            | '\u{303D}'
+            | '\u{3297}'
+            | '\u{3299}'
+            | '\u{1F000}'..='\u{1FAFF}'
+    )
 }
 
 fn u16_to_u8(i: u16) -> Option<u8> {

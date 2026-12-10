@@ -1,7 +1,7 @@
 //! Session 事件排空：从 App God Object 拆出，行为不变。
 //! `Session::drain_events` 每帧从 worker 通道取事件并更新会话状态。
 
-use crate::proto::{ConflictPolicy, UiCommand, WorkerEvent};
+use crate::proto::{UiCommand, WorkerEvent};
 
 use super::{KbdPrompt, Session, Transfer, XferSpec};
 
@@ -96,34 +96,8 @@ impl Session {
                     }
                     // OSC 7 注入改为「点菜单时按需注入」（那时 shell 闲置在提示符，回显可被可靠吞掉），
                     // 不在连接时自动注入，避免与 MOTD/首个提示符的输出竞争、以及每次连接都注入。
-                    // 断线前被中断的传输：重连后用新通道重发，底层据本地/远端已有字节自动续传
-                    for t in &mut self.transfers {
-                        if !t.paused {
-                            continue;
-                        }
-                        match &t.spec {
-                            Some(XferSpec::Download { remote, local }) => {
-                                let _ = self.cmd_tx.send(UiCommand::Download {
-                                    id: t.id,
-                                    remote: remote.clone(),
-                                    local: local.clone(),
-                                    policy: ConflictPolicy::Overwrite,
-                                });
-                            }
-                            Some(XferSpec::Upload { local, remote_dir }) => {
-                                let _ = self.cmd_tx.send(UiCommand::Upload {
-                                    id: t.id,
-                                    local: local.clone(),
-                                    remote_dir: remote_dir.clone(),
-                                    remote_name: None,
-                                    policy: ConflictPolicy::Overwrite,
-                                });
-                            }
-                            None => continue,
-                        }
-                        t.paused = false;
-                        t.message = crate::i18n::tr("续传中 …", "Resuming …").into();
-                    }
+                    // 断线前被中断的传输由 App::resume_paused_transfers 跨会话判重后再安全续传，
+                    // 避免另一会话已接管同一 .ishellpart 时并发踩踏。
                     // 断线前建立的端口转发：用新通道重建（沿用原 id/配置）。首次连接时 forwards 为空，无操作。
                     let readd: Vec<crate::proto::ForwardSpec> = self
                         .forwards
@@ -181,8 +155,13 @@ impl Session {
                         self.last_cwd = c.to_string();
                     }
                 }
-                WorkerEvent::DirListing { path, entries, gen } => {
-                    self.files.on_listing(path, entries, gen);
+                WorkerEvent::DirListing {
+                    req_path,
+                    path,
+                    entries,
+                    gen,
+                } => {
+                    self.files.on_listing_req(req_path, path, entries, gen);
                 }
                 WorkerEvent::DirListFailed {
                     path,
@@ -384,11 +363,26 @@ impl Session {
                         t.name = name;
                         t.total = total;
                         t.dir = dir;
-                        // worker 已真正开传：清除「等待」占位态
+                        // worker 已真正开传：清除「等待」/「暂停」/旧终态
+                        t.ok = None;
+                        t.paused = false;
                         t.queued = false;
                         // 冲突重命名后，worker 上报的是最终本地路径；更新它，使「打开所在文件夹」定位到重命名后的文件
                         if local.is_some() {
                             t.local = local;
+                        }
+                        // 上传开传后，目标目录/重命名后的最终名已确定：锁定 remote_name 并将续传策略切为
+                        // Overwrite，避免目录上传中断后重连/重试在 Skip 下误报完成、或在 Rename 下新建重复目录。
+                        if matches!(dir, crate::proto::TransferDir::Upload) {
+                            if let Some(XferSpec::Upload {
+                                remote_name,
+                                policy,
+                                ..
+                            }) = &mut t.spec
+                            {
+                                *remote_name = Some(t.name.clone());
+                                *policy = crate::proto::ConflictPolicy::Overwrite;
+                            }
                         }
                     } else {
                         self.transfers
@@ -444,6 +438,7 @@ impl Session {
                 WorkerEvent::TransferDone {
                     id,
                     ok,
+                    skipped,
                     message,
                     refresh_dir,
                 } => {
@@ -459,8 +454,15 @@ impl Session {
                     // 无关 id 由 App 层驱动函数直接忽略。
                     self.pending.copy_done.push((id, ok, message.clone()));
                     // 「粘贴图片」上传完：把远端路径打进终端。失败就说清楚，别让用户以为
-                    // 粘上了却什么都没发生。
+                    // 粘上了却什么都没发生。同时删掉本机用于中转上传的临时 PNG。
+                    let mut is_paste_image = false;
                     if let Some(remote) = self.pending_paste_image.remove(&id) {
+                        is_paste_image = true;
+                        if let Some(t) = self.transfers.iter_mut().find(|t| t.id == id) {
+                            if let Some(local) = t.local.take() {
+                                let _ = std::fs::remove_file(&local);
+                            }
+                        }
                         if ok {
                             // 收紧权限：/tmp 是所有人可读的，而截图常常带敏感内容。
                             // 上传本身按 umask 落地（多半 644），这里补一刀。
@@ -493,6 +495,7 @@ impl Session {
                                     .into();
                         } else {
                             t.ok = Some(ok);
+                            t.skipped = skipped;
                             if ok && t.total == 0 {
                                 t.total = t.done;
                             }
@@ -500,7 +503,9 @@ impl Session {
                             t.speed = 0.0;
                         }
                     }
-                    self.status = message;
+                    if !is_paste_image {
+                        self.status = message;
+                    }
                     // 上传成功：记下「待选中」的文件名，列表刷新后在该目录选中它（拖动上传后高亮所传文件）
                     if ok {
                         if let Some((dir, name)) = self
@@ -537,6 +542,7 @@ impl Session {
     /// （worker 静默死亡）共用，避免两条路径状态分叉。
     fn apply_disconnected(&mut self, reason: String) {
         self.connected = false;
+        self.pending_hostkey = None;
         self.status = reason;
         // 断线时丢弃未完成的同步帧：半帧属于已死的会话，留着会被重连后
         // 的看门狗刷进新会话屏幕。
@@ -547,14 +553,22 @@ impl Session {
         // 已缓存结果的（exit N 先于断线到达）不在此列：cancel 内部会保留。
         self.cancel_pending_ai_run("会话已断线");
         self.cancel_pending_file_op();
-        // 进行中的传输标记为暂停，等重连后续传（不计为失败）
+        // 进行中的可续传任务标记为暂停，等重连后续传；历史已失败/已取消的（t.ok == Some(false)）
+        // 绝不能被复活重传；无 spec 的中转/直连任务标记为断线失败，防止占位行与中转状态机永久挂死。
         for t in &mut self.transfers {
-            if t.spec.is_some() && t.ok != Some(true) {
-                t.ok = None;
-                t.paused = true;
-                t.speed = 0.0;
-                t.message =
-                    crate::i18n::tr("已中断，重连后续传", "Interrupted; will resume").into();
+            if t.ok.is_none() {
+                if t.spec.is_some() {
+                    t.paused = true;
+                    t.speed = 0.0;
+                    t.message =
+                        crate::i18n::tr("已中断，重连后续传", "Interrupted; will resume").into();
+                } else {
+                    t.ok = Some(false);
+                    t.queued = false;
+                    t.note.clear();
+                    t.speed = 0.0;
+                    t.message = crate::i18n::tr("连接已断开", "Disconnected").into();
+                }
             }
         }
         // 仅对"曾连上又掉线"的会话自动重连，最多 5 次，指数退避。

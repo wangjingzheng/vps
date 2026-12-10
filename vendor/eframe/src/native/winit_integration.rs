@@ -28,8 +28,20 @@ pub fn is_invisible_or_minimized(window: &Window) -> bool {
 /// first painted frame (`post_rendering`), and X11/Windows/macOS report that hidden window as
 /// invisible — gating on it means the first frame never happens and the window never shows.
 /// The first-frame exemption also covers a window that is minimized before it was ever shown.
+#[allow(dead_code)]
 pub fn skip_swap_while_minimized(is_minimized: Option<bool>, is_first_frame: bool) -> bool {
     !is_first_frame && is_minimized == Some(true)
+}
+
+/// iShell: also skip `swap_buffers` when the OS reports the window as occluded (macOS Spaces /
+/// fully covered window) after the first frame, preventing vsync `CGLFlushDrawable` stalls on the
+/// fallback direct-paint path while keeping vsync enabled for visible frames.
+pub fn skip_swap_while_hidden(
+    is_minimized: Option<bool>,
+    occluded: Option<bool>,
+    is_first_frame: bool,
+) -> bool {
+    !is_first_frame && (is_minimized == Some(true) || occluded == Some(true))
 }
 
 /// Create an egui context, restoring it from storage if possible.

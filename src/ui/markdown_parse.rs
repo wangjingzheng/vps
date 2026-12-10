@@ -40,6 +40,9 @@ struct Builder {
     /// 正在收集的代码块：(语言, 正文)
     code: Option<(String, String)>,
     table: Option<TableBuild>,
+    /// 外层已处于表格（如 HTML `<table>`）内时遇到的嵌套 Markdown 表格深度：
+    /// 避免覆盖外层 `self.table`，内层表格退化为单元格内文本。
+    nested_table: u32,
     /// 上一个事件是软换行：下一段文字到来时再决定要不要补空格
     soft: bool,
 }
@@ -229,12 +232,18 @@ impl Builder {
                 self.marker = Some(self.next_marker());
             }
             Tag::Table(..) => {
-                self.flush_force();
-                self.table = Some(TableBuild::default());
+                if self.table.is_some() {
+                    self.nested_table += 1;
+                } else {
+                    self.flush_force();
+                    self.table = Some(TableBuild::default());
+                }
             }
             Tag::TableHead | Tag::TableRow => {
-                if let Some(t) = &mut self.table {
-                    t.row.clear();
+                if self.nested_table == 0 {
+                    if let Some(t) = &mut self.table {
+                        t.row.clear();
+                    }
                 }
             }
             Tag::Emphasis => self.italic += 1,
@@ -280,25 +289,36 @@ impl Builder {
             }
             TagEnd::Item => self.flush_force(),
             TagEnd::TableCell => {
-                self.soft = false;
-                let cell = std::mem::take(&mut self.spans);
-                if let Some(t) = &mut self.table {
-                    t.row.push(cell);
+                if self.nested_table > 0 {
+                    self.soft = false;
+                    self.text(" | ", false);
+                } else {
+                    self.soft = false;
+                    let cell = std::mem::take(&mut self.spans);
+                    if let Some(t) = &mut self.table {
+                        t.row.push(cell);
+                    }
                 }
             }
             TagEnd::TableHead => {
-                if let Some(t) = &mut self.table {
+                if self.nested_table > 0 {
+                    self.text("\n", false);
+                } else if let Some(t) = &mut self.table {
                     t.head = std::mem::take(&mut t.row);
                 }
             }
             TagEnd::TableRow => {
-                if let Some(t) = &mut self.table {
+                if self.nested_table > 0 {
+                    self.text("\n", false);
+                } else if let Some(t) = &mut self.table {
                     let row = std::mem::take(&mut t.row);
                     t.rows.push(row);
                 }
             }
             TagEnd::Table => {
-                if let Some(t) = self.table.take() {
+                if self.nested_table > 0 {
+                    self.nested_table -= 1;
+                } else if let Some(t) = self.table.take() {
                     self.push(Kind::Table {
                         head: t.head,
                         rows: t.rows,

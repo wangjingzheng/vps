@@ -64,6 +64,9 @@ impl ConnectForm {
         if let Some(msg) = &self.notice {
             ui.label(RichText::new(msg).color(Palette::OK).size(11.0));
         }
+        if let Some(err) = &self.error {
+            ui.label(RichText::new(err).color(Palette::DANGER).size(11.0));
+        }
         ui.separator();
         ui.set_min_width(500.0);
 
@@ -193,8 +196,9 @@ impl ConnectForm {
                 let mut cur_group: Option<String> = None;
                 for &i in &filtered {
                     let c = &self.saved[i];
-                    if cur_group.as_deref() != Some(c.group.as_str()) {
-                        cur_group = Some(c.group.clone());
+                    let gkey = c.group.to_lowercase();
+                    if cur_group.as_deref() != Some(gkey.as_str()) {
+                        cur_group = Some(gkey);
                         let label = if c.group.is_empty() {
                             crate::i18n::tr("未分组", "Ungrouped").to_string()
                         } else {

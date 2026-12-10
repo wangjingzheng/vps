@@ -5,14 +5,35 @@ use std::time::Duration;
 use super::super::sftp::{is_sftp_not_found, join_remote};
 use super::super::sh_quote;
 
-pub(super) fn extract_tar_gz(path: &std::path::Path, dest: &std::path::Path) -> anyhow::Result<()> {
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ExtractReport {
+    pub skipped_symlinks: usize,
+    pub skipped_special: usize,
+}
+
+impl ExtractReport {
+    pub(super) fn skipped_total(self) -> usize {
+        self.skipped_symlinks + self.skipped_special
+    }
+}
+
+pub(super) fn extract_tar_gz(
+    path: &std::path::Path,
+    dest: &std::path::Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> anyhow::Result<ExtractReport> {
     let f = std::fs::File::open(path)?;
     let gz = flate2::read::GzDecoder::new(f);
     let mut ar = tar::Archive::new(gz);
     std::fs::create_dir_all(dest)?;
     let dest = dest.canonicalize().unwrap_or_else(|_| dest.to_path_buf());
+    let mut report = ExtractReport::default();
     for entry in ar.entries()? {
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+            anyhow::bail!("{}", crate::i18n::tr("已取消", "Canceled"));
+        }
         let mut entry = entry?;
+        let entry_type = entry.header().entry_type();
         let entry_path = entry.path()?.into_owned();
         if !tar_entry_path_safe(&entry_path) {
             anyhow::bail!(
@@ -24,6 +45,81 @@ pub(super) fn extract_tar_gz(path: &std::path::Path, dest: &std::path::Path) -> 
                         format!("Refusing unsafe archive path: {}", entry_path.display()),
                 }
             );
+        }
+        // 拒绝任何经由已解压符号链接作为祖先目录的条目（堵住 `sub/up -> ..` + `sub/up/escape -> ..`
+        // 这类链式符号链接绕过词法深度校验，也防止后续文件借前置软链写穿目录）。
+        if tar_ancestor_has_symlink(&dest, &entry_path) {
+            anyhow::bail!(
+                "{}",
+                match crate::i18n::current() {
+                    crate::i18n::Lang::Zh =>
+                        format!("拒绝穿越符号链接祖先的归档条目：{}", entry_path.display()),
+                    crate::i18n::Lang::En => format!(
+                        "Refusing archive entry traversing a symlink ancestor: {}",
+                        entry_path.display()
+                    ),
+                }
+            );
+        }
+        // 符号链接：仅保留目标严格停留在归档根内的相对软链；指向外部/绝对路径的软链只跳过该条目
+        // 并计入报告（不让单条外部软链拖垮整个压缩下载并退回到丢弃全部软链的逐文件下载）。
+        if entry_type.is_symlink() {
+            let link_ok = entry
+                .link_name()
+                .ok()
+                .flatten()
+                .is_some_and(|target| tar_symlink_target_safe(&entry_path, &target));
+            if !link_ok {
+                report.skipped_symlinks += 1;
+                continue;
+            }
+        } else if entry_type.is_hard_link() {
+            // 硬链接（pnpm node_modules / 备份目录中常见）：校验目标路径安全、无软链祖先、
+            // 已存在且为非软链且规范路径严格落在 dest 内，再正常还原，绝不静默跳过导致少文件。
+            let target = entry
+                .link_name()?
+                .map(|c| c.into_owned())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(match crate::i18n::current() {
+                        crate::i18n::Lang::Zh =>
+                            format!("硬链接缺少目标路径：{}", entry_path.display()),
+                        crate::i18n::Lang::En =>
+                            format!("Hard link missing target: {}", entry_path.display()),
+                    })
+                })?;
+            let target_full = dest.join(&target);
+            let target_ok = tar_entry_path_safe(&target)
+                && !tar_ancestor_has_symlink(&dest, &target)
+                && std::fs::symlink_metadata(&target_full)
+                    .map(|m| !m.file_type().is_symlink())
+                    .unwrap_or(false)
+                && target_full
+                    .canonicalize()
+                    .map(|c| c.starts_with(&dest))
+                    .unwrap_or(false);
+            if !target_ok {
+                anyhow::bail!(
+                    "{}",
+                    match crate::i18n::current() {
+                        crate::i18n::Lang::Zh => format!(
+                            "拒绝不安全的硬链接条目：{} -> {}",
+                            entry_path.display(),
+                            target.display()
+                        ),
+                        crate::i18n::Lang::En => format!(
+                            "Refusing unsafe hard link entry: {} -> {}",
+                            entry_path.display(),
+                            target.display()
+                        ),
+                    }
+                );
+            }
+        } else if entry_type.is_character_special()
+            || entry_type.is_block_special()
+            || entry_type.is_fifo()
+        {
+            report.skipped_special += 1;
+            continue;
         }
         // unpack_in 将相对路径落在 dest 下；返回 false 表示被跳过（含 ..）
         if !entry.unpack_in(&dest)? {
@@ -40,7 +136,66 @@ pub(super) fn extract_tar_gz(path: &std::path::Path, dest: &std::path::Path) -> 
             );
         }
     }
-    Ok(())
+    Ok(report)
+}
+
+/// 检查 `entry_path` 在 `dest` 下的所有已存在祖先组件是否包含符号链接。
+pub(super) fn tar_ancestor_has_symlink(
+    dest: &std::path::Path,
+    entry_path: &std::path::Path,
+) -> bool {
+    use std::path::Component;
+    let Some(parent) = entry_path.parent() else {
+        return false;
+    };
+    let mut cur = dest.to_path_buf();
+    for c in parent.components() {
+        if let Component::Normal(seg) = c {
+            cur.push(seg);
+            if let Ok(m) = std::fs::symlink_metadata(&cur) {
+                if m.file_type().is_symlink() {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 归档内符号链接的目标是否严格停留在解压根目录下（必须为相对路径且相对 `entry_path`
+/// 父目录规整后不出现向上越界）。
+pub(super) fn tar_symlink_target_safe(
+    entry_path: &std::path::Path,
+    link_target: &std::path::Path,
+) -> bool {
+    use std::path::Component;
+    if link_target.as_os_str().is_empty() || link_target.is_absolute() {
+        return false;
+    }
+    let mut depth: isize = 0;
+    if let Some(parent) = entry_path.parent() {
+        for c in parent.components() {
+            match c {
+                Component::Normal(_) => depth += 1,
+                Component::CurDir => {}
+                _ => return false,
+            }
+        }
+    }
+    for c in link_target.components() {
+        match c {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
 }
 
 /// 归档条目路径是否可安全解压到目标目录内（相对路径、无 `..`、非绝对）。
@@ -108,7 +263,15 @@ pub(crate) fn local_nonexistent(path: &str) -> String {
             return cand.to_string_lossy().into_owned();
         }
     }
-    path.to_string()
+    // 1..10000 全部被占时退回随机后缀，绝不静默返回已存在的原路径导致覆盖。
+    let fallback_name = match &ext {
+        Some(e) => format!("{stem} ({}).{e}", super::rand_hex(6)),
+        None => format!("{stem} ({})", super::rand_hex(6)),
+    };
+    match parent {
+        Some(d) => d.join(fallback_name).to_string_lossy().into_owned(),
+        None => fallback_name,
+    }
 }
 
 /// 给远端目录里的名字找一个不冲突的变体。
@@ -147,13 +310,17 @@ pub(in crate::ssh) async fn remote_nonexistent_excluding(
         if reserved.contains(&cand) {
             continue; // 本批次前面某一项已经预定了这个名字
         }
-        match sftp.metadata(&join_remote(dir, &cand)).await {
-            Ok(_) => continue, // 候选已存在，试下一个
+        match sftp.symlink_metadata(&join_remote(dir, &cand)).await {
+            Ok(_) => continue, // 候选已存在（含断链），试下一个
             Err(e) if is_sftp_not_found(&e) => return Ok(cand),
             Err(e) => anyhow::bail!("探测远端候选名失败：{e}"),
         }
     }
-    Ok(name.to_string())
+    let fallback = match &ext {
+        Some(e) => format!("{stem} ({}).{e}", super::rand_hex(6)),
+        None => format!("{stem} ({})", super::rand_hex(6)),
+    };
+    Ok(fallback)
 }
 
 /// 一项复制/移动在冲突策略下的归宿。
@@ -196,7 +363,7 @@ pub(in crate::ssh) async fn plan_copy_move(
     for src in srcs {
         let name = basename(src);
         let taken = reserved.contains(&name)
-            || match sftp.metadata(&join_remote(dest_dir, &name)).await {
+            || match sftp.symlink_metadata(&join_remote(dest_dir, &name)).await {
             Ok(_) => true,
             Err(e) if is_sftp_not_found(&e) => false,
             Err(e) => anyhow::bail!(
@@ -222,7 +389,11 @@ pub(in crate::ssh) async fn plan_copy_move(
                 // 探测失败就报错、不猜：上面判「目标在不在」时刚刚坚持过同一条原则，
                 // 这里 `unwrap_or(false)` 会把一个目录当成文件，`my.dir` 被拆成
                 // `my (1).dir`，名字都对不上。
-                let is_dir = sftp.metadata(src).await.map(|m| m.is_dir()).map_err(|e| {
+                let is_dir = sftp
+                    .symlink_metadata(src)
+                    .await
+                    .map(|m| m.is_dir())
+                    .map_err(|e| {
                     anyhow::anyhow!(
                         "{}",
                         match crate::i18n::current() {
@@ -352,6 +523,17 @@ pub(super) fn place_extracted_dir(
     extracted: &std::path::Path,
     target: &std::path::Path,
 ) -> std::io::Result<()> {
+    // 确认待换入的确实是真实目录（而不是软链或普通文件）
+    let em = std::fs::symlink_metadata(extracted)?;
+    if em.file_type().is_symlink() || !em.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "extracted archive root is not a directory",
+        ));
+    }
+    // 剥离尾部路径分隔符（保留根路径），避免 backup 拼接到 target 目录内部触发 EINVAL
+    let target_clean = strip_trailing_sep(target);
+    let target = target_clean.as_path();
     // 目标不存在：直接换上即可。
     if std::fs::symlink_metadata(target).is_err() {
         return std::fs::rename(extracted, target);
@@ -380,6 +562,22 @@ pub(super) fn place_extracted_dir(
             Err(e)
         }
     }
+}
+
+pub(super) fn strip_trailing_sep(p: &std::path::Path) -> std::path::PathBuf {
+    let s = p.to_string_lossy();
+    let trimmed = if cfg!(windows) {
+        let t = s.trim_end_matches(['/', '\\']);
+        if t.is_empty() || (t.len() == 2 && t.as_bytes()[1] == b':') {
+            s.as_ref()
+        } else {
+            t
+        }
+    } else {
+        let t = s.trim_end_matches('/');
+        if t.is_empty() { "/" } else { t }
+    };
+    std::path::PathBuf::from(trimmed)
 }
 
 #[cfg(test)]
@@ -495,7 +693,7 @@ mod copy_move_script_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{place_extracted_dir, tar_entry_path_safe};
+    use super::{place_extracted_dir, tar_entry_path_safe, tar_symlink_target_safe};
     use std::path::Path;
 
     #[test]
@@ -506,6 +704,66 @@ mod tests {
         assert!(!tar_entry_path_safe(Path::new("a/../../b")));
         assert!(!tar_entry_path_safe(Path::new("/abs/path")));
         assert!(!tar_entry_path_safe(Path::new("")));
+    }
+
+    #[test]
+    fn tar_symlinks_reject_escape_and_absolute_targets() {
+        assert!(tar_symlink_target_safe(
+            Path::new("dir/link"),
+            Path::new("sibling.txt")
+        ));
+        assert!(tar_symlink_target_safe(
+            Path::new("dir/sub/link"),
+            Path::new("../ok.txt")
+        ));
+        assert!(!tar_symlink_target_safe(
+            Path::new("dir/link"),
+            Path::new("/etc/passwd")
+        ));
+        assert!(!tar_symlink_target_safe(
+            Path::new("dir/link"),
+            Path::new("../../escape")
+        ));
+        assert!(!tar_symlink_target_safe(
+            Path::new("link"),
+            Path::new("../outside")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn place_extracted_dir_rejects_symlink_root_and_strips_trailing_sep() {
+        let tmp = std::env::temp_dir().join(format!("ishell-test-place-sym-{}", rand_suffix()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let real = tmp.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let sym = tmp.join("sym");
+        std::os::unix::fs::symlink(&real, &sym).unwrap();
+        let target = tmp.join("target");
+        assert!(place_extracted_dir(&sym, &target).is_err());
+
+        // 末尾带 '/' 的目标路径也能正确覆盖而不报 EINVAL
+        let extracted = tmp.join("ext");
+        std::fs::create_dir_all(&extracted).unwrap();
+        std::fs::write(extracted.join("ok.txt"), b"ok").unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let target_slash = std::path::PathBuf::from(format!("{}/", target.display()));
+        place_extracted_dir(&extracted, &target_slash).unwrap();
+        assert!(target.join("ok.txt").exists());
+
+        // 链式符号链接祖先检测：sub/up -> .. 后，sub/up/escape 必须被拒
+        let dest = tmp.join("tar-dest");
+        std::fs::create_dir_all(dest.join("sub")).unwrap();
+        std::os::unix::fs::symlink("..", dest.join("sub/up")).unwrap();
+        assert!(super::tar_ancestor_has_symlink(
+            &dest,
+            Path::new("sub/up/escape")
+        ));
+        assert!(!super::tar_ancestor_has_symlink(
+            &dest,
+            Path::new("sub/normal.txt")
+        ));
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
@@ -555,6 +813,53 @@ mod tests {
         place_extracted_dir(&extracted, &target).unwrap();
 
         assert!(target.is_dir());
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_tar_gz_restores_hardlinks_and_skips_only_external_symlinks() {
+        let tmp = std::env::temp_dir().join(format!("ishell-test-tar-hl-{}", rand_suffix()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let tgz = tmp.join("a.tar.gz");
+        {
+            let f = std::fs::File::create(&tgz).unwrap();
+            let gz = flate2::write::GzEncoder::new(f, flate2::Compression::fast());
+            let mut ar = tar::Builder::new(gz);
+            // 普通文件
+            let data = b"hello hardlink";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(data.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            ar.append_data(&mut h, "orig.txt", &data[..]).unwrap();
+            // 安全硬链接 -> orig.txt
+            let mut hl = tar::Header::new_gnu();
+            hl.set_entry_type(tar::EntryType::Link);
+            hl.set_size(0);
+            hl.set_mode(0o644);
+            ar.append_link(&mut hl, "hard.txt", "orig.txt").unwrap();
+            // 归档内相对软链 -> orig.txt（应保留）
+            let mut sl_in = tar::Header::new_gnu();
+            sl_in.set_entry_type(tar::EntryType::Symlink);
+            sl_in.set_size(0);
+            sl_in.set_mode(0o777);
+            ar.append_link(&mut sl_in, "in_link", "orig.txt").unwrap();
+            // 指向外部的软链 -> /etc/passwd（应跳过并计数，但不拖垮整个解压）
+            let mut sl_out = tar::Header::new_gnu();
+            sl_out.set_entry_type(tar::EntryType::Symlink);
+            sl_out.set_size(0);
+            sl_out.set_mode(0o777);
+            ar.append_link(&mut sl_out, "out_link", "/etc/passwd").unwrap();
+            ar.into_inner().unwrap().finish().unwrap();
+        }
+        let dest = tmp.join("out");
+        let rep = super::extract_tar_gz(&tgz, &dest, None).unwrap();
+        assert_eq!(rep.skipped_symlinks, 1);
+        assert_eq!(std::fs::read(dest.join("orig.txt")).unwrap(), b"hello hardlink");
+        assert_eq!(std::fs::read(dest.join("hard.txt")).unwrap(), b"hello hardlink");
+        assert!(std::fs::symlink_metadata(dest.join("in_link")).is_ok());
+        assert!(std::fs::symlink_metadata(dest.join("out_link")).is_err());
         std::fs::remove_dir_all(&tmp).unwrap();
     }
 

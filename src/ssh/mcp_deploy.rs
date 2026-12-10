@@ -81,21 +81,22 @@ pub(super) async fn deploy_mcp_agent(
             format!("Could not open an SFTP channel: {e}")
         ),
     };
-    let home = match sftp.canonicalize(".").await {
-        Ok(h) => h.trim_end_matches('/').to_string(),
+    let raw_home = match sftp.canonicalize(".").await {
+        Ok(h) => h,
         Err(e) => fail!(
             format!("无法确定服务器上的家目录：{e}"),
             format!("Could not resolve the home directory on the server: {e}")
         ),
     };
-    // 家目录里带单引号的情况极其罕见，但下面 chmod 要经 shell，宁可明说也不要拼出一条
-    // 会被引号截断的命令。
-    if home.contains('\'') {
+    // 拦截空家目录或在 sh/bash/zsh/csh/tcsh/fish 单引号下会产生转义/展开/截断的特殊字符；
+    // 先于 `trim_end_matches('/')` 判空，避免 chroot/极简容器的 `HOME="/"` 被误拒。
+    if raw_home.is_empty() || raw_home.contains(['\'', '!', '\\', '\n', '\r', '\0']) {
         fail!(
-            format!("家目录路径里含单引号（{home}），无法安全地执行安装命令，请按 README 手工安装。"),
-            format!("The home directory path contains a single quote ({home}); refusing to build a shell command. Install manually — see the README.")
+            format!("家目录路径包含特殊字符（{raw_home}），无法安全地执行安装命令，请按 README 手工安装。"),
+            format!("The home directory path contains unsafe characters ({raw_home}); refusing to build a shell command. Install manually — see the README.")
         );
     }
+    let home = raw_home.trim_end_matches('/').to_string();
     let dir = format!("{home}/{}", crate::mcp_embed::REMOTE_DIR);
     let path = format!("{dir}/{}", crate::mcp_embed::REMOTE_NAME);
 
@@ -124,28 +125,28 @@ pub(super) async fn deploy_mcp_agent(
         );
     }
 
-    // 4) 置可执行位。新建文件继承不到权限（事务写只复制**原文件**的权限位，首次安装没有原文件），
-    //    不 chmod 的话传上去的是一个不能执行的文件。
-    match exec_status(handle, &format!("chmod 755 '{path}'")).await {
+    // 4) 置仅属主可执行权限（0700，与 0700 目录一致，避免放宽给同机其他用户）。
+    match exec_status(handle, &format!("chmod 700 '{path}'")).await {
         Ok((0, _)) => {}
         Ok((_, err)) => fail!(
-            format!("chmod 755 {path} 失败：{}", err.trim()),
-            format!("chmod 755 {path} failed: {}", err.trim())
+            format!("chmod 700 {path} 失败：{}", err.trim()),
+            format!("chmod 700 {path} failed: {}", err.trim())
         ),
         Err(e) => fail!(
-            format!("chmod 755 {path} 失败：{e}"),
-            format!("chmod 755 {path} failed: {e}")
+            format!("chmod 700 {path} 失败：{e}"),
+            format!("chmod 700 {path} failed: {e}")
         ),
     }
 
-    // 5) 真跑一次，确认架构没挑错、动态库也齐。
-    //
-    // 不能只在输出里找子串 "ishell-mcp"：执行失败的 shell 报错（cannot execute /
-    // Permission denied / not found）自己就带这条路径，路径里必然有这个名字，检查恒过。
-    // 要退出码 0，并且 stdout 是 `ishell-mcp <版本> proto <数字>` 这一行。
-    match exec_capture_bytes(handle, &format!("'{path}' --version")).await {
-        Ok((0, out, _)) if mcp_version_line_ok(&String::from_utf8_lossy(&out)) => (true, path),
-        Ok((code, out, err)) => {
+    // 5) 真跑一次，确认架构没挑错、动态库也齐（带 15s 超时防止远端卡死）。
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        exec_capture_bytes(handle, &format!("'{path}' --version")),
+    )
+    .await
+    {
+        Ok(Ok((0, out, _))) if mcp_version_line_ok(&String::from_utf8_lossy(&out)) => (true, path),
+        Ok(Ok((code, out, err))) => {
             let detail = format!("{}{}", String::from_utf8_lossy(&out), err);
             let detail = detail.trim();
             let detail = if detail.is_empty() {
@@ -162,7 +163,7 @@ pub(super) async fn deploy_mcp_agent(
                 },
             )
         }
-        Err(e) => (
+        Ok(Err(e)) => (
             false,
             if zh {
                 format!("已传到 {path}，但在服务器上执行不起来：{e}")
@@ -170,12 +171,23 @@ pub(super) async fn deploy_mcp_agent(
                 format!("Uploaded to {path}, but it does not run on the server: {e}")
             },
         ),
+        Err(_) => (
+            false,
+            if zh {
+                format!("已传到 {path}，但执行 --version 超时（15 秒无响应）")
+            } else {
+                format!("Uploaded to {path}, but --version timed out after 15s")
+            },
+        ),
     }
 }
 
-/// `--version` 的 stdout。大小写敏感：报错文本里的路径不该混进来。
+/// `--version` 的 stdout（取最后一行非空行，避开带输出 .bashrc/.cshrc 的前缀）。大小写敏感。
 fn mcp_version_line_ok(stdout: &str) -> bool {
-    let mut parts = stdout.trim().split_whitespace();
+    let Some(last) = stdout.lines().rev().map(str::trim).find(|l| !l.is_empty()) else {
+        return false;
+    };
+    let mut parts = last.split_whitespace();
     let name = parts.next();
     let ver = parts.next();
     let proto_word = parts.next();
@@ -183,8 +195,9 @@ fn mcp_version_line_ok(stdout: &str) -> bool {
     name == Some("ishell-mcp")
         && ver.is_some_and(|v| {
             !v.is_empty()
-                && v.chars().all(|c| c.is_ascii_digit() || c == '.')
-                && v.chars().any(|c| c.is_ascii_digit())
+                && v.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+                && v.chars().next().is_some_and(|c| c.is_ascii_digit())
         })
         && proto_word == Some("proto")
         && proto.is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
@@ -293,7 +306,7 @@ mod live_deploy_tests {
         }
         let (_cmd_tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let (handle, _jump, _rf, _x11, _prelude) =
+        let (handle, _jump, _rf, _x11, _mcp_path, _prelude) =
             super::super::auth::connect(&cfg, &sink, hostkey_rx, &mut cmd_rx, 0)
                 .await
                 .expect("连上测试服务器");

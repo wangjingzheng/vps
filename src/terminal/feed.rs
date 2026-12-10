@@ -4,9 +4,8 @@ use std::io::Write;
 
 use super::{
     osc::{
-        count_bel, find_sub_outside_string_escapes, osc_rgb_reply, scan_osc_effects,
-        string_payload_prefix,
-        unterminated_string_tail, Osc133,
+        count_bel, dcs_payload_prefix, find_sub_outside_string_escapes, osc_rgb_reply,
+        scan_osc_effects, skip_dcs_payload, unterminated_string_tail, Osc133,
     },
     theme::TermColors,
     vt::{find_sub, incomplete_utf8_tail, serialize_row, serialize_row_split, strip_ansi_to_text},
@@ -16,14 +15,9 @@ use super::{
 /// AI 捕获缓冲上限：超过后从前端裁掉最早的部分（兜底极端长输出，不做无界增长）。
 const AI_CAPTURE_CAP: usize = 4 * 1024 * 1024;
 
-/// 同步输出（DEC 私有模式 2026）的帧开始/结束标记。`h`/`l` 等长（8 字节），
-/// 切包重组后按子串识别即可——同 `ESC[2J`/`ESC[3J` 的识别一个风险级别：
-/// 真序列里 `h`/`l` 就是 CSI 终结字节，不存在「更长的参数序列」被误吞的问题。
-const SYNC_ON: &[u8] = b"\x1b[?2026h";
-const SYNC_OFF: &[u8] = b"\x1b[?2026l";
-/// 看门狗：一帧超过 100ms 还没等到 `2026l`（程序崩溃/结束标记丢失），下一包到达时把
-/// 半帧强刷给解析器——宁可画半帧也不能让画面永久冻结。正常帧只有几毫秒。
-const SYNC_WATCHDOG: std::time::Duration = std::time::Duration::from_millis(100);
+/// 看门狗：一帧超过 250ms 还没等到 `2026l`（程序崩溃/结束标记丢失），下一包到达或定时心跳
+/// 把半帧强刷给解析器——宁可画半帧也不能让画面永久冻结；250ms 兼顾跨海高延迟 SSH 链路。
+const SYNC_WATCHDOG: std::time::Duration = std::time::Duration::from_millis(250);
 /// 帧缓冲软上限：超出强制刷掉，内存有界（正常帧几 KB，1 MiB 是极宽裕的兜底）。
 /// 「软」在检查点——只在「本块没找到 2026l」时量一次，故峰值可达上限 + 一个 feed
 /// 块（drain 预算 2 MiB，实测 SSH 块约 32 KB），仍有界。
@@ -32,8 +26,13 @@ pub(super) const SYNC_BUF_CAP: usize = 1024 * 1024;
 #[derive(Clone, Copy)]
 enum ReplyKind {
     Cpr,
+    Decxcpr,
     DsrOk,
     Da,
+    Da2,
+    XtVersion,
+    WinSizeChars,
+    Decrqm(u16),
 }
 
 /// 控制流切分事件：CSI 查询应答，或 OSC 8 超链接起止。
@@ -50,23 +49,32 @@ enum StreamEvent {
     },
 }
 
-/// 第一条 BEL 或 ST（`ESC \`）相对 `body` 的位置：`(负载结束, 序列结束)`。
+enum Osc8Term {
+    Terminated(usize, usize),
+    /// 遇到 CAN/SUB 或非 ST 的 ESC（与 vte/osc_sequences 同口径）：OSC 8 被中止，从 `resume` 继续扫。
+    Aborted(usize),
+    Unterminated,
+}
+
+/// 第一条 BEL / ST（`ESC \`）或中止符相对 `body` 的位置。
 ///
-/// OSC 的合法终止符只有这两个。参数里的 `;` 和 URI 都必须落在这条边界之内——
-/// 少写一个 `;` 的 `\e]8;http://x\a` 若一路扫到缓冲尾，会把后面的颜色序列和
-/// 标题 OSC 一起当成 URI 吞掉，屏幕上整段消失。
-fn osc8_terminator(body: &[u8]) -> Option<(usize, usize)> {
+/// 除 BEL/ST 外，CAN(0x18)、SUB(0x1a) 以及非 `\` 跟随的 ESC 都会中止未闭合 OSC，
+/// 避免残缺 OSC 8 一路吞掉后续可见文本与 `CSI 6n` 等终端查询。
+fn osc8_terminator(body: &[u8]) -> Osc8Term {
     let mut i = 0;
     while i < body.len() {
-        if body[i] == 0x07 {
-            return Some((i, i + 1));
+        match body[i] {
+            0x07 => return Osc8Term::Terminated(i, i + 1),
+            0x18 | 0x1a => return Osc8Term::Aborted(i + 1),
+            0x1b => match body.get(i + 1) {
+                Some(&b'\\') => return Osc8Term::Terminated(i, i + 2),
+                Some(_) => return Osc8Term::Aborted(i),
+                None => return Osc8Term::Unterminated, // 末尾单个 ESC 可能是跨块的 ST 前半
+            },
+            _ => i += 1,
         }
-        if body[i] == 0x1b && body.get(i + 1) == Some(&b'\\') {
-            return Some((i, i + 2));
-        }
-        i += 1;
     }
-    None
+    Osc8Term::Unterminated
 }
 
 enum Osc8Scan {
@@ -80,16 +88,21 @@ enum Osc8Scan {
     Unterminated { at: usize },
 }
 
-/// 从左到右看 OSC 8。已终止但缺参数分号的（常见笔误 `\e]8;http://x\a`）直接跳过，
-/// 不当成超链接，也不挡住它后面真正的 OSC 8。
+/// 从左到右看 OSC 8。已终止但缺参数分号的（常见笔误 `\e]8;http://x\a`）或被 CAN/SUB/ESC
+/// 中止的直接跳过，不当成超链接，也不挡住它后面真正的 OSC 8 或查询序列。
 fn scan_osc8(hay: &[u8]) -> Option<Osc8Scan> {
     let mut from = 0;
     while from < hay.len() {
         let rel = find_sub_outside_string_escapes(&hay[from..], b"\x1b]8;")?;
         let at = from + rel;
         let body_at = at + 4;
-        let Some((content_end, seq_end)) = osc8_terminator(&hay[body_at..]) else {
-            return Some(Osc8Scan::Unterminated { at });
+        let (content_end, seq_end) = match osc8_terminator(&hay[body_at..]) {
+            Osc8Term::Terminated(ce, se) => (ce, se),
+            Osc8Term::Aborted(resume) => {
+                from = body_at + resume;
+                continue;
+            }
+            Osc8Term::Unterminated => return Some(Osc8Scan::Unterminated { at }),
         };
         let content = &hay[body_at..body_at + content_end];
         if let Some(semi) = content.iter().position(|&b| b == b';') {
@@ -198,6 +211,256 @@ fn abandoned_osc8(rest: &[u8]) -> Option<usize> {
     (pending > cap).then_some(at)
 }
 
+/// 剥离字节块中顶层的 DCS / SOS / PM / APC（`ESC P`/`X`/`^`/`_`）负载：
+/// 若 `bytes` 末尾正好落在 `ESC P tmux;` 的未完整前缀上（1..=6 字节，例如 `\x1bP`、`\x1bPtm`），
+/// 返回该前缀起始下标，供调用方暂存到下一包再决定是否按 tmux 透传剥离。
+fn incomplete_tmux_dcs_prefix(bytes: &[u8]) -> Option<usize> {
+    const PREFIX: &[u8] = b"\x1bPtmux;";
+    let max_len = bytes.len().min(PREFIX.len() - 1);
+    for len in (1..=max_len).rev() {
+        if bytes.ends_with(&PREFIX[..len]) {
+            return Some(bytes.len() - len);
+        }
+    }
+    None
+}
+
+/// 剥离 `ESC P tmux; ... ESC \` 透传块：只有 tmux 透传会在 DCS 负载里包含双写 `ESC ESC`，
+/// 会令 `vte` 在 `DcsPassthrough` 中提前跳出并误执行内层序列；其它普通 DCS / SOS / PM / APC
+/// （如 sixel / Kitty APC）交由 `vte` 原生消费，既不受 1 MiB 缓冲上限影响（不会在超限时泄露
+/// 乱码），遇到未收尾后紧跟的非 ST `ESC`（如彩色提示符或 `ESC c`）也能按 VT500 规范立即恢复。
+///
+/// 剥离后在原地补一字节 CAN (`0x18`)，若其前紧邻一条未闭合 OSC/CSI 则与原 `ESC` 一样将其安全中止，
+/// 在 Ground 状态下无任何副作用。绝大多数不含 tmux 透传的普通输出走零拷贝 `Cow::Borrowed`。
+fn strip_tmux_dcs_payloads(bytes: &[u8]) -> std::borrow::Cow<'_, [u8]> {
+    if !bytes.windows(7).any(|w| w == b"\x1bPtmux;") {
+        return std::borrow::Cow::Borrowed(bytes);
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1b {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        match bytes.get(i + 1) {
+            Some(b']') => {
+                // OSC 原样保留（遇到非 ST 的 ESC 会中止 OSC）
+                out.push(0x1b);
+                out.push(b']');
+                i += 2;
+                while i < bytes.len() {
+                    if matches!(bytes[i], 0x07 | 0x18 | 0x1a) {
+                        out.push(bytes[i]);
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1b {
+                        if bytes.get(i + 1) == Some(&b'\\') {
+                            out.push(0x1b);
+                            out.push(b'\\');
+                            i += 2;
+                        }
+                        break;
+                    }
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            Some(b'P') if bytes[i..].starts_with(b"\x1bPtmux;") => {
+                out.push(0x18);
+                match skip_dcs_payload(bytes, i + 2) {
+                    Some(next) => i = next,
+                    None => break,
+                }
+            }
+            Some(b'[') => {
+                out.push(0x1b);
+                out.push(b'[');
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x1b {
+                        break;
+                    }
+                    let b = bytes[i];
+                    out.push(b);
+                    i += 1;
+                    if (0x40..=0x7e).contains(&b) || matches!(b, 0x18 | 0x1a) {
+                        break;
+                    }
+                }
+            }
+            Some(0x1b) => {
+                out.push(0x1b);
+                i += 1;
+            }
+            Some(&b) => {
+                out.push(0x1b);
+                out.push(b);
+                i += 2;
+            }
+            None => {
+                out.push(0x1b);
+                i += 1;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// 在字符串类转义之外找最早的 `DECRQM`（`ESC [ ? Ps $ p`），返回 `(起始下标, mode, 总长度)`。
+fn find_next_decrqm(hay: &[u8]) -> Option<(usize, u16, usize)> {
+    let mut i = 0;
+    while i + 5 < hay.len() {
+        if hay[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        match hay.get(i + 1) {
+            Some(b'[') => {
+                if hay.get(i + 2) == Some(&b'?') {
+                    let mut j = i + 3;
+                    let digit_start = j;
+                    while j < hay.len() && hay[j].is_ascii_digit() && j - digit_start < 5 {
+                        j += 1;
+                    }
+                    if j > digit_start
+                        && hay.get(j) == Some(&b'$')
+                        && hay.get(j + 1) == Some(&b'p')
+                    {
+                        if let Ok(mode) = std::str::from_utf8(&hay[digit_start..j])
+                            .unwrap_or("")
+                            .parse::<u16>()
+                        {
+                            return Some((i, mode, j + 2 - i));
+                        }
+                    }
+                }
+                i += 2;
+                while i < hay.len() {
+                    if hay[i] == 0x1b {
+                        break;
+                    }
+                    let done = (0x40..=0x7e).contains(&hay[i])
+                        || matches!(hay[i], 0x18 | 0x1a);
+                    i += 1;
+                    if done {
+                        break;
+                    }
+                }
+            }
+            Some(b']') => {
+                i += 2;
+                while i < hay.len() {
+                    if matches!(hay[i], 0x07 | 0x18 | 0x1a) {
+                        i += 1;
+                        break;
+                    }
+                    if hay[i] == 0x1b {
+                        if hay.get(i + 1) == Some(&b'\\') {
+                            i += 2;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            Some(b'P' | b'X' | b'^' | b'_') => match skip_dcs_payload(hay, i + 2) {
+                Some(next) => i = next,
+                None => break,
+            },
+            Some(0x1b) => i += 1,
+            Some(_) => i += 2,
+            None => break,
+        }
+    }
+    None
+}
+
+/// 在字符串类转义之外查找包含 `2026` 的 DEC 私有模式切换序列（支持单独 `ESC[?2026h`/`l`
+/// 以及复合参数如 `ESC[?2026;25l`）。返回 `(起点, 序列总长度, 剥离 2026 后剩余的等价序列)`。
+fn find_sync_marker(hay: &[u8], want_enable: bool) -> Option<(usize, usize, Option<Vec<u8>>)> {
+    let want_final = if want_enable { b'h' } else { b'l' };
+    let mut i = 0;
+    while i + 7 < hay.len() {
+        if hay[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        match hay.get(i + 1) {
+            Some(b'[') => {
+                if hay.get(i + 2) == Some(&b'?') {
+                    let mut j = i + 3;
+                    while j < hay.len() && (hay[j].is_ascii_digit() || hay[j] == b';') {
+                        j += 1;
+                    }
+                    if hay.get(j) == Some(&want_final) {
+                        let params = &hay[i + 3..j];
+                        if params.split(|&b| b == b';').any(|p| p == b"2026") {
+                            let rest_parts: Vec<&[u8]> = params
+                                .split(|&b| b == b';')
+                                .filter(|&p| !p.is_empty() && p != b"2026")
+                                .collect();
+                            let remainder = if rest_parts.is_empty() {
+                                None
+                            } else {
+                                let mut seq = Vec::with_capacity(j + 1 - i);
+                                seq.extend_from_slice(b"\x1b[?");
+                                for (idx, part) in rest_parts.iter().enumerate() {
+                                    if idx > 0 {
+                                        seq.push(b';');
+                                    }
+                                    seq.extend_from_slice(part);
+                                }
+                                seq.push(want_final);
+                                Some(seq)
+                            };
+                            return Some((i, j + 1 - i, remainder));
+                        }
+                    }
+                }
+                i += 2;
+                while i < hay.len() {
+                    if hay[i] == 0x1b {
+                        break;
+                    }
+                    let done = (0x40..=0x7e).contains(&hay[i])
+                        || matches!(hay[i], 0x18 | 0x1a);
+                    i += 1;
+                    if done {
+                        break;
+                    }
+                }
+            }
+            Some(b']') => {
+                i += 2;
+                while i < hay.len() {
+                    if matches!(hay[i], 0x07 | 0x18 | 0x1a) {
+                        i += 1;
+                        break;
+                    }
+                    if hay[i] == 0x1b {
+                        if hay.get(i + 1) == Some(&b'\\') {
+                            i += 2;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+            Some(b'P' | b'X' | b'^' | b'_') => match skip_dcs_payload(hay, i + 2) {
+                Some(next) => i = next,
+                None => break,
+            },
+            Some(0x1b) => i += 1,
+            Some(_) => i += 2,
+            None => break,
+        }
+    }
+    None
+}
+
 /// 在 `hay` 里找最早出现的查询；同起点取更长匹配（`ESC[0c` 优先于 `ESC[c`）。
 /// 在 OSC/DCS 负载内的同款字节不算——见 `find_sub_outside_string_escapes`。
 fn find_next_query(
@@ -216,7 +479,43 @@ fn find_next_query(
             }
         }
     }
+    if let Some((at, mode, len)) = find_next_decrqm(hay) {
+        let better = match best {
+            None => true,
+            Some((bat, _, blen)) => at < bat || (at == bat && len > blen),
+        };
+        if better {
+            best = Some((at, ReplyKind::Decrqm(mode), len));
+        }
+    }
     best
+}
+
+/// 检查 `rest` 末尾是否是未完成的 `DECRQM`（`ESC [ ? <1..=5位数字> [$]`）前缀。
+fn incomplete_decrqm_keep(rest: &[u8], open: Option<usize>) -> usize {
+    let min_start = rest.len().saturating_sub(9);
+    for at in min_start..rest.len() {
+        if rest[at] != 0x1b {
+            continue;
+        }
+        if open.is_some_and(|start| at >= start) {
+            continue;
+        }
+        let tail = &rest[at..];
+        if tail == b"\x1b" || tail == b"\x1b[" || tail == b"\x1b[?" {
+            return tail.len();
+        }
+        if let Some(after) = tail.strip_prefix(b"\x1b[?") {
+            let digits = after.strip_suffix(b"$").unwrap_or(after);
+            if !digits.is_empty()
+                && digits.len() <= 5
+                && digits.iter().all(|b| b.is_ascii_digit())
+            {
+                return tail.len();
+            }
+        }
+    }
+    0
 }
 
 /// `rest` 末尾若是任一查询的真前缀，暂存起来等下一包拼完。
@@ -225,7 +524,7 @@ fn find_next_query(
 /// 抽进 `query_tail` 会把下一块开头的 `n` 拼成假 CPR，同时把原序列撕开。
 fn incomplete_query_keep(rest: &[u8], queries: &[(&[u8], ReplyKind)]) -> usize {
     let open = unterminated_string_tail(rest);
-    let mut keep = 0;
+    let mut keep = incomplete_decrqm_keep(rest, open);
     for &(pat, _) in queries {
         for n in 1..pat.len() {
             if rest.len() >= n && rest.ends_with(&pat[..n]) {
@@ -243,19 +542,29 @@ fn incomplete_query_keep(rest: &[u8], queries: &[(&[u8], ReplyKind)]) -> usize {
 impl Terminal {
     /// 处理终端输出，并为需要终端主动应答的查询生成回写字节。
     ///
-    /// - DSR `CSI 6 n` → CPR（Codex inline viewport 等依赖）
+    /// - DSR `CSI 6 n` / `CSI ? 6 n` → CPR / DECXCPR（尊重 DECOM 原点模式与列钳制）
     /// - DSR `CSI 5 n` → `CSI 0 n`（终端就绪）
-    /// - DA  `CSI c` / `CSI 0 c` → `CSI ? 1 ; 2 c`（VT100 + AVO；现代 TUI 探测用）
+    /// - DA1 `CSI c` / `CSI 0 c` → `CSI ? 1 ; 2 c`
+    /// - DA2 `CSI > c` / `CSI > 0 c` → `CSI > 1 ; 10 ; 0 c`
+    /// - XTVERSION `CSI > q` / `CSI > 0 q` → `DCS > | iShell <ver> ST`
+    /// - XTWINOPS `CSI 18 t` → `CSI 8 ; rows ; cols t`
+    /// - DECRQM `CSI ? Ps $ p` → `CSI ? Ps ; Pm $ y`
     /// - OSC 8 超链接：不喂给 vt100，按光标区间记入 `osc8_spans` 供点击
     ///
     /// 查询必须与输出严格按序处理，不能整批 process 完后才读光标。
     fn process_with_replies(&mut self, bytes: &[u8]) -> Vec<u8> {
-        /// 已知的「终端应主动应答」查询；按出现位置最早者优先，同位置取最长匹配。
+        /// 已知的「终端应主动应答」固定查询；按出现位置最早者优先，同位置取最长匹配。
         const QUERIES: &[(&[u8], ReplyKind)] = &[
             (b"\x1b[6n", ReplyKind::Cpr),
+            (b"\x1b[?6n", ReplyKind::Decxcpr),
             (b"\x1b[5n", ReplyKind::DsrOk),
             (b"\x1b[0c", ReplyKind::Da),
             (b"\x1b[c", ReplyKind::Da),
+            (b"\x1b[>0c", ReplyKind::Da2),
+            (b"\x1b[>c", ReplyKind::Da2),
+            (b"\x1b[>0q", ReplyKind::XtVersion),
+            (b"\x1b[>q", ReplyKind::XtVersion),
+            (b"\x1b[18t", ReplyKind::WinSizeChars),
         ];
 
         let mut data = std::mem::take(&mut self.query_tail);
@@ -268,21 +577,171 @@ impl Terminal {
                 StreamEvent::Query { at, kind, len } => {
                     let query_at = pos + at;
                     self.parser.process(&data[pos..query_at]);
+                    // 查询序列自身不喂给 vt100，但若前面有一条未闭合 OSC，按 VT100 规则查询开头的
+                    // ESC 应当中止该 OSC；补一字节 CAN(0x18) 让解析器回到 Ground（Ground 下无副作用）。
+                    self.parser.process(b"\x18");
                     match kind {
-                        ReplyKind::Cpr => {
-                            let (row, col) = self.parser.screen().cursor_position();
+                        ReplyKind::Cpr | ReplyKind::Decxcpr => {
+                            let screen = self.parser.screen();
+                            let (mut row, col) = screen.cursor_position();
+                            let col = col.min(self.cols.saturating_sub(1));
+                            if screen.origin_mode() {
+                                row = row.saturating_sub(screen.scroll_region().0);
+                            }
+                            let prefix = if matches!(kind, ReplyKind::Decxcpr) {
+                                "?"
+                            } else {
+                                ""
+                            };
                             replies.extend_from_slice(
-                                format!("\x1b[{};{}R", row + 1, col + 1).as_bytes(),
+                                format!("\x1b[{prefix}{};{}R", row + 1, col + 1).as_bytes(),
                             );
                         }
                         ReplyKind::DsrOk => replies.extend_from_slice(b"\x1b[0n"),
                         ReplyKind::Da => replies.extend_from_slice(b"\x1b[?1;2c"),
+                        ReplyKind::Da2 => replies.extend_from_slice(b"\x1b[>1;10;0c"),
+                        ReplyKind::XtVersion => {
+                            replies.extend_from_slice(
+                                format!("\x1bP>|iShell {}\x1b\\", env!("CARGO_PKG_VERSION"))
+                                    .as_bytes(),
+                            );
+                        }
+                        ReplyKind::WinSizeChars => {
+                            replies.extend_from_slice(
+                                format!("\x1b[8;{};{}t", self.rows, self.cols).as_bytes(),
+                            );
+                        }
+                        ReplyKind::Decrqm(mode) => {
+                            let screen = self.parser.screen();
+                            let status: u8 = match mode {
+                                1 => {
+                                    if screen.application_cursor() {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                6 => {
+                                    if screen.origin_mode() {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                7 => {
+                                    if screen.autowrap() {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                25 => {
+                                    if !screen.hide_cursor() {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                47 | 1047 | 1049 => {
+                                    if screen.alternate_screen() {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                1000 => {
+                                    if screen.mouse_protocol_mode()
+                                        == vt100::MouseProtocolMode::PressRelease
+                                    {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                1002 => {
+                                    if screen.mouse_protocol_mode()
+                                        == vt100::MouseProtocolMode::ButtonMotion
+                                    {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                1003 => {
+                                    if screen.mouse_protocol_mode()
+                                        == vt100::MouseProtocolMode::AnyMotion
+                                    {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                1004 => {
+                                    if screen.focus_reporting() {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                1005 => {
+                                    if screen.mouse_protocol_encoding()
+                                        == vt100::MouseProtocolEncoding::Utf8
+                                    {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                1006 => {
+                                    if screen.mouse_protocol_encoding()
+                                        == vt100::MouseProtocolEncoding::Sgr
+                                    {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                1007 => {
+                                    if screen.alternate_scroll() {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                2004 => {
+                                    if screen.bracketed_paste() {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                2027 => {
+                                    if screen.grapheme_clustering() {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                2026 => {
+                                    if self.sync_active {
+                                        1
+                                    } else {
+                                        2
+                                    }
+                                }
+                                _ => 0,
+                            };
+                            replies.extend_from_slice(
+                                format!("\x1b[?{mode};{status}$y").as_bytes(),
+                            );
+                        }
                     }
                     pos = query_at + len;
                 }
                 StreamEvent::Osc8 { at, len, url } => {
                     let osc_at = pos + at;
                     self.parser.process(&data[pos..osc_at]);
+                    self.parser.process(b"\x18");
                     self.apply_osc8(url);
                     pos = osc_at + len;
                 }
@@ -582,8 +1041,11 @@ impl Terminal {
                     if (b == b'\r' || b == b'\n') && arm.pos > 0 {
                         // 部分匹配中：容忍终端自动折行，但有上限——真实输出偶发命中
                         // expect 首字节后用户敲回车时，无限吞换行会把行黏死且卡住队列。
+                        // 必须把吞掉的 \r/\n 也暂存进 pending：命中时会随 pending 一起清掉，
+                        // 失配/超限自愈时才能完整还原，不丢 \r（阶梯错位）或 \n（黏行）。
                         if arm.newlines_swallowed < super::ECHO_PARTIAL_NEWLINE_CAP {
                             arm.newlines_swallowed += 1;
+                            arm.pending.push(b);
                             continue 'bytes;
                         }
                         // 超限：按失配自愈——暂存字节 + 当前换行还给真实输出，重置进度
@@ -797,7 +1259,6 @@ impl Terminal {
         };
         // 上一包结束时还开着的字符串类序列（留在 tail 里的那条）：记下它的类型，下面要用
         let open_kind = (tail.len() >= 2 && tail[0] == 0x1b).then(|| tail[1]);
-        let prev_ended_with_esc = tail.last() == Some(&0x1b);
         let mut abandon_osc = false;
         self.notice_tail = match unterminated_string_tail(scan) {
             Some(at) if scan.len() - at <= NOTICE_TAIL_CAP => scan[at..].to_vec(),
@@ -821,13 +1282,13 @@ impl Terminal {
         let mut osc_color_replies = Vec::new();
         if !osc.color_queries.is_empty() {
             let tc = TermColors::by_index(self.theme);
-            for n in osc.color_queries {
+            for (n, st) in osc.color_queries {
                 let c = match n {
-                    10 => tc.fg,
+                    10 | 12 => tc.fg,
                     11 => tc.bg,
                     _ => continue,
                 };
-                osc_color_replies.extend(osc_rgb_reply(n, c.r(), c.g(), c.b()));
+                osc_color_replies.extend(osc_rgb_reply(n, c.r(), c.g(), c.b(), st));
             }
         }
         // OSC 9/777 桌面通知（codex 走这条、`printf '\e]9;done\a'` 类脚本也是）。
@@ -853,8 +1314,8 @@ impl Terminal {
             }
         }
         // OSC 52 剪贴板（opencode/nvim/tmux 等 TUI 的「复制」走这条；远端程序的唯一通道）。
-        // 同一块里有多条时后者覆盖前者，与序列到达顺序一致。
-        for text in osc.clipboards {
+        // 同一块里有多条时只写最后一条，避免反复触发系统剪贴板 IPC。
+        if let Some(text) = osc.clipboards.into_iter().last() {
             self.set_clipboard_from_osc52(text);
         }
         // shell 集成（OSC 133）：见过一条就说明片段生效了，AI 命令的完成检测据此改走集成
@@ -883,13 +1344,16 @@ impl Terminal {
             data = merged;
         }
         // 上一包留下一条没收尾的 DCS / SOS / PM / APC：这一包开头那截仍是它的负载。负载里
-        // 碰巧出现的 `ESC[2J ESC[3J`、`ESC[6n` 不能当真（单包内早就不当真了）——这截直接交给
-        // 解析器，不经过下面那些按字节找清屏 / 查询序列的逻辑。OSC 不在此列：它一遇到 ESC
-        // 就被打断，负载里藏不了这些序列，而且 OSC 8 有自己的跨包处理。
+        // 碰巧出现的查询或 `2026l` 不能当真——先从 `data` 头部剥离并直接送入解析器/同步缓冲，
+        // 之后再对剩余字节做 `incomplete_csi_tail`，避免 DCS 续片尾巴被错扣进 `csi_pending`。
+        let open_is_tmux = scan.starts_with(b"\x1bPtmux;");
+        let open_maybe_tmux = open_kind == Some(b'P')
+            && scan.len() < 7
+            && b"\x1bPtmux;".starts_with(scan);
+        let dcs_closed = matches!(open_kind, Some(b'P' | b'X' | b'^' | b'_'))
+            && skip_dcs_payload(scan, 2).is_some();
         let payload_lead = match open_kind {
-            Some(b'P' | b'X' | b'^' | b'_') if !self.sync_active => {
-                data.len() + string_payload_prefix(bytes, prev_ended_with_esc)
-            }
+            Some(b'P' | b'X' | b'^' | b'_') => data.len() + dcs_payload_prefix(scan, carried),
             _ => 0,
         };
         data.extend_from_slice(bytes);
@@ -897,33 +1361,86 @@ impl Terminal {
         let split = data.len() - hold;
         self.utf8_pending = data[split..].to_vec();
         data.truncate(split);
-        // 结尾若停在半截 CSI 里，把它扣下来留到下一块。
-        //
-        // 下面对 `ESC[2J` / `ESC[3J` 的识别是在**单次 feed 的字节**上做子串匹配的：一条 4 字节的
-        // `ESC[3J` 被 SSH 切在中间（比如包边界落在 `ESC[2` 和 `J` 之间），两包各看到半截、
-        // 谁都匹配不上，于是「重建解析器、真正清空回滚缓冲」那条路径整个不执行——用户 clear
-        // 完还能往上滚出旧内容，光标也停在原处而不是回到左上角。这个 bug 是被
-        // `feeding_the_same_bytes_split_anywhere_gives_the_same_result` 那条分包对拍测试逮住的。
-        //
-        // vt100 自己能处理被切断的 CSI，扣下来只是把它推迟一块喂进去，渲染结果不变。
-        const CSI_TAIL_CAP: usize = 16;
-        if let Some(at) = super::vt::incomplete_csi_tail(&data, CSI_TAIL_CAP) {
-            self.csi_pending = data[at..].to_vec();
-            data.truncate(at);
+        // 仍在 `ESC P tmux;` 的未完整头部（如逐字节拆包时的 `\x1bP` / `\x1bPtm`）：
+        // 暂存到 `csi_pending` 等下一字节再判定是否为 tmux 透传，避免过早把 `\x1bPt` 喂进 vte
+        // 之后又剥掉它的终止符 `ESC \`。
+        if open_maybe_tmux {
+            self.csi_pending = data;
+            return osc_color_replies;
         }
         let lead = payload_lead.min(data.len());
-        if lead > 0 {
-            self.parser.process(&data[..lead]);
+        // 上一包未闭合的 `ESC P tmux;` 续片必须丢弃（避免内层双 ESC 令 vte 提前跳出并误执行）；
+        // 普通 DCS / SOS / PM / APC（sixel / Kitty APC 等）：
+        // - 若本包收到了真实终止符（ST/CAN/SUB）：发一字节 CAN 给 vte 安全退出 DCS（不让负载里
+        //   碰巧出现的 `\x1b[3J` 在 vte 里误清回滚）；
+        // - 若本包尚未闭合（超 1 MiB sixel 进行中，或未收尾 `ESC P` 后紧跟彩色提示符/`ESC c`）：
+        //   将续片原样交给 vte，由 vte 以 O(1) 状态吞掉长 sixel 并在遇非 ST ESC 时立即恢复显示。
+        if lead > 0 && !open_is_tmux {
+            let to_feed: &[u8] = if dcs_closed { b"\x18" } else { &data[..lead] };
+            if self.sync_active {
+                self.sync_buf.extend_from_slice(to_feed);
+                if self.sync_buf.len() >= SYNC_BUF_CAP {
+                    let _ = self.flush_sync();
+                }
+            } else {
+                self.parser.process(to_feed);
+            }
         }
-        let bytes = &data[lead..];
+        let mut tail_end = data.len();
+        // 结尾若停在半截 CSI 里（如跨包的 `ESC[?2026h`/`l`、`DECRQM` 等）或半截 `ESC P tmux;` 头，
+        // 把它扣下来留到下一块。vt100 自己能处理被切断的 CSI，扣下来只是把它推迟一块喂进去，渲染结果不变。
+        const CSI_TAIL_CAP: usize = 16;
+        if let Some(at) = super::vt::incomplete_csi_tail(&data[lead..tail_end], CSI_TAIL_CAP)
+            .or_else(|| incomplete_tmux_dcs_prefix(&data[lead..tail_end]))
+        {
+            self.csi_pending = data[lead + at..tail_end].to_vec();
+            tail_end = lead + at;
+        }
+        let bytes = strip_tmux_dcs_payloads(&data[lead..tail_end]);
+        let bytes: &[u8] = &bytes;
         if bytes.is_empty() && !abandon_osc {
-            return Vec::new();
+            return osc_color_replies;
         }
 
+        let prev_total = self.parser.screen().scrollback_total();
+        let prev_reset = self.parser.screen().reset_gen();
+        let prev_erase = self.parser.screen().screen_erase_gen();
         let mut replies = osc_color_replies;
         replies.extend(self.process_with_sync(bytes));
         if abandon_osc {
-            self.parser.process(b"\x18"); // CAN：让解析器丢掉那条攒了一半的 OSC
+            if self.sync_active {
+                self.sync_buf.push(0x18);
+            } else {
+                self.parser.process(b"\x18"); // CAN：让解析器丢掉那条攒了一半的 OSC
+            }
+        }
+        // 区分清回滚 / RIS（reset_gen）与独立主屏整屏擦除（ED 2，screen_erase_gen）：
+        // - ED 3 / RIS：清空全部选区与全部 OSC 8 链接；
+        // - 独立 ED 2（如 bash Ctrl-L）：只清可见视口内（abs >= scrollback_total）的选区与链接，
+        //   保留回滚历史里的选区与超链接。
+        if self.parser.screen().reset_gen() != prev_reset
+            || self.parser.screen().scrollback_total() < prev_total
+        {
+            self.sel_anchor = None;
+            self.sel_cursor = None;
+            self.osc8_spans.clear();
+            self.osc8_url = None;
+            self.osc8_anchor = None;
+            self.refresh_search();
+        } else if self.parser.screen().screen_erase_gen() != prev_erase {
+            let view_top = self.parser.screen().scrollback_total();
+            self.osc8_spans.retain(|s| s.0 < view_top);
+            if self.osc8_anchor.is_some_and(|(r, _)| r >= view_top) {
+                self.osc8_url = None;
+                self.osc8_anchor = None;
+            }
+            if self.sel_anchor.is_some_and(|(r, _)| r >= view_top)
+                || self.sel_cursor.is_some_and(|(r, _)| r >= view_top)
+            {
+                self.sel_anchor = None;
+                self.sel_cursor = None;
+            }
+            self.refresh_search();
         }
         // 回看历史时 vt100 会随新输出自增偏移，把视口钉在用户正在看的内容上。我们自己记的
         // 偏移要跟上：不同步的话，下一帧绘制前「探测最大回滚再还原」会用旧值把它拨回去，
@@ -941,45 +1458,8 @@ impl Terminal {
     }
 
     /// 把一段「普通字节」喂给 vt100（帧外的输出、以及攒齐后的一次性整帧），返回查询应答。
-    /// 内含 `clear` 的特例：见 `feed()` 对 ESC[2J/3J 的那段说明。
+    /// `ED 3`（`CSI 3 J` 清回滚缓冲）已由 `vendor/vt100` 原生实现，无需再重建解析器。
     fn process_bytes(&mut self, bytes: &[u8]) -> Vec<u8> {
-        // `clear` 会发 ESC[2J（清屏）+ ESC[3J（清回滚缓冲）。vt100 不处理 [3J，
-        // 导致旧内容仍留在 scrollback（可上滚看到）。这里在 [3J 处重建解析器，
-        // 真正清空回滚缓冲；[3J 之后的字节（新提示符等）喂入全新解析器。
-        // 必须在 OSC/DCS 负载外匹配：tmux 透传等序列里碰巧含同款字节时绝不能重建。
-        //
-        // 两段可能被网络切到两次处理里（`clear` 发的是连着的 `[H [2J [3J`，切点正好落在
-        // 中间时就是「上一块以 [2J 结尾、这一块以 [3J 开头」）：记住上一块的结尾。
-        let after_2j = std::mem::take(&mut self.ended_with_2j) && bytes.starts_with(b"\x1b[3J");
-        self.ended_with_2j = bytes.ends_with(b"\x1b[2J");
-        // 备用屏（全屏程序）里的清屏只是它在清自己的画面，交给 vt100 正常处理：重建的话新
-        // 解析器在主屏，程序被踢出备用屏，主屏原来的内容也一并没了。
-        let on_main = !self.parser.screen().alternate_screen();
-        if on_main
-            && (after_2j || find_sub_outside_string_escapes(bytes, b"\x1b[2J").is_some())
-        {
-            if let Some(pos) = find_sub_outside_string_escapes(bytes, b"\x1b[3J") {
-                let (before, after) = bytes.split_at(pos + 4);
-                let mut replies = self.process_with_replies(before);
-                // 与 resize 的普通屏重建同理：清屏该清的是内容和回滚缓冲，不该连带清掉鼠标
-                // 上报等私有模式——否则 `clear` 这个日常动作就会悄悄把已开启的鼠标上报关掉。
-                let restore = Self::mode_restore_bytes(self.parser.screen());
-                self.parser = vt100::Parser::new(self.rows, self.cols, DEFAULT_SCROLLBACK);
-                self.scrollback = 0;
-                // 与 resize 重建同理：内容坐标体系已换，旧选区绝对行失效 → 复制会错位
-                self.sel_anchor = None;
-                self.sel_cursor = None;
-                self.osc8_spans.clear();
-                self.osc8_url = None;
-                self.osc8_anchor = None;
-                // 先回放旧模式，再喂 `[3J` 之后的字节：回放的是「重建之前」的状态，程序紧接着
-                // 发的模式切换（恢复光标、关鼠标上报……）必须排在它后面才不会被盖掉。
-                self.parser.process(&restore);
-                replies.extend(self.process_with_replies(after));
-                self.refresh_search(); // 行坐标归零了，旧的查找命中全部失效
-                return replies;
-            }
-        }
         self.process_with_replies(bytes)
     }
 
@@ -987,6 +1467,7 @@ impl Terminal {
     /// 普通段立即喂；帧内容攒进 `sync_buf`，直到 `2026l` 才由 `flush_sync` 一次性整帧
     /// 喂给解析器——对 vt100 来说一帧就是一次顺序 process，中间态不存在于任何
     /// 「两次 paint 之间」，`ui_paint` 因此无需任何改动。
+    /// 支持单独 `ESC[?2026h`/`l` 以及复合私有模式如 `ESC[?2026;25l`。
     fn process_with_sync(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut replies = Vec::new();
         // 看门狗：上一帧一直没等到 `2026l`，先把超时的半帧刷掉再继续。
@@ -999,23 +1480,27 @@ impl Terminal {
         }
         let mut rest = bytes;
         while !rest.is_empty() {
-            // 帧内只找结束标记；帧外只找开始标记。落单的另一种标记会随普通段
-            // 喂给 vt100，被它的 unhandled 路径忽略——与原行为一致。
-            let marker = if self.sync_active { SYNC_OFF } else { SYNC_ON };
-            match find_sub(rest, marker) {
-                Some(pos) => {
+            // 帧内只找结束标记（2026l）；帧外只找开始标记（2026h）。
+            let want_enable = !self.sync_active;
+            match find_sync_marker(rest, want_enable) {
+                Some((pos, len, remainder)) => {
                     let (head, tail) = rest.split_at(pos);
+                    rest = &tail[len..];
                     if self.sync_active {
                         self.sync_buf.extend_from_slice(head);
-                    } else if !head.is_empty() {
-                        replies.extend(self.process_bytes(head));
-                    }
-                    rest = &tail[marker.len()..];
-                    if self.sync_active {
+                        if let Some(rem) = remainder {
+                            self.sync_buf.extend_from_slice(&rem);
+                        }
                         replies.extend(self.flush_sync());
                     } else {
+                        if !head.is_empty() {
+                            replies.extend(self.process_bytes(head));
+                        }
                         self.sync_active = true;
                         self.sync_since = std::time::Instant::now();
+                        if let Some(rem) = remainder {
+                            self.sync_buf.extend_from_slice(&rem);
+                        }
                     }
                 }
                 None => {
@@ -1039,14 +1524,16 @@ impl Terminal {
     }
 
     /// 把攒下的一整帧（或被看门狗/上限逼出的半帧）整体喂给 vt100 并复位同步状态。
+    /// `process_bytes` 期间保持 `sync_active = true`，确保帧内缓冲的 `DECRQM 2026` 查到真实状态 `1`。
     fn flush_sync(&mut self) -> Vec<u8> {
-        self.sync_active = false;
         let frame = std::mem::take(&mut self.sync_buf);
-        if frame.is_empty() {
+        let replies = if frame.is_empty() {
             Vec::new()
         } else {
             self.process_bytes(&frame)
-        }
+        };
+        self.sync_active = false;
+        replies
     }
 
     /// 定时兜底：远端帧中静默挂起时，不必等下一包到达才触发看门狗。
@@ -1057,7 +1544,40 @@ impl Terminal {
                 "同步帧看门狗（定时）触发：{}ms 未等到 2026l，强刷半帧",
                 self.sync_since.elapsed().as_millis()
             );
-            self.flush_sync()
+            let prev_total = self.parser.screen().scrollback_total();
+            let prev_reset = self.parser.screen().reset_gen();
+            let prev_erase = self.parser.screen().screen_erase_gen();
+            let replies = self.flush_sync();
+            if self.parser.screen().reset_gen() != prev_reset
+                || self.parser.screen().scrollback_total() < prev_total
+            {
+                self.sel_anchor = None;
+                self.sel_cursor = None;
+                self.osc8_spans.clear();
+                self.osc8_url = None;
+                self.osc8_anchor = None;
+                self.refresh_search();
+            } else if self.parser.screen().screen_erase_gen() != prev_erase {
+                let view_top = self.parser.screen().scrollback_total();
+                self.osc8_spans.retain(|s| s.0 < view_top);
+                if self.osc8_anchor.is_some_and(|(r, _)| r >= view_top) {
+                    self.osc8_url = None;
+                    self.osc8_anchor = None;
+                }
+                if self.sel_anchor.is_some_and(|(r, _)| r >= view_top)
+                    || self.sel_cursor.is_some_and(|(r, _)| r >= view_top)
+                {
+                    self.sel_anchor = None;
+                    self.sel_cursor = None;
+                }
+                self.refresh_search();
+            }
+            self.scrollback = self.parser.screen().scrollback();
+            if self.find.is_some() {
+                self.recompute_search_hl();
+            }
+            self.ensure_cursor_after_alt();
+            replies
         } else {
             Vec::new()
         }
@@ -1160,6 +1680,24 @@ impl Terminal {
         if old.hide_cursor() {
             out.extend_from_slice(b"\x1b[?25l");
         }
+        if !old.autowrap() {
+            out.extend_from_slice(b"\x1b[?7l");
+        }
+        if old.focus_reporting() {
+            out.extend_from_slice(b"\x1b[?1004h");
+        }
+        if !old.alternate_scroll() {
+            out.extend_from_slice(b"\x1b[?1007l");
+        }
+        match old.cursor_shape() {
+            vt100::CursorShape::Default => {}
+            vt100::CursorShape::BlinkingBlock => out.extend_from_slice(b"\x1b[1 q"),
+            vt100::CursorShape::SteadyBlock => out.extend_from_slice(b"\x1b[2 q"),
+            vt100::CursorShape::BlinkingUnderline => out.extend_from_slice(b"\x1b[3 q"),
+            vt100::CursorShape::SteadyUnderline => out.extend_from_slice(b"\x1b[4 q"),
+            vt100::CursorShape::BlinkingBar => out.extend_from_slice(b"\x1b[5 q"),
+            vt100::CursorShape::SteadyBar => out.extend_from_slice(b"\x1b[6 q"),
+        }
         match old.mouse_protocol_mode() {
             vt100::MouseProtocolMode::None => {}
             vt100::MouseProtocolMode::Press => out.extend_from_slice(b"\x1b[?9h"),
@@ -1196,10 +1734,19 @@ impl Terminal {
             self.cols = cols;
             self.rows = rows;
             self.parser.screen_mut().set_size(rows, cols);
+            if alt {
+                // 备用屏缩放后旧选区坐标可能越界
+                self.sel_anchor = None;
+                self.sel_cursor = None;
+            }
         } else {
             let prev_sb = self.scrollback;
             let (before, after) = self.serialize_buffer();
-            let restore = Self::mode_restore_bytes(self.parser.screen());
+            let old_screen = self.parser.screen();
+            let restore = Self::mode_restore_bytes(old_screen);
+            let (old_top, old_bot) = old_screen.scroll_region();
+            let old_origin = old_screen.origin_mode();
+            let same_height = rows == self.rows;
             // 同时变高又改了宽度：宽度变了必须回流（直接 set_size 会把每行右侧截掉、不进历史），
             // 但不能按更高的视口重放（见上面的说明：历史行会被吸回可见区）。所以按**原来的
             // 行数**和新宽度回流，再原地加高——加出来的是底部空白，回滚缓冲原样保留。
@@ -1218,14 +1765,29 @@ impl Terminal {
                     .screen()
                     .cell(r, cols - 1)
                     .is_some_and(|x| x.has_contents() || x.is_wide_continuation());
-            if hanging && !after.is_empty() {
+            // 仅当 after 是软换行续接（非以硬换行 `\r\n` 开头）时才将悬挂光标推到下一行首
+            if hanging && !after.is_empty() && !after.starts_with(b"\r\n") {
                 cursor_abs += 1;
                 c = 0;
             }
             np.process(&after);
-            // 悬在行尾、后面又没有内容：解析器自己停的位置就是对的，不用挪
-            if !(hanging && after.is_empty()) {
-                let row = cursor_abs.saturating_sub(np.screen().scrollback_total());
+            // 仅在高度不变时还原 DECSTBM/DECOM，且必须在定位光标之前恢复（DECSTBM/DECOM 会归位光标）；
+            // 全屏滚动区下的 DECOM (?6h) 也必须独立还原。
+            let margins_changed = same_height && (old_top != 0 || old_bot + 1 != rows);
+            let mut restored_origin = false;
+            if margins_changed {
+                np.process(format!("\x1b[{};{}r", old_top + 1, old_bot + 1).as_bytes());
+            }
+            if same_height && old_origin {
+                np.process(b"\x1b[?6h");
+                restored_origin = true;
+            }
+            // 悬在行尾、后面又没有内容（且未因还原边距/原点模式而移动光标）：解析器自己停的位置就是对的，不用挪
+            if !(hanging && after.is_empty()) || restored_origin || margins_changed {
+                let mut row = cursor_abs.saturating_sub(np.screen().scrollback_total());
+                if restored_origin {
+                    row = row.saturating_sub(old_top as usize);
+                }
                 np.process(format!("\x1b[{};{}H", row + 1, c + 1).as_bytes());
             }
             np.process(&restore);

@@ -25,11 +25,35 @@ pub(crate) fn lock_mutex<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+fn strip_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
+}
+
 /// 本机 ~/.ssh/known_hosts 是否已记录该主机（用于直传时选择 StrictHostKeyChecking）。
 pub(crate) fn host_in_known_hosts(host: &str, port: u16) -> bool {
-    russh::keys::known_hosts::known_host_keys(host, port)
+    let bare = strip_brackets(host.trim());
+    russh::keys::known_hosts::known_host_keys(bare, port)
         .map(|v| !v.is_empty())
         .unwrap_or(false)
+}
+
+/// 导出本机 `~/.ssh/known_hosts` 中匹配 `(host, port)` 的 OpenSSH 公钥行（含哈希条目解出的密钥），
+/// 供跨机直传投放到源机作为临时 `UserKnownHostsFile`，真正校验本机已信任的指纹。
+pub(crate) fn known_host_lines_for(host: &str, port: u16) -> Vec<String> {
+    let bare = strip_brackets(host.trim());
+    let Ok(keys) = russh::keys::known_hosts::known_host_keys(bare, port) else {
+        return Vec::new();
+    };
+    let host_token = if port != 22 {
+        format!("[{bare}]:{port}")
+    } else {
+        bare.to_string()
+    };
+    keys.into_iter()
+        .filter_map(|(_, k)| k.to_openssh().ok().map(|s| format!("{host_token} {s}")))
+        .collect()
 }
 
 /// 取远端路径的所在目录：去尾斜杠后截到最后一个 `/`；根下或无斜杠返回 `/`。
@@ -207,5 +231,12 @@ mod tests {
         assert_eq!(fmt_dur(80), "1m20s");
         assert_eq!(fmt_dur(3600), "1h0m");
         assert_eq!(fmt_dur(3723), "1h2m");
+    }
+
+    #[test]
+    fn strip_brackets_handles_ipv6() {
+        assert_eq!(super::strip_brackets("[::1]"), "::1");
+        assert_eq!(super::strip_brackets("::1"), "::1");
+        assert_eq!(super::strip_brackets("example.com"), "example.com");
     }
 }

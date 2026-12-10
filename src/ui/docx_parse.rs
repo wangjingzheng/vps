@@ -5,17 +5,53 @@ use std::io::Read;
 
 use super::{Align, Block, CellPiece, Doc, Span, EMU_PER_PX};
 
+/// 单个 XML 条目解压上限（防 zip bomb OOM）。
+const MAX_XML_BYTES: u64 = 32 * 1024 * 1024;
+/// 单个内嵌媒体文件解压上限。
+const MAX_MEDIA_BYTES: u64 = 16 * 1024 * 1024;
+/// 整份 docx 累计解压字节上限。
+const MAX_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+/// 与 `doc_parse` 对齐的最多内嵌图片数量。
+const MAX_MEDIA_COUNT: usize = 100;
+
 /// 解析 docx 字节。
 pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data))?;
-    let read_entry =
-        |zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>, name: &str| -> Option<Vec<u8>> {
-            let mut f = zip.by_name(name).ok()?;
-            let mut buf = Vec::new();
-            f.read_to_end(&mut buf).ok()?;
-            Some(buf)
+    let mut total_read: u64 = 0;
+    let mut read_entry = |zip: &mut zip::ZipArchive<std::io::Cursor<&[u8]>>,
+                          name: &str,
+                          max_bytes: u64|
+     -> anyhow::Result<Option<Vec<u8>>> {
+        let Ok(f) = zip.by_name(name) else {
+            return Ok(None);
         };
-    let doc_xml = read_entry(&mut zip, "word/document.xml").ok_or_else(|| {
+        if total_read >= MAX_TOTAL_BYTES {
+            anyhow::bail!(
+                "{}",
+                crate::i18n::tr(
+                    "docx 解压体积超过安全上限，已拒绝加载",
+                    "docx decompressed size exceeds safety limit"
+                )
+            );
+        }
+        let remaining = MAX_TOTAL_BYTES - total_read;
+        let cap = max_bytes.min(remaining);
+        let mut buf = Vec::new();
+        f.take(cap.saturating_add(1)).read_to_end(&mut buf)?;
+        // 即使条目超限被拒绝，也必须把已解压字节计入总量，防止大量超限媒体绕过 MAX_TOTAL_BYTES。
+        total_read = total_read.saturating_add(buf.len() as u64);
+        if (buf.len() as u64) > cap {
+            anyhow::bail!(
+                "{}",
+                crate::i18n::tr(
+                    "docx 解压体积超过安全上限，已拒绝加载",
+                    "docx decompressed size exceeds safety limit"
+                )
+            );
+        }
+        Ok(Some(buf))
+    };
+    let doc_xml = read_entry(&mut zip, "word/document.xml", MAX_XML_BYTES)?.ok_or_else(|| {
         anyhow::anyhow!(crate::i18n::tr(
             "不是有效的 docx（缺 word/document.xml）",
             "Not a valid docx (missing word/document.xml)"
@@ -24,7 +60,7 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
 
     // 关系表：rId → media 目标路径（图片引用解析用）
     let mut rels: HashMap<String, String> = HashMap::new();
-    if let Some(rx) = read_entry(&mut zip, "word/_rels/document.xml.rels") {
+    if let Some(rx) = read_entry(&mut zip, "word/_rels/document.xml.rels", MAX_XML_BYTES)? {
         let mut reader = quick_xml::Reader::from_reader(rx.as_slice());
         let mut buf = Vec::new();
         loop {
@@ -53,7 +89,7 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
 
     // 样式表：styleId → 标题层级（outlineLvl+1）。样式 id 本地化（如 "1"=标题1）也能映射。
     let mut style_heading: HashMap<String, u8> = HashMap::new();
-    if let Some(sx) = read_entry(&mut zip, "word/styles.xml") {
+    if let Some(sx) = read_entry(&mut zip, "word/styles.xml", MAX_XML_BYTES)? {
         let mut reader = quick_xml::Reader::from_reader(sx.as_slice());
         let mut buf = Vec::new();
         let mut cur_style: Option<String> = None;
@@ -64,8 +100,11 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
                         b"style" => cur_style = attr_val(&e, b"styleId"),
                         b"outlineLvl" => {
                             if let (Some(sid), Some(v)) = (&cur_style, attr_val(&e, b"val")) {
+                                // ECMA-376 §17.3.1.20：0..=8 为大纲标题级别，9 表示正文（非标题）
                                 if let Ok(lvl) = v.parse::<u8>() {
-                                    style_heading.insert(sid.clone(), (lvl + 1).min(6));
+                                    if lvl < 9 {
+                                        style_heading.insert(sid.clone(), lvl.saturating_add(1).min(6));
+                                    }
                                 }
                             }
                         }
@@ -95,6 +134,7 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
         let mut align = Align::Left;
         // run 格式状态
         let (mut b, mut i, mut u) = (false, false, false);
+        let mut in_run = false;
         let mut in_rpr = false;
         let mut in_text = false;
         // 图片显示尺寸（wp:extent 在 blip 之前出现）
@@ -137,7 +177,7 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
                 Event::Start(e) | Event::Empty(e) => {
                     let empty = matches!(&ev, Event::Empty(_));
                     match e.local_name().as_ref() {
-                        b"tbl" => {
+                        b"tbl" if !empty => {
                             if tbl_depth == 0 {
                                 flush_para(
                                     &mut spans,
@@ -150,9 +190,10 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
                             }
                             tbl_depth += 1;
                         }
-                        b"tr" if tbl_depth == 1 => row.clear(),
-                        b"tc" if tbl_depth == 1 => cell.clear(),
-                        b"rPr" if !empty => in_rpr = true,
+                        b"tr" if !empty && tbl_depth == 1 => row.clear(),
+                        b"tc" if !empty && tbl_depth == 1 => cell.clear(),
+                        b"r" if !empty => in_run = true,
+                        b"rPr" if in_run && !empty => in_rpr = true,
                         b"b" if in_rpr => b = !attr_off(e),
                         b"i" if in_rpr => i = !attr_off(e),
                         b"u" if in_rpr => u = attr_val(e, b"val").is_none_or(|v| v != "none"),
@@ -171,10 +212,14 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
                             }
                         }
                         b"outlineLvl" => {
-                            // 段落直接指定大纲级别
+                            // 段落直接指定大纲级别（0..=8 为标题，9 为正文）
                             if let Some(v) = attr_val(e, b"val") {
                                 if let Ok(lvl) = v.parse::<u8>() {
-                                    heading = (lvl + 1).min(6);
+                                    heading = if lvl < 9 {
+                                        lvl.saturating_add(1).min(6)
+                                    } else {
+                                        0
+                                    };
                                 }
                             }
                         }
@@ -187,7 +232,7 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
                                 _ => Align::Left,
                             };
                         }
-                        b"t" => in_text = true,
+                        b"t" if !empty => in_text = true,
                         b"br" | b"cr" => {
                             if tbl_depth > 0 {
                                 cell_text(&mut cell, "\n");
@@ -203,14 +248,22 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
                             }
                         }
                         b"extent" => {
-                            // wp:extent cx/cy（EMU）→ 显示像素
+                            // wp:extent cx/cy（EMU）→ 显示像素；过滤非有限或负值防 NaN 破坏布局
                             let cx = attr_val(e, b"cx")
                                 .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite() && *v >= 0.0)
                                 .unwrap_or(0.0);
                             let cy = attr_val(e, b"cy")
                                 .and_then(|v| v.parse::<f64>().ok())
+                                .filter(|v| v.is_finite() && *v >= 0.0)
                                 .unwrap_or(0.0);
-                            extent = ((cx / EMU_PER_PX) as f32, (cy / EMU_PER_PX) as f32);
+                            let w = (cx / EMU_PER_PX) as f32;
+                            let h = (cy / EMU_PER_PX) as f32;
+                            extent = if w.is_finite() && h.is_finite() {
+                                (w.min(16384.0), h.min(16384.0))
+                            } else {
+                                (0.0, 0.0)
+                            };
                         }
                         b"blip" => {
                             // 图片引用：r:embed=rId → rels → word/ 下的目标路径
@@ -236,7 +289,9 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
                                             h: extent.1,
                                         });
                                     }
-                                    if !used_media.contains(&name) {
+                                    if used_media.len() < MAX_MEDIA_COUNT
+                                        && !used_media.contains(&name)
+                                    {
                                         used_media.push(name);
                                     }
                                     extent = (0.0, 0.0);
@@ -266,6 +321,8 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
                     }
                     b"rPr" => in_rpr = false,
                     b"r" => {
+                        in_run = false;
+                        in_rpr = false;
                         b = false;
                         i = false;
                         u = false;
@@ -322,10 +379,10 @@ pub fn parse(data: &[u8]) -> anyhow::Result<Doc> {
         );
     }
 
-    // 读取用到的媒体文件
+    // 读取用到的媒体文件（单文件与总量均受上限保护）
     let mut media = Vec::new();
     for name in used_media {
-        if let Some(bytes) = read_entry(&mut zip, &format!("word/{name}")) {
+        if let Ok(Some(bytes)) = read_entry(&mut zip, &format!("word/{name}"), MAX_MEDIA_BYTES) {
             media.push((name, bytes));
         }
     }

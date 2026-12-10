@@ -306,26 +306,38 @@ fn parse_proxyjump(
         return (false, String::new(), 22, String::new());
     }
     let first = v.split(',').next().unwrap_or(v).trim(); // 多跳取第一跳
+    // 先拆出显式 user@ 与 :port，再拿主机段查配置别名（支持 `ProxyJump ops@bastion`）。
+    let (explicit_user, rest) = match first.split_once('@') {
+        Some((u, r)) => (Some(u), r),
+        None => (None, first),
+    };
+    let (host_part, explicit_port) = if rest.starts_with('[') {
+        let (h, p) = split_host_port(rest);
+        let has_port = rest.contains("]:");
+        (h, has_port.then_some(p))
+    } else if rest.matches(':').count() == 1 {
+        let (h, p) = split_host_port(rest);
+        (h, Some(p))
+    } else {
+        (rest.to_string(), None)
+    };
     if let Some(b) = blocks
         .iter()
-        .find(|b| b.patterns.iter().any(|p| p == first))
+        .find(|b| b.patterns.iter().any(|p| p == &host_part))
     {
         let host = if b.hostname.is_empty() {
-            first.to_string()
+            host_part
         } else {
             b.hostname.clone()
         };
-        let user = if b.user.is_empty() {
-            default_user.to_string()
-        } else {
-            b.user.clone()
-        };
-        return (true, host, b.port.parse().unwrap_or(22), user);
+        let user = explicit_user
+            .map(str::to_string)
+            .or_else(|| (!b.user.is_empty()).then(|| b.user.clone()))
+            .unwrap_or_else(|| default_user.to_string());
+        let port = explicit_port.unwrap_or_else(|| b.port.parse().unwrap_or(22));
+        return (true, host, port, user);
     }
-    let (user, rest) = match first.split_once('@') {
-        Some((u, r)) => (u.to_string(), r),
-        None => (default_user.to_string(), first),
-    };
+    let user = explicit_user.unwrap_or(default_user).to_string();
     let (host, port) = split_host_port(rest);
     (true, host, port, user)
 }
@@ -391,14 +403,21 @@ fn parse_ssh_config_text(text: &str, default_user: &str) -> Vec<SavedConnection>
                     ..Default::default()
                 });
             }
+            "match" => {
+                // OpenSSH Match 块结束上一个 Host 块，防止其内部指令串改前一个 Host 的参数
+                if let Some(b) = cur.take() {
+                    blocks.push(b);
+                }
+            }
             other => {
+                // OpenSSH 语义为 first-match-wins：仅在字段尚空时采用首个值
                 if let Some(b) = cur.as_mut() {
                     match other {
-                        "hostname" => b.hostname = val.to_string(),
-                        "user" => b.user = val.to_string(),
-                        "port" => b.port = val.to_string(),
+                        "hostname" if b.hostname.is_empty() => b.hostname = val.to_string(),
+                        "user" if b.user.is_empty() => b.user = val.to_string(),
+                        "port" if b.port.is_empty() => b.port = val.to_string(),
                         "identityfile" if b.identity.is_empty() => b.identity = val.to_string(),
-                        "proxyjump" => b.proxyjump = val.to_string(),
+                        "proxyjump" if b.proxyjump.is_empty() => b.proxyjump = val.to_string(),
                         _ => {}
                     }
                 }
@@ -411,51 +430,54 @@ fn parse_ssh_config_text(text: &str, default_user: &str) -> Vec<SavedConnection>
 
     let mut out = Vec::new();
     for b in &blocks {
-        // 取第一个非通配模式作为名称；纯通配块（如 Host *）跳过
-        let Some(name) = b
+        // 排除通配符与 `!` 否定模式；多别名行（如 `Host web1 web2`）逐一导入。
+        let names: Vec<&String> = b
             .patterns
             .iter()
-            .find(|p| !p.contains('*') && !p.contains('?'))
-        else {
+            .filter(|p| !p.starts_with('!') && !p.contains('*') && !p.contains('?'))
+            .collect();
+        if names.is_empty() {
             continue;
-        };
+        }
         let (auth_kind, key_path) = if b.identity.is_empty() {
             ("agent".to_string(), String::new())
         } else {
             ("key".to_string(), expand_tilde(&b.identity))
         };
         let (use_jump, jh, jp, ju) = parse_proxyjump(&b.proxyjump, &blocks, default_user);
-        out.push(SavedConnection {
-            name: name.clone(),
-            host: if b.hostname.is_empty() {
-                name.clone()
-            } else {
-                b.hostname.clone()
-            },
-            port: b.port.parse().unwrap_or(22),
-            username: if b.user.is_empty() {
-                default_user.to_string()
-            } else {
-                b.user.clone()
-            },
-            auth_kind,
-            forward_agent: false,
-            forward_x11: false,
-            password: String::new(),
-            key_path,
-            passphrase: String::new(),
-            use_jump,
-            jump_host: jh,
-            jump_port: jp,
-            jump_username: ju,
-            jump_auth_kind: "agent".into(),
-            jump_password: String::new(),
-            jump_key_path: String::new(),
-            jump_passphrase: String::new(),
-            group: crate::i18n::tr("导入", "Imported").to_string(),
-            tags: String::new(),
-            ..Default::default()
-        });
+        for name in names {
+            out.push(SavedConnection {
+                name: name.clone(),
+                host: if b.hostname.is_empty() {
+                    name.clone()
+                } else {
+                    b.hostname.clone()
+                },
+                port: b.port.parse().unwrap_or(22),
+                username: if b.user.is_empty() {
+                    default_user.to_string()
+                } else {
+                    b.user.clone()
+                },
+                auth_kind: auth_kind.clone(),
+                forward_agent: false,
+                forward_x11: false,
+                password: String::new(),
+                key_path: key_path.clone(),
+                passphrase: String::new(),
+                use_jump,
+                jump_host: jh.clone(),
+                jump_port: jp,
+                jump_username: ju.clone(),
+                jump_auth_kind: "agent".into(),
+                jump_password: String::new(),
+                jump_key_path: String::new(),
+                jump_passphrase: String::new(),
+                group: crate::i18n::tr("导入", "Imported").to_string(),
+                tags: String::new(),
+                ..Default::default()
+            });
+        }
     }
     out
 }

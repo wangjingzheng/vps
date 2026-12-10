@@ -129,10 +129,10 @@ fn render_block(ui: &mut egui::Ui, block: &Block, images: &HashMap<String, egui:
             if let Some(tex) = images.get(name) {
                 let orig = tex.size_vec2();
                 // 文档指定的显示尺寸优先（HiDPI 文档常缩小放置大图）；未指定按原图
-                let (mut dw, mut dh) = if *w > 1.0 && *h > 1.0 {
-                    (*w, *h)
+                let (mut dw, mut dh) = if w.is_finite() && h.is_finite() && *w > 1.0 && *h > 1.0 {
+                    (w.min(16384.0), h.min(16384.0))
                 } else {
-                    (orig.x, orig.y)
+                    (orig.x.max(1.0), orig.y.max(1.0))
                 };
                 let maxw = (ui.available_width() - 8.0).max(1.0);
                 if dw > maxw {

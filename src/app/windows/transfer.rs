@@ -325,10 +325,14 @@ impl App {
                                 remove_id = Some((uid, t.id));
                                 ui.close();
                             }
-                            if let Some(local) = &t.local {
-                                if ui.button(RichText::new(crate::i18n::tr("删除文件并移除记录", "Delete file & remove")).color(Palette::DANGER)).clicked() {
-                                    delete_id = Some((uid, t.id, local.clone()));
-                                    ui.close();
+                            // 仅对「本次确实下载成功、非跳过、非中转临时目录」的本地目标开放「删除文件并移除」，
+                            // 防止对失败/取消/跳过的传输误删用户原本就存在的同名本地文件。
+                            if t.ok == Some(true) && !t.is_relay && !t.skipped {
+                                if let Some(local) = &t.local {
+                                    if ui.button(RichText::new(crate::i18n::tr("删除文件并移除记录", "Delete file & remove")).color(Palette::DANGER)).clicked() {
+                                        delete_id = Some((uid, t.id, local.clone()));
+                                        ui.close();
+                                    }
                                 }
                             }
                         }
@@ -359,7 +363,7 @@ impl App {
                 if total_len > 0 {
                     ui.separator();
                     // 批量操作：仅在对应状态存在时显示，避免无意义按钮
-                    let any_active = items.iter().any(|(_, t)| t.ok.is_none());
+                    let any_active = items.iter().any(|(_, t)| t.ok.is_none() && !t.queued && !t.paused);
                     let any_failed = items.iter().any(|(_, t)| t.ok == Some(false) && t.spec.is_some());
                     let any_done = items.iter().any(|(_, t)| t.ok.is_some());
                     ui.horizontal(|ui| {
@@ -410,6 +414,9 @@ impl App {
         if retry_all {
             for &i in &server_idxs {
                 if let Some(s) = self.sessions.get_mut(i) {
+                    if !s.connected {
+                        continue;
+                    }
                     let targets: Vec<(u64, XferSpec)> = s
                         .transfers
                         .iter()
@@ -417,30 +424,47 @@ impl App {
                         .filter_map(|t| t.spec.clone().map(|sp| (t.id, sp)))
                         .collect();
                     for (id, spec) in targets {
-                        match spec {
-                            XferSpec::Download { remote, local } => {
-                                let _ = s.cmd_tx.send(UiCommand::Download {
+                        let sent = match spec {
+                            XferSpec::Download {
+                                remote,
+                                local,
+                                policy,
+                            } => s
+                                .cmd_tx
+                                .send(UiCommand::Download {
                                     id,
                                     remote,
                                     local,
-                                    policy: ConflictPolicy::Overwrite,
-                                });
-                            }
-                            XferSpec::Upload { local, remote_dir } => {
-                                let _ = s.cmd_tx.send(UiCommand::Upload {
+                                    policy,
+                                })
+                                .is_ok(),
+                            XferSpec::Upload {
+                                local,
+                                remote_dir,
+                                remote_name,
+                                policy,
+                            } => s
+                                .cmd_tx
+                                .send(UiCommand::Upload {
                                     id,
                                     local,
                                     remote_dir,
-                                    remote_name: None,
-                                    policy: ConflictPolicy::Overwrite,
-                                });
+                                    remote_name,
+                                    policy,
+                                })
+                                .is_ok(),
+                        };
+                        if sent {
+                            if let Some(t) = s.transfers.iter_mut().find(|t| t.id == id) {
+                                t.ok = None;
+                                t.paused = false;
+                                t.show_err = false;
+                                t.speed = 0.0;
+                                t.last_done = 0;
+                                t.last_t = None;
+                                t.note.clear();
+                                t.message = crate::i18n::tr("重试中 …", "Retrying …").into();
                             }
-                        }
-                        if let Some(t) = s.transfers.iter_mut().find(|t| t.id == id) {
-                            t.ok = None;
-                            t.paused = false;
-                            t.show_err = false;
-                            t.message = crate::i18n::tr("重试中 …", "Retrying …").into();
                         }
                     }
                 }
@@ -458,40 +482,74 @@ impl App {
             }
             self.xfer_just_opened = true; // 避免点击被当作窗外点击而关窗
         }
-        // 续传/重试：按重发规格重新发起，底层据已有字节自动续传
+        // 续传/重试：按重发规格重新发起，底层据已有字节自动续传（断线时不发、不清除 paused，避免永久卡死；
+        // 同时做跨会话目标冲突校验，防止与其它活跃传输并发踩踏同一 .ishellpart）。
         if let Some((uid, id)) = resume_id {
             if let Some(i) = self.session_idx_by_uid(uid) {
-                let s = &mut self.sessions[i];
-                if let Some(spec) = s
-                    .transfers
-                    .iter()
-                    .find(|t| t.id == id)
-                    .and_then(|t| t.spec.clone())
-                {
-                    match spec {
-                        XferSpec::Download { remote, local } => {
-                            let _ = s.cmd_tx.send(UiCommand::Download {
-                                id,
+                let spec_if_conn = if self.sessions[i].connected {
+                    self.sessions[i]
+                        .transfers
+                        .iter()
+                        .find(|t| t.id == id)
+                        .and_then(|t| t.spec.clone())
+                } else {
+                    None
+                };
+                if let Some(spec) = spec_if_conn {
+                    if self.transfer_target_busy_elsewhere(i, id, &spec) {
+                        self.toast = Some((
+                            crate::i18n::tr(
+                                "另一会话正在传输同一目标，请稍后重试",
+                                "Another session is transferring the same target; retry later",
+                            )
+                            .into(),
+                            ctx.input(|inp| inp.time),
+                        ));
+                    } else {
+                        let s = &mut self.sessions[i];
+                        let sent = match spec {
+                            XferSpec::Download {
                                 remote,
                                 local,
-                                policy: ConflictPolicy::Overwrite,
-                            });
-                        }
-                        XferSpec::Upload { local, remote_dir } => {
-                            let _ = s.cmd_tx.send(UiCommand::Upload {
-                                id,
+                                policy,
+                            } => s
+                                .cmd_tx
+                                .send(UiCommand::Download {
+                                    id,
+                                    remote,
+                                    local,
+                                    policy,
+                                })
+                                .is_ok(),
+                            XferSpec::Upload {
                                 local,
                                 remote_dir,
-                                remote_name: None,
-                                policy: ConflictPolicy::Overwrite,
-                            });
+                                remote_name,
+                                policy,
+                            } => s
+                                .cmd_tx
+                                .send(UiCommand::Upload {
+                                    id,
+                                    local,
+                                    remote_dir,
+                                    remote_name,
+                                    policy,
+                                })
+                                .is_ok(),
+                        };
+                        if sent {
+                            if let Some(t) = s.transfers.iter_mut().find(|t| t.id == id) {
+                                t.ok = None;
+                                t.skipped = false;
+                                t.paused = false;
+                                t.show_err = false;
+                                t.speed = 0.0;
+                                t.last_done = 0;
+                                t.last_t = None;
+                                t.note.clear();
+                                t.message = crate::i18n::tr("续传中 …", "Resuming …").into();
+                            }
                         }
-                    }
-                    if let Some(t) = s.transfers.iter_mut().find(|t| t.id == id) {
-                        t.ok = None;
-                        t.paused = false;
-                        t.show_err = false;
-                        t.message = crate::i18n::tr("续传中 …", "Resuming …").into();
                     }
                 }
             }
@@ -513,11 +571,29 @@ impl App {
             }
             self.xfer_just_opened = true;
         }
-        // 删除文件并移除记录
+        // 删除文件/目录并移除记录（不跟随符号链接；删除失败时保留记录并提示）
         if let Some((uid, id, path)) = delete_id {
-            let _ = std::fs::remove_file(&path);
-            if let Some(i) = self.session_idx_by_uid(uid) {
-                self.sessions[i].transfers.retain(|t| t.id != id);
+            let del_res = match std::fs::symlink_metadata(&path) {
+                Ok(m) if !m.file_type().is_symlink() && m.is_dir() => {
+                    std::fs::remove_dir_all(&path)
+                }
+                Ok(_) => std::fs::remove_file(&path),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
+            match del_res {
+                Ok(()) => {
+                    if let Some(i) = self.session_idx_by_uid(uid) {
+                        self.sessions[i].transfers.retain(|t| t.id != id);
+                    }
+                }
+                Err(e) => {
+                    let msg = match crate::i18n::current() {
+                        crate::i18n::Lang::Zh => format!("删除本地文件失败：{e}"),
+                        crate::i18n::Lang::En => format!("Failed to delete local file: {e}"),
+                    };
+                    self.toast = Some((msg, self.ctx.input(|i| i.time)));
+                }
             }
             self.xfer_just_opened = true;
         }

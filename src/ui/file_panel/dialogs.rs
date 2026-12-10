@@ -17,26 +17,54 @@ pub(super) fn dialogs(
     let mut clear_sel = false; // 批量删除确认后清空选中，避免残留的陈旧行索引
     let mut undo_confirmed = false; // 撤销移动确认框点了「撤销」
     let mut new_item: Option<(String, bool)> = None; // 新建目录/文件：(名称, 是否目录)，延后到借用结束再乐观插入
+    let mut deleted_paths: Vec<String> = Vec::new();
+    let mut renamed_paths: Option<(String, String)> = None;
     let cwd = state.cwd.clone();
     // 取出对话框 IME 组字状态到本地（避免与 &mut state.dialog 借用冲突），末尾写回
     let mut ime = state.dialog_ime.take();
+    let cur_tag = state.dialog.as_ref().map(|d| match d {
+        Dialog::NewDir { .. } => 1u8,
+        Dialog::NewFile { .. } => 2,
+        Dialog::Upload { .. } => 3,
+        Dialog::Chmod { .. } => 4,
+        Dialog::Rename { .. } => 5,
+        Dialog::ConfirmDelete { .. } => 6,
+        Dialog::ConfirmOpenLarge { .. } => 7,
+        Dialog::ConfirmOpenAsText { .. } => 8,
+        Dialog::ConfirmUndoMove { .. } => 9,
+    });
+    let just_opened = cur_tag.is_some() && state.dialog_focus_tag != cur_tag;
+    state.dialog_focus_tag = cur_tag;
+    let listings = &state.listings;
 
     if let Some(dialog) = &mut state.dialog {
         match dialog {
             Dialog::NewDir { name } => {
                 modal(&ctx, crate::i18n::tr("新建目录", "New folder"), |ui| {
                     let (resp, submit) = ime_singleline(ui, "new_dir_name", name, &mut ime);
-                    // 打开即自动聚焦输入框（无其它控件占焦时抓取），可直接输入
-                    if ui.memory(|m| m.focused().is_none()) {
+                    // 首帧无条件抢焦（避免右键打开对话框时终端仍占焦导致按键发进终端）
+                    if just_opened || ui.memory(|m| m.focused().is_none()) {
                         resp.request_focus();
+                    }
+                    let trimmed = name.trim();
+                    let valid = super::is_valid_entry_name(trimmed);
+                    if !trimmed.is_empty() && !valid {
+                        ui.label(
+                            RichText::new(crate::i18n::tr(
+                                "名称不能包含路径分隔符或 . / ..",
+                                "Name cannot contain path separators or . / ..",
+                            ))
+                            .size(11.0)
+                            .color(Palette::DANGER),
+                        );
                     }
                     ui.add_space(8.0);
                     button_row(ui, 72.0, 2, |ui| {
                         if (dlg_btn(ui, crate::i18n::tr("确定", "OK"), 72.0, 0) || submit)
-                            && !name.trim().is_empty()
+                            && valid
                         {
-                            actions.push(FileAction::Mkdir(join_path(&cwd, name.trim())));
-                            new_item = Some((name.trim().to_string(), true));
+                            actions.push(FileAction::Mkdir(join_path(&cwd, trimmed)));
+                            new_item = Some((trimmed.to_string(), true));
                             close = true;
                         }
                         if dlg_btn(ui, crate::i18n::tr("取消", "Cancel"), 72.0, 0) {
@@ -48,16 +76,28 @@ pub(super) fn dialogs(
             Dialog::NewFile { name } => {
                 modal(&ctx, crate::i18n::tr("新建文件", "New file"), |ui| {
                     let (resp, submit) = ime_singleline(ui, "new_file_name", name, &mut ime);
-                    if ui.memory(|m| m.focused().is_none()) {
+                    if just_opened || ui.memory(|m| m.focused().is_none()) {
                         resp.request_focus();
+                    }
+                    let trimmed = name.trim();
+                    let valid = super::is_valid_entry_name(trimmed);
+                    if !trimmed.is_empty() && !valid {
+                        ui.label(
+                            RichText::new(crate::i18n::tr(
+                                "名称不能包含路径分隔符或 . / ..",
+                                "Name cannot contain path separators or . / ..",
+                            ))
+                            .size(11.0)
+                            .color(Palette::DANGER),
+                        );
                     }
                     ui.add_space(8.0);
                     button_row(ui, 72.0, 2, |ui| {
                         if (dlg_btn(ui, crate::i18n::tr("确定", "OK"), 72.0, 0) || submit)
-                            && !name.trim().is_empty()
+                            && valid
                         {
-                            actions.push(FileAction::CreateFile(join_path(&cwd, name.trim())));
-                            new_item = Some((name.trim().to_string(), false));
+                            actions.push(FileAction::CreateFile(join_path(&cwd, trimmed)));
+                            new_item = Some((trimmed.to_string(), false));
                             close = true;
                         }
                         if dlg_btn(ui, crate::i18n::tr("取消", "Cancel"), 72.0, 0) {
@@ -77,7 +117,7 @@ pub(super) fn dialogs(
                         .color(Palette::TEXT_DIM),
                     );
                     let (resp, submit) = ime_singleline(ui, "upload_local_path", local, &mut ime);
-                    if ui.memory(|m| m.focused().is_none()) {
+                    if just_opened || ui.memory(|m| m.focused().is_none()) {
                         resp.request_focus();
                     }
                     if submit && !local.trim().is_empty() {
@@ -141,6 +181,13 @@ pub(super) fn dialogs(
                 });
             }
             Dialog::Chmod { path, mode, name } => {
+                if just_opened {
+                    ctx.memory_mut(|m| {
+                        if let Some(f) = m.focused() {
+                            m.surrender_focus(f);
+                        }
+                    });
+                }
                 modal(&ctx, crate::i18n::tr("修改权限", "Chmod"), |ui| {
                     ui.vertical_centered(|ui| ui.label(RichText::new(name.as_str()).strong()));
                     ui.add_space(8.0);
@@ -175,19 +222,51 @@ pub(super) fn dialogs(
                 modal(&ctx, crate::i18n::tr("重命名", "Rename"), |ui| {
                     // 与新建文件夹相同：自绘 IME，避免 fcitx 下中文第二次无法输入
                     let (resp, submit) = ime_singleline(ui, "rename_name", name, &mut ime);
-                    if ui.memory(|m| m.focused().is_none()) {
+                    if just_opened || ui.memory(|m| m.focused().is_none()) {
                         resp.request_focus();
+                    }
+                    let trimmed = name.trim();
+                    let valid = super::is_valid_entry_name(trimmed);
+                    let parent = parent_of(path);
+                    let to = join_path(&parent, trimmed);
+                    let unchanged = to == *path;
+                    let duplicate = valid
+                        && !unchanged
+                        && listings
+                            .get(&parent)
+                            .is_some_and(|list| list.iter().any(|e| e.name == trimmed));
+                    if !trimmed.is_empty() && !valid {
+                        ui.label(
+                            RichText::new(crate::i18n::tr(
+                                "名称不能包含路径分隔符或 . / ..",
+                                "Name cannot contain path separators or . / ..",
+                            ))
+                            .size(11.0)
+                            .color(Palette::DANGER),
+                        );
+                    } else if duplicate {
+                        ui.label(
+                            RichText::new(crate::i18n::tr(
+                                "同名文件或目录已存在",
+                                "An item with that name already exists",
+                            ))
+                            .size(11.0)
+                            .color(Palette::DANGER),
+                        );
                     }
                     ui.add_space(8.0);
                     button_row(ui, 72.0, 2, |ui| {
                         if (dlg_btn(ui, crate::i18n::tr("确定", "OK"), 72.0, 0) || submit)
-                            && !name.trim().is_empty()
+                            && valid
+                            && !duplicate
                         {
-                            let parent = parent_of(path);
-                            actions.push(FileAction::Rename {
-                                from: path.clone(),
-                                to: join_path(&parent, name.trim()),
-                            });
+                            if !unchanged {
+                                renamed_paths = Some((path.clone(), to.clone()));
+                                actions.push(FileAction::Rename {
+                                    from: path.clone(),
+                                    to,
+                                });
+                            }
                             close = true;
                         }
                         if dlg_btn(ui, crate::i18n::tr("取消", "Cancel"), 72.0, 0) {
@@ -197,6 +276,13 @@ pub(super) fn dialogs(
                 });
             }
             Dialog::ConfirmDelete { items } => {
+                if just_opened {
+                    ctx.memory_mut(|m| {
+                        if let Some(f) = m.focused() {
+                            m.surrender_focus(f);
+                        }
+                    });
+                }
                 modal(
                     &ctx,
                     crate::i18n::tr("确认删除", "Confirm delete"),
@@ -245,6 +331,7 @@ pub(super) fn dialogs(
                                 // 一条批量删除（单 rm，单通道）——避免多文件时并发开过多 SSH 通道被拒
                                 let paths: Vec<String> =
                                     items.iter().map(|(p, _, _)| p.clone()).collect();
+                                deleted_paths = paths.clone();
                                 actions.push(FileAction::DeleteMany(paths));
                                 clear_sel = true;
                                 close = true;
@@ -257,6 +344,13 @@ pub(super) fn dialogs(
                 );
             }
             Dialog::ConfirmOpenLarge { path, size } => {
+                if just_opened {
+                    ctx.memory_mut(|m| {
+                        if let Some(f) = m.focused() {
+                            m.surrender_focus(f);
+                        }
+                    });
+                }
                 modal(
                     &ctx,
                     crate::i18n::tr("打开大文件", "Open large file"),
@@ -308,12 +402,19 @@ pub(super) fn dialogs(
                 );
             }
             Dialog::ConfirmOpenAsText { path, size } => {
+                if just_opened {
+                    ctx.memory_mut(|m| {
+                        if let Some(f) = m.focused() {
+                            m.surrender_focus(f);
+                        }
+                    });
+                }
                 modal(
                     &ctx,
                     crate::i18n::tr("用文本编辑器打开？", "Open as text?"),
                     |ui| {
                         ui.vertical_centered(|ui| {
-                        let fname = path.rsplit('/').next().unwrap_or(path);
+                        let fname = basename(path);
                         ui.label(match crate::i18n::current() { crate::i18n::Lang::Zh => format!("「{}」不是常见文本/代码类型。", fname), crate::i18n::Lang::En => format!("\"{}\" is not a known text type.", fname) });
                         ui.label(RichText::new(match crate::i18n::current() { crate::i18n::Lang::Zh => format!("仍用文本编辑器打开吗？（{}，二进制内容会显示为乱码）", fmt_bytes(*size as f64)), crate::i18n::Lang::En => format!("Open with the text editor anyway? ({}, binary will look garbled)", fmt_bytes(*size as f64)) }).color(Palette::TEXT_DIM).size(11.0));
                     });
@@ -353,6 +454,13 @@ pub(super) fn dialogs(
                 );
             }
             Dialog::ConfirmUndoMove { what, from, to } => {
+                if just_opened {
+                    ctx.memory_mut(|m| {
+                        if let Some(f) = m.focused() {
+                            m.surrender_focus(f);
+                        }
+                    });
+                }
                 modal(&ctx, crate::i18n::tr("撤销移动", "Undo move"), |ui| {
                     ui.label(match crate::i18n::current() {
                         crate::i18n::Lang::Zh => format!("确定撤销移动 {what} 吗？"),
@@ -388,9 +496,20 @@ pub(super) fn dialogs(
     }
     if close {
         state.dialog = None;
+        state.dialog_focus_tag = None;
+        // 关闭文件面板对话框后把键盘焦点还给文件列表，避免 ↑↓/Delete/Ctrl+A 无声失效
+        ctx.memory_mut(|m| m.request_focus(super::list::list_focus_id()));
     }
     // 写回 IME 组字状态（对话框已关则清空，避免下次打开残留旧组字范围）
     state.dialog_ime = if close { None } else { ime };
+    // 清理被删/改名目录的整棵子树缓存，防止再次进入或重建同名目录时看到旧缓存
+    for p in &deleted_paths {
+        state.evict_cache_subtree(p, true);
+    }
+    if let Some((from, to)) = renamed_paths {
+        state.evict_cache_subtree(&from, true);
+        state.evict_cache_subtree(&to, true);
+    }
     // 乐观插入新建的目录/文件（借用已结束）：即时出现在列表中并选中，无需等整目录刷新。
     if let Some((name, is_dir)) = new_item {
         state.insert_new(&cwd, &name, is_dir);
@@ -407,11 +526,14 @@ pub(super) fn dialogs(
                 .iter()
                 .map(|o| join_path(&rec.dest_dir, basename(o)))
                 .collect();
-            // 把这些项从「目标目录」缓存移除，否则该目录/树节点仍显示已移回的文件（看着像没删）
+            // 把这些项从「目标目录」缓存移除并失效其子树，否则该目录/树节点仍显示已移回的文件
             {
                 let moved: std::collections::HashSet<String> = new_srcs.iter().cloned().collect();
                 if let Some(list) = state.listings.get_mut(&rec.dest_dir) {
                     list.retain(|e| !moved.contains(&join_path(&rec.dest_dir, &e.name)));
+                }
+                for s in &new_srcs {
+                    state.evict_cache_subtree(s, true);
                 }
                 state.touch_listings();
             }

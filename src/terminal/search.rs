@@ -206,7 +206,7 @@ impl Terminal {
         let win_start = total.saturating_sub(self.scrollback);
         self.search_hl = line_idx
             .checked_sub(win_start)
-            .filter(|&r| (r as u16) < self.rows)
+            .filter(|&r| r < self.rows as usize)
             .map(|r| r as u16);
     }
 
@@ -226,7 +226,7 @@ impl Terminal {
         }
         let win_start = total.saturating_sub(self.scrollback);
         self.search_hl = match line_idx.checked_sub(win_start) {
-            Some(r) if (r as u16) < self.rows => Some(r as u16),
+            Some(r) if r < self.rows as usize => Some(r as u16),
             _ => None,
         };
     }
@@ -334,10 +334,14 @@ impl Terminal {
                     if ui.button(icon::X).clicked() {
                         action = FindAction::Close;
                     }
+                    // 仅当查找输入框持有焦点（或刚因 Escape 失焦）时由查找栏消费 Escape 并关闭，
+                    // 避免用户在终端内（如 Vim）按 Escape 退出插入模式时误关查找栏或漏透 Escape。
+                    if (resp.has_focus() || resp.lost_focus())
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape))
+                    {
+                        action = FindAction::Close;
+                    }
                 });
-                if ui.input(|i| i.key_pressed(Key::Escape)) {
-                    action = FindAction::Close;
-                }
             });
         action
     }

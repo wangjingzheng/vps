@@ -147,16 +147,22 @@ impl UsageWin {
         }
     }
 
-    /// 退出搜索，回到已经统计过的这一层。不重新扫描。
+    /// 退出搜索，回到已经统计过的这一层。不重新扫描；若搜索期间后台已完成该层的分析，则同步展示。
     fn leave_search(&mut self) {
         self.mode = Mode::Level;
         self.search_id = None;
         self.search = None;
         self.needle.clear();
         self.needle_ime = None;
+        self.selected.clear();
+        self.select_anchor = None;
         self.error.clear();
         if let Some(c) = self.list_cancel.take() {
             c.store(true, Ordering::Relaxed);
+        }
+        if let Some(rep) = self.analyzed.get(&self.path).cloned() {
+            self.level = Some(rep);
+            self.names = None;
         }
     }
 
@@ -287,13 +293,25 @@ impl App {
                 s.terminal.request_focus();
             }
         } else if clear_query {
+            let mut need_names: Option<String> = None;
             if let Some(w) = self.usage.as_mut() {
                 if matches!(w.mode, Mode::Search) {
                     w.leave_search();
+                    if matches!(w.mode, Mode::Level)
+                        && w.level.is_none()
+                        && w.names.is_none()
+                        && w.names_id.is_none()
+                        && !w.scan_on_page()
+                    {
+                        need_names = Some(w.path.clone());
+                    }
                 } else {
                     w.needle.clear();
                     w.needle_ime = None;
                 }
+            }
+            if let Some(path) = need_names {
+                self.usage_go(UsageKind::Names { path });
             }
         } else if let Some(paths) = delete {
             self.usage_delete(paths);
@@ -303,29 +321,74 @@ impl App {
     }
 
     fn usage_delete(&mut self, paths: Vec<String>) {
-        let Some(w) = self.usage.as_mut() else {
+        let Some(uid) = self.usage.as_ref().map(|w| w.session_uid) else {
             return;
         };
-        let uid = w.session_uid;
-        drop_deleted(w, &paths);
-        let Some(s) = self.sessions.iter().find(|s| s.uid == uid) else {
+        let sent = self
+            .sessions
+            .iter()
+            .find(|s| s.uid == uid)
+            .is_some_and(|s| {
+                s.connected && s.cmd_tx.send(UiCommand::DeleteMany { paths: paths.clone() }).is_ok()
+            });
+        if !sent {
+            if let Some(w) = self.usage.as_mut() {
+                w.error = tr("会话未连接，无法删除", "Session disconnected; cannot delete").into();
+            }
             return;
-        };
-        let _ = s.cmd_tx.send(UiCommand::DeleteMany { paths });
+        }
+        let mut need_names: Option<String> = None;
+        if let Some(w) = self.usage.as_mut() {
+            drop_deleted(w, &paths);
+            if matches!(w.mode, Mode::Level)
+                && w.level.is_none()
+                && w.names.is_none()
+                && w.names_id.is_none()
+                && !w.scan_on_page()
+            {
+                need_names = Some(w.path.clone());
+            }
+        }
+        if let Some(path) = need_names {
+            self.usage_go(UsageKind::Names { path });
+        }
     }
 
-    fn drain_usage(&mut self, ctx: &egui::Context) {
+    fn drain_usage(&mut self, _ctx: &egui::Context) {
         let Some(uid) = self.usage.as_ref().map(|w| w.session_uid) else {
             for s in &mut self.sessions {
                 s.pending.usage.clear();
             }
             return;
         };
-        if !self.sessions.iter().any(|s| s.uid == uid) {
+        let Some(connected) = self
+            .sessions
+            .iter()
+            .find(|s| s.uid == uid)
+            .map(|s| s.connected)
+        else {
             if let Some(w) = self.usage.take() {
                 w.stop();
             }
             return;
+        };
+        // 会话断线时 ssh worker 会中止扫描任务且不再发 UsageReady：清掉所有在途 ID，防止窗口永久转圈。
+        if !connected {
+            if let Some(w) = self.usage.as_mut() {
+                let had_pending = w.level_id.is_some()
+                    || w.names_id.is_some()
+                    || w.search_id.is_some()
+                    || w.mount_id.is_some();
+                if had_pending {
+                    w.stop();
+                    w.level_id = None;
+                    w.names_id = None;
+                    w.search_id = None;
+                    w.mount_id = None;
+                    w.level_keep.clear();
+                    w.error = tr("会话已断开", "Session disconnected").into();
+                }
+            }
         }
         let mut got = Vec::new();
         for s in &mut self.sessions {
@@ -338,7 +401,6 @@ impl App {
         if got.is_empty() {
             return;
         }
-        let editing = ctx.memory(|m| m.focused()) == Some(egui::Id::new("usage_path_edit"));
         let Some(w) = self.usage.as_mut() else {
             return;
         };
@@ -349,12 +411,11 @@ impl App {
                     let rep = remember_level(w, rep);
                     if current {
                         // 结果一到这次扫描就算结束（后台指示也随之消失）；
-                        // 只有人还停在这一页才把结果铺出来，否则只入库。
+                        // 仅当用户仍在浏览 Level 视图且停在当前路径时才铺出结果，避免把人踢出 Search 视图。
                         w.level_id = None;
-                        if !editing && norm_path(&rep.path) == w.path {
+                        if matches!(w.mode, Mode::Level) && norm_path(&rep.path) == w.path {
                             w.level = Some(rep);
                             w.names = None;
-                            w.mode = Mode::Level;
                             w.selected.clear();
                             w.select_anchor = None;
                         }
@@ -366,6 +427,8 @@ impl App {
                     if path == w.path && !w.analyzed.contains_key(&path) {
                         w.names = Some(rep);
                         w.level = None;
+                        w.selected.clear();
+                        w.select_anchor = None;
                     }
                     w.names_id = None;
                     w.error.clear();
@@ -374,10 +437,15 @@ impl App {
                     w.search = Some(rep);
                     w.search_id = None;
                     w.mode = Mode::Search;
+                    w.selected.clear();
+                    w.select_anchor = None;
                     w.error.clear();
                 }
                 Ok(UsageBody::Mounts(list)) if w.mount_id == Some(id) => {
                     w.mounts = list;
+                    w.mount_id = None;
+                }
+                Err(_) if w.mount_id == Some(id) => {
                     w.mount_id = None;
                 }
                 Err(e) if e.is_empty() => {}
@@ -465,6 +533,9 @@ impl App {
                     if let Some(prev) = w.level_cancel.replace(cancel.clone()) {
                         prev.store(true, Ordering::Relaxed);
                     }
+                    if let Some(prev_id) = w.level_id {
+                        w.level_keep.remove(&prev_id);
+                    }
                     w.level_keep.insert(id);
                 } else if let Some(prev) = w.list_cancel.replace(cancel.clone()) {
                     prev.store(true, Ordering::Relaxed);
@@ -504,6 +575,8 @@ impl App {
                         w.search_id = Some(id);
                         // 不动 level_id：搜索在另一条任务槽，后台分析不打断。
                         w.names_id = None;
+                        w.selected.clear();
+                        w.select_anchor = None;
                     }
                     UsageKind::Mounts => {}
                 }
@@ -583,35 +656,145 @@ fn disk_used(w: &UsageWin, path: &str) -> Option<u64> {
     disk_of(w, path).map(|m| m.used)
 }
 
+fn has_deep_deleted_descendant(dir_norm: &str, norm_set: &HashSet<String>) -> bool {
+    norm_set.iter().any(|dp| {
+        if dp.len() <= dir_norm.len() || !crate::ui::file_panel::path_is_prefix(dir_norm, dp) {
+            return false;
+        }
+        let rest = dp[dir_norm.len()..].trim_start_matches(['/', '\\']);
+        rest.contains('/') || rest.contains('\\')
+    })
+}
+
+fn is_strict_ancestor_of_any(dir_norm: &str, norm_set: &HashSet<String>) -> bool {
+    norm_set
+        .iter()
+        .any(|dp| dp.len() > dir_norm.len() && crate::ui::file_panel::path_is_prefix(dir_norm, dp))
+}
+
 fn drop_deleted(w: &mut UsageWin, paths: &[String]) {
-    let set: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    let norm_set: HashSet<String> = paths.iter().map(|p| norm_path(p)).collect();
+    let set: HashSet<&str> = norm_set.iter().map(String::as_str).collect();
+    let mount_paths: HashSet<String> = w.mounts.iter().map(|m| norm_path(&m.path)).collect();
+    let mut level_invalidated = false;
     if let Some(level) = w.level.as_mut() {
+        let lp = level.path.clone();
+        let lpn = norm_path(&lp);
+        if has_deep_deleted_descendant(&lpn, &norm_set) {
+            // 搜索模式/跨层删除了当前层更深子目录里的项：当前层子目录行和总计均已失真，直接失效
+            level_invalidated = true;
+            w.analyzed.remove(&lp);
+            w.known_size.remove(&lp);
+        } else {
+            let mut gone = 0u64;
+            level.rows.retain(|row| {
+                let rp = norm_path(&row.path);
+                if set.contains(rp.as_str()) {
+                    // 挂载点行曾被 disk_used 覆写大小，从未计入 level.total，不可从中扣除
+                    if !mount_paths.contains(&rp) {
+                        gone = gone.saturating_add(row.size);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+            level.total = level.total.saturating_sub(gone);
+            let lt = level.total;
+            if let Some(cached) = w.analyzed.get_mut(&lp) {
+                *cached = level.clone();
+            }
+            if w.known_size.contains_key(&lp) {
+                w.known_size.insert(lp, lt);
+            }
+        }
+    }
+    if level_invalidated {
+        // 深层删除使汇总失真：把失效的 LevelReport 降级为 NameReport（保留目录项列表并清零
+        // 受影响祖先目录的旧大小），避免 w.level 与 w.names 同时为 None 时误显示「这个目录是空的」。
+        if let Some(mut level) = w.level.take() {
+            level
+                .rows
+                .retain(|row| !set.contains(norm_path(&row.path).as_str()));
+            for row in &mut level.rows {
+                let rp = norm_path(&row.path);
+                if has_deep_deleted_descendant(&rp, &norm_set) {
+                    row.size = 0;
+                }
+            }
+            if w.names.is_none() {
+                w.names = Some(crate::usage::NameReport {
+                    path: level.path,
+                    rows: level.rows,
+                    omitted: level.omitted,
+                });
+            }
+        }
+    }
+    if let Some(names) = w.names.as_mut() {
+        names
+            .rows
+            .retain(|row| !set.contains(norm_path(&row.path).as_str()));
+    }
+    if let Some(search) = w.search.as_mut() {
+        let before = search.rows.len();
+        search
+            .rows
+            .retain(|row| !under_deleted(&norm_path(&row.path), &set));
+        let removed = (before - search.rows.len()) as u64;
+        search.matched = search.matched.saturating_sub(removed);
+    }
+    // 每张表只过一遍：条目落在任何一个被删路径之下就摘掉。
+    // 逐路径 retain 是 O（删除数 × 表大小），多选删除大树时会卡住界面。
+    w.analyzed.retain(|k, _| !under_deleted(&norm_path(k), &set));
+    // 同步清理父级缓存里指向被删项的行，并失效含更深层后代被删的祖先缓存（独立于 gone > 0，兼容跨层多选）
+    let cur_level_path = w.level.as_ref().map(|l| l.path.clone());
+    let mut stale_ancestors: Vec<String> = Vec::new();
+    for (k, rep) in w.analyzed.iter_mut() {
+        if cur_level_path.as_deref() == Some(k.as_str()) {
+            continue;
+        }
+        let kn = norm_path(k);
+        if has_deep_deleted_descendant(&kn, &norm_set) {
+            stale_ancestors.push(k.clone());
+            continue;
+        }
         let mut gone = 0u64;
-        level.rows.retain(|row| {
-            if set.contains(row.path.as_str()) {
-                gone = gone.saturating_add(row.size);
+        rep.rows.retain(|row| {
+            let rp = norm_path(&row.path);
+            if set.contains(rp.as_str()) {
+                if !mount_paths.contains(&rp) {
+                    gone = gone.saturating_add(row.size);
+                }
                 false
             } else {
                 true
             }
         });
-        level.total = level.total.saturating_sub(gone);
-        if let Some(cached) = w.analyzed.get_mut(&level.path) {
-            *cached = level.clone();
+        if gone > 0 {
+            rep.total = rep.total.saturating_sub(gone);
+            if w.known_size.contains_key(k) {
+                w.known_size.insert(k.clone(), rep.total);
+            }
         }
     }
-    if let Some(names) = w.names.as_mut() {
-        names.rows.retain(|row| !set.contains(row.path.as_str()));
+    for k in stale_ancestors {
+        w.analyzed.remove(&k);
+        w.known_size.remove(&k);
     }
-    if let Some(search) = w.search.as_mut() {
-        search.rows.retain(|row| !set.contains(row.path.as_str()));
-    }
-    // 每张表只过一遍：条目落在任何一个被删路径之下就摘掉。
-    // 逐路径 retain 是 O（删除数 × 表大小），多选删除大树时会卡住界面。
-    w.analyzed.retain(|k, _| !under_deleted(k, &set));
-    w.known_size.retain(|k, _| !under_deleted(k, &set));
+    // 清理被删路径及其下所有已知大小，同时清理「有后代被删且未保留为最新 analyzed」的中间目录大小
+    let valid_analyzed: HashSet<String> = w.analyzed.keys().map(|k| norm_path(k)).collect();
+    w.known_size.retain(|k, _| {
+        let kn = norm_path(k);
+        !under_deleted(&kn, &set)
+            && (!is_strict_ancestor_of_any(&kn, &norm_set) || valid_analyzed.contains(&kn))
+    });
     for (batch, _) in w.pending_known.iter_mut() {
-        batch.retain(|(p, _)| !under_deleted(p, &set));
+        batch.retain(|(p, _)| {
+            let pn = norm_path(p);
+            !under_deleted(&pn, &set)
+                && (!is_strict_ancestor_of_any(&pn, &norm_set) || valid_analyzed.contains(&pn))
+        });
     }
     w.pending_known.retain(|(batch, _)| !batch.is_empty());
     w.selected.clear();
@@ -645,6 +828,9 @@ fn enter_dir(w: &mut UsageWin, path: &str) -> Option<UsageKind> {
     w.select_anchor = None;
     w.search = None;
     w.search_id = None;
+    if let Some(c) = w.list_cancel.take() {
+        c.store(true, Ordering::Relaxed);
+    }
     // 进行中的 Level 扫描不停：离开那一页它就转后台，结果回来照样入库。
     w.names_id = None;
     if let Some(rep) = w.analyzed.get(&w.path) {
@@ -1364,15 +1550,15 @@ fn list_message(w: &UsageWin) -> Option<String> {
     if !w.error.is_empty() {
         return None;
     }
-    if w.names_id.is_some() || w.level_id.is_some() {
-        return Some(if w.level_id.is_some() {
-            tr("正在分析…", "Analyzing…").into()
-        } else {
-            tr("正在读取…", "Loading…").into()
-        });
-    }
     match w.mode {
         Mode::Level => {
+            if w.names_id.is_some() || w.scan_on_page() {
+                return Some(if w.scan_on_page() {
+                    tr("正在分析…", "Analyzing…").into()
+                } else {
+                    tr("正在读取…", "Loading…").into()
+                });
+            }
             // 读不了的目录不是「空的」：分析时统计到了无权限、又一项都没读到。
             let unreadable = w
                 .level
@@ -1384,7 +1570,11 @@ fn list_message(w: &UsageWin) -> Option<String> {
                 tr("这个目录是空的", "This folder is empty").into()
             })
         }
-        Mode::Search => Some(tr("没有匹配的文件", "No matching files").into()),
+        Mode::Search => Some(if w.search_id.is_some() {
+            tr("正在搜索…", "Searching…").into()
+        } else {
+            tr("没有匹配的文件", "No matching files").into()
+        }),
     }
 }
 
@@ -2517,5 +2707,54 @@ mod tests {
         w.flush_known();
         assert_eq!(w.known_size.len(), 50_000);
         assert_eq!(w.known_size.capacity(), cap, "入库过程中不该再扩容");
+    }
+
+    /// H13 & M12 回归：搜索模式或跨层多选删除深层子文件必须失效祖先 level/analyzed/known_size，
+    /// 且离开搜索时要同步展示后台已完成的 Level 分析结果。
+    #[test]
+    fn drop_deleted_nested_invalidates_ancestors_and_leave_search_syncs_level() {
+        let mut w = UsageWin::new(1, "/a".into(), "/home/x".into());
+        let rep = LevelReport {
+            path: "/a".into(),
+            total: 1000,
+            rows: vec![
+                UsageRow {
+                    name: "sub".into(),
+                    path: "/a/sub".into(),
+                    size: 900,
+                    is_dir: true,
+                    mtime: 0,
+                },
+                UsageRow {
+                    name: "small".into(),
+                    path: "/a/small".into(),
+                    size: 100,
+                    is_dir: false,
+                    mtime: 0,
+                },
+            ],
+            omitted: 0,
+            omitted_bytes: 0,
+            partial: false,
+            denied: 0,
+            nested: Vec::new(),
+        };
+        w.level = Some(rep.clone());
+        w.analyzed.insert("/a".into(), rep.clone());
+        w.known_size.insert("/a".into(), 1000);
+        w.known_size.insert("/a/sub".into(), 900);
+
+        // 混合删除直接子文件 `/a/small` 与深层文件 `/a/sub/big.bin`
+        drop_deleted(&mut w, &["/a/small".into(), "/a/sub/big.bin".into()]);
+        assert!(w.level.is_none(), "深层删除应失效当前 w.level");
+        assert!(!w.analyzed.contains_key("/a"), "深层删除应失效 analyzed[\"/a\"]");
+        assert!(!w.known_size.contains_key("/a/sub"), "深层删除应失效中间目录 known_size[\"/a/sub\"]");
+
+        // 离开搜索时，若后台扫描已把结果写进 analyzed，leave_search 必须恢复到 w.level
+        w.mode = Mode::Search;
+        w.analyzed.insert("/a".into(), rep);
+        w.leave_search();
+        assert!(matches!(w.mode, Mode::Level));
+        assert!(w.level.is_some(), "leave_search 应同步展示已完成的 analyzed 报告");
     }
 }

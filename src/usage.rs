@@ -153,17 +153,18 @@ pub fn remote_level_cmd(path: &str) -> String {
     // 老写法——分析本身不能因为少了一列时间就跑不起来。解析端两种格式都认。
     format!(
         "root={q}\n\
+         case \"$root\" in -*|!*|\\(*|\\)*) froot=\"./$root\" ;; *) froot=\"$root\" ;; esac\n\
          echo ISHELL_TY\n\
          if find /dev/null -maxdepth 0 -printf '' 2>/dev/null; then\n\
-         find \"$root\" -mindepth 1 -maxdepth 1 -xdev -type d -printf '%T@\\t%p\\n' 2>/dev/null\n\
+         find -H \"$froot\" -mindepth 1 -maxdepth 1 -xdev -type d -printf '%T@\\t%p\\n' 2>/dev/null\n\
          else\n\
-         find \"$root\" -mindepth 1 -maxdepth 1 -xdev -type d -print 2>/dev/null\n\
+         find -H \"$froot\" -mindepth 1 -maxdepth 1 -xdev -type d -print 2>/dev/null\n\
          fi\n\
          echo ISHELL_DU\n\
          if du -b --time --time-style=+%s /dev/null >/dev/null 2>&1; then\n\
-         du -x -a -b --time --time-style=+%s -- \"$root\"\n\
+         du -x -a -b -H --time --time-style=+%s -- \"$root\"\n\
          else\n\
-         du -x -a -b -- \"$root\"\n\
+         du -x -a -b -H -- \"$root\"\n\
          fi\n\
          echo ISHELL_END\n"
     )
@@ -180,8 +181,14 @@ pub fn remote_search_cmd(path: &str, needle: &str) -> String {
     let n = SEARCH_CAP + 1;
     format!(
         "root={root}\n\
+         case \"$root\" in -*|!*|\\(*|\\)*) froot=\"./$root\" ;; *) froot=\"$root\" ;; esac\n\
          pat={pat}\n\
-         find \"$root\" -xdev {flag} \"$pat\" -type f -printf '%s\\t%T@\\t%p\\n' 2>/dev/null | sort -nr | head -n {n}\n"
+         if find /dev/null -maxdepth 0 -printf '' 2>/dev/null; then\n\
+         find -H \"$froot\" -xdev {flag} \"$pat\" -type f -printf '%s\\t%T@\\t%p\\n' 2>/dev/null | sort -nr | head -n {n}\n\
+         else\n\
+         echo {mark}\n\
+         fi\n",
+        mark = NAMES_UNSUPPORTED_MARK,
     )
 }
 
@@ -203,7 +210,8 @@ fn is_glob(needle: &str) -> bool {
 }
 
 pub fn remote_mounts_cmd() -> &'static str {
-    "df -T -P -B1 2>/dev/null || df -P -k"
+    // 强制 LC_ALL=C：避免德/日/法/俄等本地化 df 表头落入默认 512 字节块换算，放大容量 512 倍
+    "LC_ALL=C df -T -P -B1 2>/dev/null || LC_ALL=C df -P -k"
 }
 
 /// 只列出这一层的名字，不计算子目录大小。`%y` 是 `d`/`f`/`l`。
@@ -213,16 +221,17 @@ pub fn remote_mounts_cmd() -> &'static str {
 pub fn remote_names_cmd(path: &str) -> String {
     let q = shell_quote(path);
     let n = SHOW_CAP + 1;
-    // 先分清「不是目录 / 没权限读」：`find` 的错误被丢进 /dev/null，不先判断的话，读不了的目录
-    // 会静悄悄地列出零项，界面就显示成「这个目录是空的」。
+    // 先分清「不是目录 / 没权限读」，再用 `/dev/null` 探测 GNU `-printf`（不重复遍历 `$root`，
+    // 也避免目录内某条损坏项导致 stat 报错被误判为「缺少 GNU find」）。
     format!(
         "root={q}\n\
+         case \"$root\" in -*|!*|\\(*|\\)*) froot=\"./$root\" ;; *) froot=\"$root\" ;; esac\n\
          if [ ! -d \"$root\" ]; then\n\
          echo ISHELL_NOTDIR\n\
          elif [ ! -r \"$root\" ] || [ ! -x \"$root\" ]; then\n\
          echo ISHELL_DENIED\n\
-         elif find \"$root\" -mindepth 1 -maxdepth 1 -printf '' 2>/dev/null; then\n\
-         find \"$root\" -mindepth 1 -maxdepth 1 \\( -type d -o -type f -o -type l \\) -printf '%y\\t%s\\t%T@\\t%f\\n' 2>/dev/null | head -n {n}\n\
+         elif find /dev/null -maxdepth 0 -printf '' 2>/dev/null; then\n\
+         find -H \"$froot\" -mindepth 1 -maxdepth 1 \\( -type d -o -type f -o -type l \\) -printf '%y\\t%s\\t%T@\\t%f\\n' 2>/dev/null | head -n {n}\n\
          else\n\
          echo ISHELL_UNSUPPORTED\n\
          fi\n"
@@ -246,8 +255,9 @@ fn parse_epoch(s: &str) -> u64 {
     whole.parse().unwrap_or(0)
 }
 
-/// 看起来是一个时间字段：非空，只含数字和至多一个小数点。
+/// 看起来是一个时间字段：可选前导 `-`（1970 年前文件），后接数字和至多一个小数点。
 fn is_epoch_field(s: &str) -> bool {
+    let s = s.strip_prefix('-').unwrap_or(s);
     !s.is_empty()
         && s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
         && s.bytes().filter(|&b| b == b'.').count() <= 1
@@ -259,7 +269,7 @@ pub fn parse_names(root: &str, text: &str) -> NameReport {
     let mut rows = Vec::new();
     let mut omitted = 0u64;
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             continue;
         }
@@ -377,7 +387,7 @@ impl LevelParser {
     }
 
     pub fn feed(&mut self, line: &str) {
-        let line = line.trim();
+        let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() {
             return;
         }
@@ -414,7 +424,11 @@ impl LevelParser {
         // `du --time-style=+%s` 的行是 `size \t 纪元秒 \t path`；没有 `--time` 时是 `size \t path`。
         // 路径是绝对路径、不会以数字开头，所以「第二段是纯数字且后面还有一段」只可能是时间。
         let (du_time, path) = match rest.split_once('\t') {
-            Some((t, p)) if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) => {
+            Some((t, p)) if {
+                let d = t.strip_prefix('-').unwrap_or(t);
+                !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+            } =>
+            {
                 (parse_epoch(t), p)
             }
             _ => (0, rest),
@@ -543,10 +557,13 @@ fn under_root<'a>(root: &str, path: &'a str) -> Option<Under<'a>> {
 }
 
 fn split_size_path(line: &str) -> Option<(u64, &str)> {
-    let line = line.trim();
-    let mut parts = line.splitn(2, |c: char| c == '\t' || c == ' ');
-    let n = parts.next()?.trim();
-    let path = parts.next()?.trim();
+    let line = line.trim_end_matches(['\r', '\n']);
+    let (n, path) = if let Some((n, p)) = line.split_once('\t') {
+        (n.trim(), p)
+    } else {
+        let (n, p) = line.trim_start().split_once(' ')?;
+        (n, p.trim_start())
+    };
     if path.is_empty() {
         return None;
     }
@@ -674,7 +691,7 @@ fn is_virtual_fs(name: &str) -> bool {
 pub fn parse_search(root: &str, needle: &str, text: &str) -> UsageBody {
     let mut rows = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        let line = line.trim_end_matches(['\r', '\n']);
         if line.is_empty() || line.starts_with("ISHELL_") {
             continue;
         }
@@ -689,7 +706,6 @@ pub fn parse_search(root: &str, needle: &str, text: &str) -> UsageBody {
             Some((k, p)) => (k, 0, p),
             None => ("f", 0, rest),
         };
-        let path = path.trim();
         if path.is_empty() {
             continue;
         }
@@ -742,12 +758,14 @@ pub fn run_local(
         UsageKind::Mounts => Ok(UsageBody::Mounts(local_mounts())),
         UsageKind::Names { path } => {
             path_ok(&path)?;
-            Ok(UsageBody::Names(list_names(&path)?))
+            let fs_path = local_fs_path(&path);
+            Ok(UsageBody::Names(list_names(&fs_path)?))
         }
         UsageKind::Level { path } => {
             path_ok(&path)?;
+            let fs_path = local_fs_path(&path);
             Ok(UsageBody::Level(scan_level(
-                Path::new(&path),
+                Path::new(fs_path.as_ref()),
                 cancel,
                 progress,
             )?))
@@ -755,13 +773,27 @@ pub fn run_local(
         UsageKind::Search { path, needle } => {
             path_ok(&path)?;
             let needle = needle_ok(&needle)?;
+            let fs_path = local_fs_path(&path);
             Ok(UsageBody::Search(scan_search(
-                Path::new(&path),
+                Path::new(fs_path.as_ref()),
                 &needle,
                 cancel,
                 progress,
             )?))
         }
+    }
+}
+
+/// Windows 盘符根（`C:`）补成 `C:\`，避免 `std::fs` 把 `C:` 当成该盘当前工作目录而非根目录。
+fn local_fs_path(path: &str) -> std::borrow::Cow<'_, str> {
+    if cfg!(windows)
+        && path.len() == 2
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.as_bytes()[1] == b':'
+    {
+        std::borrow::Cow::Owned(format!("{path}\\"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
     }
 }
 
@@ -850,7 +882,8 @@ fn scan_level(
     cancel: &AtomicBool,
     progress: &AtomicU64,
 ) -> Result<LevelReport, String> {
-    let meta = std::fs::symlink_metadata(root).map_err(|e| io_msg(root, &e))?;
+    // 根路径跟随软链（与远端 find -H / du -H 对齐），子树内仍用 symlink_metadata 不跟随。
+    let meta = std::fs::metadata(root).map_err(|e| io_msg(root, &e))?;
     if cancel.load(Ordering::Relaxed) {
         return Err(String::new());
     }
@@ -1039,9 +1072,8 @@ fn size_dirs(dirs: Vec<TopDir>, dev: u64, walk: &Walk) -> (Vec<UsageRow>, Vec<(S
     (rows, nested)
 }
 
-/// 走进 `path`，返回它自己的总大小（含目录项本身）。它下面的每个文件和目录追加进 `out`。
-/// 名单一路写进同一个 `Vec`：以前每层返回一个新 `Vec` 再往上 `extend`，一条路径要被
-/// 复制「它的深度」次。
+/// 迭代后序走进 `path`，返回它自己的总大小（含目录项本身）。它下面的每个文件和目录追加进 `out`。
+/// 使用显式堆栈替代递归，防止深层目录树（数千层）在 512 KiB/1 MiB 线程栈上栈溢出崩溃。
 fn record_tree(
     path: &Path,
     own: u64,
@@ -1049,61 +1081,111 @@ fn record_tree(
     walk: &Walk,
     out: &mut Vec<(String, u64)>,
 ) -> u64 {
+    struct Frame {
+        rd: std::fs::ReadDir,
+        total: u64,
+        slot: Option<usize>,
+    }
     if walk.stopped() {
         return own;
     }
-    let rd = match std::fs::read_dir(path) {
+    let root_rd = match std::fs::read_dir(path) {
         Ok(rd) => rd,
         Err(_) => {
             walk.deny();
             return own;
         }
     };
-    let mut content = 0u64;
-    for ent in rd.flatten() {
-        walk.bump();
+    let mut stack = vec![Frame {
+        rd: root_rd,
+        total: own,
+        slot: None,
+    }];
+    let mut root_total = own;
+    while let Some(frame) = stack.last_mut() {
         if walk.stopped() {
-            break;
+            let finished = stack.pop().unwrap();
+            if let Some(i) = finished.slot {
+                out[i].1 = finished.total;
+            }
+            if let Some(parent) = stack.last_mut() {
+                parent.total = parent.total.saturating_add(finished.total);
+            } else {
+                root_total = finished.total;
+            }
+            continue;
         }
-        let child = ent.path();
-        let meta = match std::fs::symlink_metadata(&child) {
-            Ok(m) => m,
-            Err(_) => {
+        match frame.rd.next() {
+            Some(Ok(ent)) => {
+                walk.bump();
+                if walk.stopped() {
+                    continue;
+                }
+                let child = ent.path();
+                let meta = match std::fs::symlink_metadata(&child) {
+                    Ok(m) => m,
+                    Err(_) => {
+                        walk.deny();
+                        continue;
+                    }
+                };
+                if meta.file_type().is_symlink() {
+                    let len = meta.len();
+                    frame.total = frame.total.saturating_add(len);
+                    if walk.keep() {
+                        out.push((child.display().to_string(), len));
+                    }
+                    continue;
+                }
+                if other_device(&meta, dev) {
+                    continue;
+                }
+                let len = meta.len();
+                if meta.is_dir() {
+                    let slot = walk.keep().then(|| {
+                        out.push((child.display().to_string(), 0));
+                        out.len() - 1
+                    });
+                    match std::fs::read_dir(&child) {
+                        Ok(child_rd) => {
+                            stack.push(Frame {
+                                rd: child_rd,
+                                total: len,
+                                slot,
+                            });
+                        }
+                        Err(_) => {
+                            walk.deny();
+                            frame.total = frame.total.saturating_add(len);
+                            if let Some(i) = slot {
+                                out[i].1 = len;
+                            }
+                        }
+                    }
+                } else {
+                    frame.total = frame.total.saturating_add(len);
+                    if walk.keep() {
+                        out.push((child.display().to_string(), len));
+                    }
+                }
+            }
+            Some(Err(_)) => {
                 walk.deny();
-                continue;
             }
-        };
-        if meta.file_type().is_symlink() {
-            let len = meta.len();
-            content = content.saturating_add(len);
-            if walk.keep() {
-                out.push((child.display().to_string(), len));
-            }
-            continue;
-        }
-        if other_device(&meta, dev) {
-            continue;
-        }
-        let len = meta.len();
-        if meta.is_dir() {
-            // 目录行要等它里面算完才知道大小，但名单顺序无所谓：先占位再回填。
-            let slot = walk.keep().then(|| {
-                out.push((child.display().to_string(), 0));
-                out.len() - 1
-            });
-            let sz = record_tree(&child, len, dev, walk, out);
-            content = content.saturating_add(sz);
-            if let Some(i) = slot {
-                out[i].1 = sz;
-            }
-        } else {
-            content = content.saturating_add(len);
-            if walk.keep() {
-                out.push((child.display().to_string(), len));
+            None => {
+                let finished = stack.pop().unwrap();
+                if let Some(i) = finished.slot {
+                    out[i].1 = finished.total;
+                }
+                if let Some(parent) = stack.last_mut() {
+                    parent.total = parent.total.saturating_add(finished.total);
+                } else {
+                    root_total = finished.total;
+                }
             }
         }
     }
-    own.saturating_add(content)
+    root_total
 }
 
 fn scan_search(
@@ -1118,7 +1200,9 @@ fn scan_search(
             &std::io::Error::new(std::io::ErrorKind::Other, "not a directory"),
         ));
     }
-    let dev = std::fs::symlink_metadata(root)
+    // 根路径跟随软链取目标设备号（与远端 find -H 对齐），否则软链根本身在不同设备上时
+    // 子目录全被 other_device 跳过。
+    let dev = std::fs::metadata(root)
         .map(|m| dev_of(&m))
         .unwrap_or(0);
     let matcher = matcher_for(needle);
@@ -1295,12 +1379,15 @@ fn class_at(p: &[char], i: usize, c: char) -> Option<(bool, usize)> {
     if negate {
         j += 1;
     }
-    // `[]...]` 打头的 `]` 是字面成员。
-    if j < p.len() && p[j] == ']' {
-        j += 1;
-    }
     let body = j;
     let mut hit = false;
+    // `[]...]` / `[!]]` 打头的 `]` 是字面成员，须参与匹配且计入非空 body。
+    if j < p.len() && p[j] == ']' {
+        if c == ']' {
+            hit = true;
+        }
+        j += 1;
+    }
     while j < p.len() && p[j] != ']' {
         if j + 2 < p.len() && p[j + 1] == '-' && p[j + 2] != ']' {
             if p[j] <= c && c <= p[j + 2] {
@@ -1419,6 +1506,7 @@ fn local_mounts() -> Vec<MountPoint> {
     #[cfg(not(windows))]
     {
         if let Ok(out) = std::process::Command::new("df")
+            .env("LC_ALL", "C")
             .arg("-P")
             .arg("-k")
             .output()
@@ -1462,22 +1550,22 @@ fn linux_mounts() -> Option<Vec<MountPoint>> {
 #[cfg(target_os = "linux")]
 fn unescape_proc(s: &str) -> String {
     let b = s.as_bytes();
-    let mut out = String::new();
+    let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\' && i + 3 < b.len() {
             if let Ok(v) =
                 u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 4]).unwrap_or(""), 8)
             {
-                out.push(v as char);
+                out.push(v);
                 i += 4;
                 continue;
             }
         }
-        out.push(b[i] as char);
+        out.push(b[i]);
         i += 1;
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(target_os = "linux")]
@@ -2214,5 +2302,28 @@ ISHELL_END
         let a = rep.rows.iter().find(|r| r.name == "a.bin").unwrap();
         assert_eq!(a.mtime, 1_600_000_000);
         assert!(rep.rows.iter().find(|r| r.name == "sub").unwrap().mtime > 1_600_000_000);
+    }
+
+    /// 远端 usage 脚本必须防护 `-` 开头路径并避免双遍历探测 GNU find。
+    #[test]
+    fn remote_usage_cmds_guard_dash_and_probe_dev_null() {
+        let lvl = remote_level_cmd("-weird");
+        let nms = remote_names_cmd("-weird");
+        let sch = remote_search_cmd("-weird", "foo");
+        for (tag, cmd) in [("level", &lvl), ("names", &nms), ("search", &sch)] {
+            assert!(
+                cmd.contains("froot=\"./$root\""),
+                "{tag} 未防护前导 `-` 路径：\n{cmd}"
+            );
+        }
+        assert!(
+            nms.contains("find /dev/null -maxdepth 0 -printf ''"),
+            "remote_names_cmd 应探测 /dev/null 避免双重遍历：\n{nms}"
+        );
+        assert!(
+            sch.contains("find /dev/null -maxdepth 0 -printf ''")
+                && sch.contains(NAMES_UNSUPPORTED_MARK),
+            "remote_search_cmd 应探测 GNU find 并在缺失时输出不支持标记：\n{sch}"
+        );
     }
 }

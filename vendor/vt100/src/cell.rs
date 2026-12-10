@@ -1,7 +1,7 @@
 use unicode_width::UnicodeWidthChar as _;
 
-// chosen to make the size of the cell struct 32 bytes
-const CONTENT_BYTES: usize = 22;
+// chosen to make the size of the cell struct 32 bytes (Attrs is 10 bytes with u16 mode)
+const CONTENT_BYTES: usize = 21;
 
 const IS_WIDE: u8 = 0b1000_0000;
 const IS_WIDE_CONTINUATION: u8 = 0b0100_0000;
@@ -31,10 +31,14 @@ impl PartialEq<Self> for Cell {
 
 impl Cell {
     pub(crate) fn new() -> Self {
+        Self::new_with_attrs(crate::attrs::Attrs::default())
+    }
+
+    pub(crate) fn new_with_attrs(attrs: crate::attrs::Attrs) -> Self {
         Self {
             contents: Default::default(),
             len: 0,
-            attrs: crate::attrs::Attrs::default(),
+            attrs,
         }
     }
 
@@ -52,10 +56,11 @@ impl Cell {
         self.attrs = a;
     }
 
-    pub(crate) fn append(&mut self, c: char) {
+    pub(crate) fn append(&mut self, c: char) -> bool {
         let len = self.len();
-        if len >= CONTENT_BYTES - 4 {
-            return;
+        let need = usize::from(len == 0) + c.len_utf8();
+        if len + need > CONTENT_BYTES {
+            return false;
         }
         if len == 0 {
             self.contents[0] = b' ';
@@ -64,6 +69,7 @@ impl Cell {
 
         // we already checked that we have space for another codepoint
         self.append_char(self.len(), c);
+        true
     }
 
     // Writes bytes representing c at start
@@ -110,7 +116,7 @@ impl Cell {
         self.len & IS_WIDE_CONTINUATION != 0
     }
 
-    fn set_wide(&mut self, wide: bool) {
+    pub(crate) fn set_wide(&mut self, wide: bool) {
         if wide {
             self.len |= IS_WIDE;
         } else {
@@ -193,5 +199,23 @@ impl Cell {
     #[must_use]
     pub fn double_underline(&self) -> bool {
         self.attrs.double_underline()
+    }
+
+    /// Returns whether the cell should use a curly/undercurl underline.
+    #[must_use]
+    pub fn curly_underline(&self) -> bool {
+        self.attrs.curly_underline()
+    }
+
+    /// Returns whether the cell contents are concealed (SGR 8).
+    #[must_use]
+    pub fn hidden(&self) -> bool {
+        self.attrs.hidden()
+    }
+
+    /// Returns whether the cell should be rendered with an overline (SGR 53).
+    #[must_use]
+    pub fn overline(&self) -> bool {
+        self.attrs.overline()
     }
 }

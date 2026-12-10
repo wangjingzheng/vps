@@ -578,25 +578,27 @@ pub(crate) fn draggable_tabs(
                         .rect
                         .width()
                 });
+                let mut truncated = false;
                 if title_w > TAB_TEXT_MAX {
+                    truncated = true;
                     // 先按比例粗截，再逐步收敛（至多几次布局，成本可忽略）
                     let chars: Vec<char> = text.chars().collect();
+                    let min_keep = chars.len().min(4);
                     let mut keep = ((chars.len() as f32) * TAB_TEXT_MAX / title_w) as usize;
                     loop {
-                        keep = keep.clamp(4, chars.len());
+                        keep = keep.clamp(min_keep, chars.len());
                         text_show = chars.iter().take(keep).collect::<String>() + "…";
                         title_w = ctx.fonts_mut(|f| {
                             f.layout_no_wrap(text_show.clone(), font.clone(), Palette::TEXT)
                                 .rect
                                 .width()
                         });
-                        if title_w <= TAB_TEXT_MAX || keep <= 4 {
+                        if title_w <= TAB_TEXT_MAX || keep <= min_keep {
                             break;
                         }
-                        keep -= 2;
+                        keep = keep.saturating_sub(2);
                     }
                 }
-                let truncated = text_show.len() != text.len();
                 let w = title_w + 16.0 + 22.0; // 左内边距 + 文本 + 右侧关闭区
                 let target = acc;
                 if selected && want_scroll {

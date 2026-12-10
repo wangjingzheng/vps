@@ -5,6 +5,9 @@ pub struct Grid {
     size: Size,
     pos: Pos,
     saved_pos: Pos,
+    saved_attrs: crate::attrs::Attrs,
+    saved_no_autowrap: bool,
+    saved_charset: (bool, bool, bool),
     rows: Vec<crate::row::Row>,
     scroll_top: u16,
     scroll_bottom: u16,
@@ -21,10 +24,17 @@ pub struct Grid {
 
 impl Grid {
     pub fn new(size: Size, scrollback_len: usize) -> Self {
+        let size = Size {
+            rows: size.rows.max(1),
+            cols: size.cols.max(1),
+        };
         Self {
             size,
             pos: Pos::default(),
             saved_pos: Pos::default(),
+            saved_attrs: crate::attrs::Attrs::default(),
+            saved_no_autowrap: false,
+            saved_charset: (false, false, false),
             rows: vec![],
             scroll_top: 0,
             scroll_bottom: size.rows - 1,
@@ -52,9 +62,19 @@ impl Grid {
         crate::row::Row::new(self.size.cols)
     }
 
+    fn new_row_with_attrs(
+        &self,
+        attrs: crate::attrs::Attrs,
+    ) -> crate::row::Row {
+        crate::row::Row::new_with_attrs(self.size.cols, attrs)
+    }
+
     pub fn clear(&mut self) {
         self.pos = Pos::default();
         self.saved_pos = Pos::default();
+        self.saved_attrs = crate::attrs::Attrs::default();
+        self.saved_no_autowrap = false;
+        self.saved_charset = (false, false, false);
         for row in self.drawing_rows_mut() {
             row.clear(crate::attrs::Attrs::default());
         }
@@ -64,11 +84,32 @@ impl Grid {
         self.saved_origin_mode = false;
     }
 
+    pub fn clear_scrollback(&mut self) {
+        self.scrollback.clear();
+        self.scrollback_offset = 0;
+        self.scrollback_total = 0;
+    }
+
+    pub fn reset_margins_and_saved(&mut self) {
+        self.scroll_top = 0;
+        self.scroll_bottom = self.size.rows - 1;
+        self.origin_mode = false;
+        self.saved_pos = Pos::default();
+        self.saved_attrs = crate::attrs::Attrs::default();
+        self.saved_origin_mode = false;
+        self.saved_no_autowrap = false;
+        self.saved_charset = (false, false, false);
+    }
+
     pub fn size(&self) -> Size {
         self.size
     }
 
     pub fn set_size(&mut self, size: Size) {
+        let size = Size {
+            rows: size.rows.max(1),
+            cols: size.cols.max(1),
+        };
         if size.cols != self.size.cols {
             for row in &mut self.rows {
                 row.wrap(false);
@@ -118,14 +159,38 @@ impl Grid {
         self.col_clamp();
     }
 
-    pub fn save_cursor(&mut self) {
+    pub fn save_cursor(
+        &mut self,
+        attrs: crate::attrs::Attrs,
+        no_autowrap: bool,
+        charset: (bool, bool, bool),
+    ) {
         self.saved_pos = self.pos;
         self.saved_origin_mode = self.origin_mode;
+        self.saved_attrs = attrs;
+        self.saved_no_autowrap = no_autowrap;
+        self.saved_charset = charset;
     }
 
-    pub fn restore_cursor(&mut self) {
+    pub fn restore_cursor(
+        &mut self,
+    ) -> (crate::attrs::Attrs, bool, (bool, bool, bool)) {
         self.pos = self.saved_pos;
         self.origin_mode = self.saved_origin_mode;
+        self.row_clamp_top(false);
+        self.row_clamp_bottom(false);
+        if self.pos.col > self.size.cols {
+            self.pos.col = self.size.cols;
+        }
+        (self.saved_attrs, self.saved_no_autowrap, self.saved_charset)
+    }
+
+    pub fn scroll_region(&self) -> (u16, u16) {
+        (self.scroll_top, self.scroll_bottom)
+    }
+
+    pub fn origin_mode(&self) -> bool {
+        self.origin_mode
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
@@ -497,9 +562,9 @@ impl Grid {
 
     pub fn erase_row_forward(&mut self, attrs: crate::attrs::Attrs) {
         let size = self.size;
-        let pos = self.pos;
+        let col_start = self.pos.col.min(size.cols - 1);
         let row = self.current_row_mut();
-        for col in pos.col..size.cols {
+        for col in col_start..size.cols {
             row.erase(col, attrs);
         }
     }
@@ -513,70 +578,94 @@ impl Grid {
         }
     }
 
-    pub fn insert_cells(&mut self, count: u16) {
+    pub fn insert_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
         let size = self.size;
+        if self.pos.col >= size.cols {
+            self.pos.col = size.cols - 1;
+        }
         let pos = self.pos;
-        let wide = pos.col < size.cols
-            && self
-                .drawing_cell(pos)
-                // we assume self.pos.row is always valid, and we know we are
-                // not off the end of a row because we just checked pos.col <
-                // size.cols
-                .unwrap()
-                .is_wide_continuation();
+        let count = count.min(size.cols.saturating_sub(pos.col));
+        if count == 0 {
+            return;
+        }
         let row = self.current_row_mut();
+        if row
+            .get(pos.col)
+            .is_some_and(crate::Cell::is_wide_continuation)
+        {
+            row.clear_wide(pos.col);
+            if let Some(c) = row.get_mut(pos.col) {
+                c.clear(*c.attrs());
+            }
+        }
         for _ in 0..count {
-            if wide {
-                row.get_mut(pos.col).unwrap().set_wide_continuation(false);
-            }
-            row.insert(pos.col, crate::Cell::new());
-            if wide {
-                row.get_mut(pos.col).unwrap().set_wide_continuation(true);
-            }
+            row.insert(pos.col, crate::Cell::new_with_attrs(attrs));
         }
         row.truncate(size.cols);
     }
 
-    pub fn delete_cells(&mut self, count: u16) {
+    pub fn delete_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
         let size = self.size;
+        if self.pos.col >= size.cols {
+            self.pos.col = size.cols - 1;
+        }
         let pos = self.pos;
         let row = self.current_row_mut();
         for _ in 0..(count.min(size.cols - pos.col)) {
             row.remove(pos.col);
         }
-        row.resize(size.cols, crate::Cell::new());
+        row.resize(size.cols, crate::Cell::new_with_attrs(attrs));
     }
 
     pub fn erase_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
         let size = self.size;
-        let pos = self.pos;
+        let col_start = self.pos.col.min(size.cols - 1);
         let row = self.current_row_mut();
-        for col in pos.col..((pos.col.saturating_add(count)).min(size.cols)) {
+        for col in col_start..((col_start.saturating_add(count)).min(size.cols))
+        {
             row.erase(col, attrs);
         }
     }
 
-    pub fn insert_lines(&mut self, count: u16) {
-        for _ in 0..count {
+    pub fn insert_lines(&mut self, count: u16, attrs: crate::attrs::Attrs) {
+        if !self.in_scroll_region() {
+            return;
+        }
+        self.pos.col = 0;
+        let limit = self.scroll_bottom - self.pos.row + 1;
+        for _ in 0..count.min(limit) {
             self.rows.remove(usize::from(self.scroll_bottom));
-            self.rows.insert(usize::from(self.pos.row), self.new_row());
+            self.rows.insert(
+                usize::from(self.pos.row),
+                self.new_row_with_attrs(attrs),
+            );
             // self.scroll_bottom is maintained to always be a valid row
             self.rows[usize::from(self.scroll_bottom)].wrap(false);
         }
     }
 
-    pub fn delete_lines(&mut self, count: u16) {
-        for _ in 0..(count.min(self.size.rows - self.pos.row)) {
-            self.rows
-                .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
+    pub fn delete_lines(&mut self, count: u16, attrs: crate::attrs::Attrs) {
+        if !self.in_scroll_region() {
+            return;
+        }
+        self.pos.col = 0;
+        let limit = self.scroll_bottom - self.pos.row + 1;
+        for _ in 0..count.min(limit) {
+            self.rows.insert(
+                usize::from(self.scroll_bottom) + 1,
+                self.new_row_with_attrs(attrs),
+            );
             self.rows.remove(usize::from(self.pos.row));
         }
     }
 
-    pub fn scroll_up(&mut self, count: u16) {
-        for _ in 0..(count.min(self.size.rows - self.scroll_top)) {
-            self.rows
-                .insert(usize::from(self.scroll_bottom) + 1, self.new_row());
+    pub fn scroll_up(&mut self, count: u16, attrs: crate::attrs::Attrs) {
+        let limit = self.scroll_bottom - self.scroll_top + 1;
+        for _ in 0..count.min(limit) {
+            self.rows.insert(
+                usize::from(self.scroll_bottom) + 1,
+                self.new_row_with_attrs(attrs),
+            );
             let removed = self.rows.remove(usize::from(self.scroll_top));
             // A top-anchored scrolling region still scrolls rows off the top
             // of the terminal, so real terminal emulators preserve those rows
@@ -597,35 +686,40 @@ impl Grid {
         }
     }
 
-    pub fn scroll_down(&mut self, count: u16) {
-        for _ in 0..count {
+    pub fn scroll_down(&mut self, count: u16, attrs: crate::attrs::Attrs) {
+        let limit = self.scroll_bottom - self.scroll_top + 1;
+        for _ in 0..count.min(limit) {
             self.rows.remove(usize::from(self.scroll_bottom));
-            self.rows
-                .insert(usize::from(self.scroll_top), self.new_row());
+            self.rows.insert(
+                usize::from(self.scroll_top),
+                self.new_row_with_attrs(attrs),
+            );
             // self.scroll_bottom is maintained to always be a valid row
             self.rows[usize::from(self.scroll_bottom)].wrap(false);
         }
     }
 
-    pub fn set_scroll_region(&mut self, top: u16, bottom: u16) {
+    pub fn set_scroll_region(
+        &mut self,
+        top: u16,
+        bottom: u16,
+        explicit: bool,
+    ) {
         let bottom = bottom.min(self.size().rows - 1);
         if top < bottom {
             self.scroll_top = top;
             self.scroll_bottom = bottom;
-        } else {
+        } else if !explicit {
             self.scroll_top = 0;
             self.scroll_bottom = self.size().rows - 1;
+        } else {
+            return;
         }
-        self.pos.row = self.scroll_top;
-        self.pos.col = 0;
+        self.set_pos(Pos { row: 0, col: 0 });
     }
 
     fn in_scroll_region(&self) -> bool {
         self.pos.row >= self.scroll_top && self.pos.row <= self.scroll_bottom
-    }
-
-    fn scroll_region_active(&self) -> bool {
-        self.scroll_top != 0 || self.scroll_bottom != self.size.rows - 1
     }
 
     pub fn set_origin_mode(&mut self, mode: bool) {
@@ -639,12 +733,19 @@ impl Grid {
         self.row_clamp_bottom(in_scroll_region);
     }
 
-    pub fn row_inc_scroll(&mut self, count: u16) -> u16 {
+    pub fn row_inc_scroll(
+        &mut self,
+        count: u16,
+        attrs: crate::attrs::Attrs,
+    ) -> u16 {
+        if self.pos.col >= self.size.cols {
+            self.pos.col = self.size.cols - 1;
+        }
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         let lines = self.row_clamp_bottom(in_scroll_region);
         if in_scroll_region {
-            self.scroll_up(lines);
+            self.scroll_up(lines, attrs);
             lines
         } else {
             0
@@ -657,19 +758,27 @@ impl Grid {
         self.row_clamp_top(in_scroll_region);
     }
 
-    pub fn row_dec_scroll(&mut self, count: u16) {
+    pub fn row_dec_scroll(&mut self, count: u16, attrs: crate::attrs::Attrs) {
         let in_scroll_region = self.in_scroll_region();
         // need to account for clamping by both row_clamp_top and by
         // saturating_sub
         let extra_lines = count.saturating_sub(self.pos.row);
         self.pos.row = self.pos.row.saturating_sub(count);
         let lines = self.row_clamp_top(in_scroll_region);
-        self.scroll_down(lines + extra_lines);
+        if in_scroll_region {
+            self.scroll_down(lines + extra_lines, attrs);
+        }
     }
 
     pub fn row_set(&mut self, i: u16) {
-        self.pos.row = i;
-        self.row_clamp();
+        if self.origin_mode {
+            self.pos.row = i.saturating_add(self.scroll_top);
+            self.row_clamp_top(true);
+            self.row_clamp_bottom(true);
+        } else {
+            self.pos.row = i;
+            self.row_clamp();
+        }
     }
 
     pub fn col_inc(&mut self, count: u16) {
@@ -682,13 +791,45 @@ impl Grid {
     }
 
     pub fn col_dec(&mut self, count: u16) {
+        if self.pos.col >= self.size.cols {
+            self.pos.col = self.size.cols - 1;
+        }
         self.pos.col = self.pos.col.saturating_sub(count);
     }
 
     pub fn col_tab(&mut self) {
-        self.pos.col -= self.pos.col % 8;
-        self.pos.col += 8;
-        self.col_clamp();
+        self.col_tab_forward(1);
+    }
+
+    pub fn col_tab_forward(&mut self, count: u16) {
+        if self.pos.col >= self.size.cols {
+            self.pos.col = self.size.cols - 1;
+        }
+        for _ in 0..count {
+            self.pos.col -= self.pos.col % 8;
+            self.pos.col = self.pos.col.saturating_add(8);
+            if self.pos.col >= self.size.cols {
+                self.pos.col = self.size.cols - 1;
+                break;
+            }
+        }
+    }
+
+    pub fn col_tab_backward(&mut self, count: u16) {
+        if self.pos.col >= self.size.cols {
+            self.pos.col = self.size.cols - 1;
+        }
+        for _ in 0..count {
+            if self.pos.col == 0 {
+                break;
+            }
+            let rem = self.pos.col % 8;
+            self.pos.col = if rem == 0 {
+                self.pos.col.saturating_sub(8)
+            } else {
+                self.pos.col - rem
+            };
+        }
     }
 
     pub fn col_set(&mut self, i: u16) {
@@ -696,11 +837,16 @@ impl Grid {
         self.col_clamp();
     }
 
-    pub fn col_wrap(&mut self, width: u16, wrap: bool) {
-        if self.pos.col > self.size.cols - width {
+    pub fn col_wrap(
+        &mut self,
+        width: u16,
+        wrap: bool,
+        attrs: crate::attrs::Attrs,
+    ) {
+        if self.pos.col > self.size.cols.saturating_sub(width) {
             let mut prev_pos = self.pos;
             self.pos.col = 0;
-            let scrolled = self.row_inc_scroll(1);
+            let scrolled = self.row_inc_scroll(1, attrs);
             // 1 行终端：pos.row 恒为 0，row_inc_scroll 仍可能返回 scrolled=1
             // （滚出唯一一行进 scrollback）。`-=` 会对 u16 下溢 panic，拖矮面板 +
             // 远端超长输出即可崩掉整个应用。saturating_sub：scrolled>row 时记 0。

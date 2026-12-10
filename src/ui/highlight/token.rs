@@ -37,7 +37,12 @@ fn scan_str(text: &str, start: usize, quote: char, raw: bool) -> usize {
         if cj == '\\' && !raw {
             j += cj.len_utf8();
             if j < n {
-                j += text[j..].chars().next().unwrap().len_utf8();
+                let next = text[j..].chars().next().unwrap();
+                j += next.len_utf8();
+                // CRLF 续行：`\` 后接 `\r\n` 一起消费，避免下轮遇 `\n` 误提前结束字符串
+                if next == '\r' && text.as_bytes().get(j) == Some(&b'\n') {
+                    j += 1;
+                }
             }
             continue;
         }
@@ -188,7 +193,8 @@ pub(super) fn tokenize(text: &str, lang: &Lang) -> Vec<(usize, usize, Tok)> {
         }
         // 字符串
         if lang.strings.contains(&c) {
-            let j = scan_str(text, i, c, false);
+            let raw = c == '`' && lang.raw_backtick;
+            let j = scan_str(text, i, c, raw);
             segs.push((i, j, Tok::Str));
             i = j;
             continue;
@@ -417,8 +423,9 @@ pub(super) fn tokenize_with_state(text: &str, lang: &Lang, state: LineState) -> 
         }
         LineState::InStr(delim) => {
             let end = match delim {
-                // 续行过来的普通引号串：`\"` 不是收尾
+                // 续行过来的普通引号串与非 raw 反引号模板串（JS/TS/Ruby）：`\"`/`\`` 不是收尾
                 "\"" | "'" => unescaped_quote_end(text, delim.as_bytes()[0]),
+                "`" if !lang.raw_backtick => unescaped_quote_end(text, b'`'),
                 _ => text
                     .find(delim)
                     .map(|e| e + delim.len())
@@ -483,7 +490,19 @@ pub fn highlight_segment(
     // 只分词到窗口右界即可：窗口之后的 token 在下方 `s.min(win.end)` 全被裁掉、纯属浪费。
     // 超长行（日志/JSON/minified）只在左侧可见时，此举把每帧整行分词降为「仅可见前缀」，
     // 根治「拖到底部有超长行时卡顿一下」。
-    let scan_end = win.end.min(line.len());
+    let mut scan_end = win.end.min(line.len());
+    // 若窗口右界落在标识符中间，向后延展到下一个词边界（上限 128B），避免截半词被误判为关键字
+    let ext_limit = (scan_end + 128).min(line.len());
+    while scan_end < ext_limit {
+        let Some(c) = line[scan_end..].chars().next() else {
+            break;
+        };
+        if c == '_' || c.is_alphanumeric() {
+            scan_end += c.len_utf8();
+        } else {
+            break;
+        }
+    }
     let toks = tokenize_with_state(&line[..scan_end], &lang, state);
     let font = FontId::monospace(font_size);
     let mut job = LayoutJob::default();

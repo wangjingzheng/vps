@@ -100,6 +100,7 @@ pub(super) fn remote_parent(path: &str) -> String {
 /// 的权限/占位（同名文件挡路）等问题会在随后打开/写入文件那步以清晰的错误暴露，不必在这里
 /// 抢先判定。best-effort 语义：本函数只负责"尽量把目录建出来"，成败由后续写操作定夺。
 pub(super) async fn create_remote_dir_all(sftp: &russh_sftp::client::SftpSession, dir: &str) {
+    let abs = dir.starts_with('/');
     let dir = dir.trim_end_matches('/');
     if dir.is_empty() {
         return; // 根目录 "/"：无需创建
@@ -109,7 +110,9 @@ pub(super) async fn create_remote_dir_all(sftp: &russh_sftp::client::SftpSession
         if seg.is_empty() {
             continue; // 跳过前导 '/' 切出的空段
         }
-        cur.push('/');
+        if abs || !cur.is_empty() {
+            cur.push('/');
+        }
         cur.push_str(seg);
         let _ = sftp.create_dir(cur.clone()).await;
     }

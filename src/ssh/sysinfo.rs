@@ -268,8 +268,6 @@ impl SysSampler {
             .max(0.001);
         let have_prev = !self.prev_net.is_empty();
         let mut cur: HashMap<String, (u64, u64)> = HashMap::new();
-        let mut rx_total = 0u64;
-        let mut tx_total = 0u64;
         let (mut sum_rx_bps, mut sum_tx_bps) = (0.0f64, 0.0f64);
 
         for line in raw.lines() {
@@ -289,8 +287,6 @@ impl SysSampler {
             }
             let (rx, tx) = (cols[0], cols[8]);
             cur.insert(iface.to_string(), (rx, tx));
-            rx_total += rx;
-            tx_total += tx;
 
             if let Some((prx, ptx)) = self.prev_net.get(iface) {
                 let rx_bps = rx.saturating_sub(*prx) as f64 / dt;
@@ -314,7 +310,6 @@ impl SysSampler {
         info.nets.sort_by(|a, b| a.name.cmp(&b.name));
         info.net_rx_bps = sum_rx_bps;
         info.net_tx_bps = sum_tx_bps;
-        let _ = (rx_total, tx_total);
         self.prev_net = cur;
     }
 }
@@ -387,7 +382,10 @@ fn parse_disk(raw: &str) -> Vec<DiskInfo> {
         ];
         let pseudo_mount = ["/sys", "/proc", "/dev", "/run", "/snap", "/boot/efi"];
         if pseudo_fs.iter().any(|p| fs.starts_with(p))
-            || pseudo_mount.iter().any(|p| mount.starts_with(p))
+            || pseudo_mount.iter().any(|p| {
+                mount == *p
+                    || (mount.starts_with(p) && mount.as_bytes().get(p.len()) == Some(&b'/'))
+            })
             || total == 0
         {
             continue;

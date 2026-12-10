@@ -48,6 +48,8 @@ fn timestamp(now: SystemTime) -> String {
 
 /// 追加一行。任何 IO 错误一律忽略——诊断日志不能反过来影响连接。
 pub fn note(line: &str) {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(path) = log_path() else { return };
     if let Some(dir) = path.parent() {
         crate::crash::create_private_dir(dir);

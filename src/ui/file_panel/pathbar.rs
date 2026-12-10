@@ -3,7 +3,7 @@
 use egui::{RichText, Sense};
 
 use super::ime::ime_apply_events;
-use super::{path_is_prefix, read_clip_path, write_clip_path};
+use super::{is_win_drive, path_is_prefix, read_clip_path, write_clip_path};
 use crate::theme::Palette;
 
 /// 路径栏跨帧状态。`cwd` 只读；跳转目标由 [`show`] 返回，调用方自己写入。
@@ -33,7 +33,7 @@ pub fn show(ui: &mut egui::Ui, c: &mut Crumbs<'_>) -> Option<String> {
         let rsel_prev = *c.rsel;
         let mut new_rsel: Option<Option<(usize, usize)>> = None;
         if let Some(buf) = c.edit.as_mut() {
-            ime_apply_events(ui, te_id, buf, c.ime);
+            let ime_active = ime_apply_events(ui, te_id, buf, c.ime);
             let out = egui::TextEdit::singleline(buf)
                 .id(te_id)
                 .desired_width(ui.available_width() - 4.0)
@@ -79,6 +79,7 @@ pub fn show(ui: &mut egui::Ui, c: &mut Crumbs<'_>) -> Option<String> {
                     if let Some(t) = read_clip_path(ui) {
                         go = Some(t);
                     }
+                    done = true;
                     ui.close();
                 }
             });
@@ -135,15 +136,17 @@ pub fn show(ui: &mut egui::Ui, c: &mut Crumbs<'_>) -> Option<String> {
                     }
                 }
             }
-            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+            if !ime_active
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
                 let t = buf.trim();
                 if !t.is_empty() {
                     go = Some(t.to_string());
                 }
                 done = true;
-            } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                done = true;
-            } else if menu.is_none() && (resp.lost_focus() || resp.clicked_elsewhere()) {
+            } else if ui.input(|i| i.key_pressed(egui::Key::Escape))
+                || (menu.is_none() && (resp.lost_focus() || resp.clicked_elsewhere()))
+            {
                 done = true;
             }
         }
@@ -185,24 +188,49 @@ pub fn show(ui: &mut egui::Ui, c: &mut Crumbs<'_>) -> Option<String> {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 3.0;
+                    let is_win = is_win_drive(&cwd_s);
+                    let win_sep = if is_win {
+                        if cwd_s.contains('/') && !cwd_s.contains('\\') {
+                            '/'
+                        } else {
+                            '\\'
+                        }
+                    } else {
+                        '/'
+                    };
+                    let root_target = if is_win {
+                        format!("{}{win_sep}", &cwd_s[..2])
+                    } else {
+                        "/".into()
+                    };
+                    let root_label = if is_win {
+                        format!("{} {}", icon::HOUSE, &cwd_s[..2])
+                    } else {
+                        icon::HOUSE.to_string()
+                    };
                     let root = ui.add(
-                        egui::Label::new(RichText::new(icon::HOUSE).color(Palette::ACCENT))
+                        egui::Label::new(RichText::new(root_label).color(Palette::ACCENT))
                             .sense(Sense::click()),
                     );
                     if root.double_clicked() {
                         enter_edit = true;
                     } else if root.clicked() {
-                        nav_click = Some("/".into());
+                        nav_click = Some(root_target.clone());
                     }
+                    let rest_cwd = if is_win { &cwd_s[2..] } else { &cwd_s };
                     // 根目录没有段可滚：回到最左边。
-                    if cwd_changed && cwd_s.split('/').all(str::is_empty) {
+                    if cwd_changed && rest_cwd.split(['/', '\\']).all(str::is_empty) {
                         root.scroll_to_me(Some(egui::Align::LEFT));
                     }
                     let mut combined = root;
-                    let mut acc = String::new();
-                    for seg in cwd_s.split('/').filter(|s| !s.is_empty()) {
+                    let mut acc = if is_win {
+                        cwd_s[..2].to_string()
+                    } else {
+                        String::new()
+                    };
+                    for seg in rest_cwd.split(['/', '\\']).filter(|s| !s.is_empty()) {
                         ui.label(RichText::new("›").color(Palette::TEXT_DIM));
-                        acc.push('/');
+                        acc.push(win_sep);
                         acc.push_str(seg);
                         let here = acc.clone();
                         let is_last = here == cwd_s;
@@ -227,14 +255,18 @@ pub fn show(ui: &mut egui::Ui, c: &mut Crumbs<'_>) -> Option<String> {
                     }
                     if let Some(trail) = trail_s.as_ref() {
                         if path_is_prefix(&cwd_s, trail) && trail != &cwd_s {
-                            let suffix = if cwd_s == "/" {
-                                trail.trim_start_matches('/')
+                            let suffix = if cwd_s == root_target {
+                                if is_win {
+                                    trail[2..].trim_start_matches(['/', '\\'])
+                                } else {
+                                    trail.trim_start_matches('/')
+                                }
                             } else {
-                                trail[cwd_s.len()..].trim_start_matches('/')
+                                trail[cwd_s.len()..].trim_start_matches(['/', '\\'])
                             };
-                            for seg in suffix.split('/').filter(|s| !s.is_empty()) {
+                            for seg in suffix.split(['/', '\\']).filter(|s| !s.is_empty()) {
                                 ui.label(RichText::new("›").color(ghost_col));
-                                acc.push('/');
+                                acc.push(win_sep);
                                 acc.push_str(seg);
                                 let here = acc.clone();
                                 let r =

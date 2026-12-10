@@ -23,7 +23,11 @@ pub(super) fn build_find_regex(
     regex_mode: bool,
 ) -> Option<regex::Regex> {
     let p = if regex_mode {
-        pat.to_string()
+        if word {
+            format!(r"\b(?:{pat})\b")
+        } else {
+            pat.to_string()
+        }
     } else {
         let esc = regex::escape(pat);
         if word {
@@ -40,6 +44,19 @@ pub(super) fn build_find_regex(
 }
 
 /// 按需重算全部匹配（字节范围）；缓存签名（查找词+选项+内容长度）不变则跳过。
+/// 混合行尾文件里的 `\r\n` 是一个完整行尾，选区与替换都不能把它拆开：
+/// 终点落在 `\r` 与 `\n` 之间就退到 `\r` 之前，起点落在之间就把 `\r` 带上。
+fn adjust_crlf_bounds(bytes: &[u8], mut a: usize, mut b: usize) -> Option<(usize, usize)> {
+    let splits = |p: usize| p > 0 && bytes[p - 1] == b'\r' && bytes.get(p) == Some(&b'\n');
+    if splits(b) {
+        b -= 1;
+    }
+    if splits(a) {
+        a -= 1;
+    }
+    (b > a).then_some((a, b))
+}
+
 pub(super) fn rebuild_matches(ed: &mut Editor) {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -61,18 +78,8 @@ pub(super) fn rebuild_matches(ed: &mut Editor) {
     }
     if let Some(re) = build_find_regex(&ed.find, ed.find_case, ed.find_word, ed.find_regex) {
         let bytes = ed.content.as_bytes();
-        // 混合行尾文件里的 `\r\n` 是一个行尾，选区 / 替换不能把它拆开：正则的 `.`、`\s` 会
-        // 吃进 `\r`。终点落在两者之间就退到 `\r` 之前，起点落在两者之间就把 `\r` 带上。
-        let splits = |p: usize| p > 0 && bytes[p - 1] == b'\r' && bytes.get(p) == Some(&b'\n');
         for m in re.find_iter(&ed.content).take(200_000) {
-            let (mut a, mut b) = (m.start(), m.end());
-            if splits(b) {
-                b -= 1;
-            }
-            if splits(a) {
-                a -= 1;
-            }
-            if b > a {
+            if let Some((a, b)) = adjust_crlf_bounds(bytes, m.start(), m.end()) {
                 ed.find_matches.push((a, b));
             }
         }
@@ -88,9 +95,11 @@ pub(super) fn nav_match(
         return None;
     }
     if forward {
+        // 跳转后光标停在当前匹配末尾 (vcaret = b)，因此紧邻的下一处匹配起点 a == caret；
+        // 用 `a >= caret`（而非 `a > caret`）避免在 "foofoo" 等紧邻匹配上跳过或原地死循环。
         matches
             .iter()
-            .find(|&&(a, _)| a > caret)
+            .find(|&&(a, _)| a >= caret)
             .copied()
             .or_else(|| matches.first().copied())
     } else {
@@ -121,9 +130,14 @@ fn push_replacement(ed: &Editor, caps: &regex::Captures, out: &mut String) {
 /// 的断言（`\B`、`^`、`\b`）在孤立子串上不成立，结果就是点了「替换」什么都没换。
 pub(super) fn replace_one_text(ed: &Editor, a: usize, b: usize) -> String {
     let mut out = String::new();
+    let bytes = ed.content.as_bytes();
     let caps = build_find_regex(&ed.find, ed.find_case, ed.find_word, ed.find_regex)
         .and_then(|re| re.captures_at(&ed.content, a))
-        .filter(|c| c.get(0).is_some_and(|m| m.start() == a && m.end() == b));
+        .filter(|c| {
+            c.get(0)
+                .and_then(|m| adjust_crlf_bounds(bytes, m.start(), m.end()))
+                == Some((a, b))
+        });
     match caps {
         Some(caps) => push_replacement(ed, &caps, &mut out),
         // 对不上（匹配列表已陈旧）：退回字面替换串，至少不 panic、不乱展开
@@ -146,15 +160,22 @@ pub(super) fn match_after_replace(matches: &[(usize, usize)], pos: usize) -> Opt
 /// 界面上显示几项，就只动那几项（`a*` 这类能空匹配的模式否则会把替换串塞满全文）。
 fn replace_all_content(ed: &Editor) -> Option<String> {
     let re = build_find_regex(&ed.find, ed.find_case, ed.find_word, ed.find_regex)?;
+    let bytes = ed.content.as_bytes();
     let mut out = String::with_capacity(ed.content.len());
     let mut last = 0;
     for caps in re.captures_iter(&ed.content) {
-        let Some(m) = caps.get(0).filter(|m| m.end() > m.start()) else {
+        let Some((a, b)) = caps
+            .get(0)
+            .and_then(|m| adjust_crlf_bounds(bytes, m.start(), m.end()))
+        else {
             continue;
         };
-        out.push_str(&ed.content[last..m.start()]);
+        if a < last {
+            continue;
+        }
+        out.push_str(&ed.content[last..a]);
         push_replacement(ed, &caps, &mut out);
-        last = m.end();
+        last = b;
     }
     out.push_str(&ed.content[last..]);
     Some(out)

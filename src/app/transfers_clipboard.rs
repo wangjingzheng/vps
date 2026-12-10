@@ -15,11 +15,13 @@ impl App {
         items: Vec<(String, bool)>,
         is_cut: bool,
     ) {
-        let (uid, host, port, label, src_local) = match self.sessions.get(idx) {
+        let (uid, user, host, port, jump, label, src_local) = match self.sessions.get(idx) {
             Some(s) => (
                 s.uid,
+                s.cfg.username.clone(),
                 s.cfg.host.clone(),
                 s.cfg.port,
+                s.cfg.jump.as_ref().map(|j| (j.host.clone(), j.port)),
                 s.title.clone(),
                 s.cfg.is_local(),
             ),
@@ -30,8 +32,10 @@ impl App {
             items,
             is_cut,
             src_uid: uid,
+            src_user: user,
             src_host: host,
             src_port: port,
+            src_jump: jump,
             src_label: label,
             src_local,
         });
@@ -53,9 +57,16 @@ impl App {
         let Some(dest) = self.sessions.get(idx) else {
             return;
         };
-        let cross = clip.src_host != dest.cfg.host || clip.src_port != dest.cfg.port;
         let src_local = clip.src_local;
         let dest_local = dest.cfg.is_local();
+        let clip_jump = clip.src_jump.as_ref().map(|(h, p)| (h.as_str(), *p));
+        let dest_jump = dest.cfg.jump.as_ref().map(|j| (j.host.as_str(), j.port));
+        let cross = src_local != dest_local
+            || (!src_local
+                && (clip.src_user != dest.cfg.username
+                    || clip.src_host != dest.cfg.host
+                    || clip.src_port != dest.cfg.port
+                    || clip_jump != dest_jump));
         let src_dir = clip
             .items
             .first()
@@ -91,30 +102,49 @@ impl App {
     /// 真正执行粘贴：同机服务器端 cp/mv；跨机建中转任务（下载→上传）。
     pub(in crate::app) fn execute_paste(&mut self, plan: PendingPaste) {
         let is_cut = plan.is_cut; // 提前取出：plan 在直传分支会被移动
-        if !plan.cross {
+        let dispatched = if !plan.cross {
             let srcs: Vec<String> = plan.items.iter().map(|(p, _)| p.clone()).collect();
             let policy = self.conflict_policy; // 先取出：下面要可变借用 self.sessions
             if let Some(di) = self.session_idx_by_uid(plan.dest_uid) {
                 let n = srcs.len();
                 let s = &mut self.sessions[di];
-                let _ = s.cmd_tx.send(UiCommand::CopyMove {
-                    srcs,
-                    dest_dir: plan.dest_dir.clone(),
-                    do_move: plan.is_cut,
-                    policy,
-                });
-                s.status = match (plan.is_cut, crate::i18n::current()) {
-                    (true, crate::i18n::Lang::Zh) => format!("移动 {n} 项 …"),
-                    (false, crate::i18n::Lang::Zh) => format!("复制 {n} 项 …"),
-                    (true, crate::i18n::Lang::En) => format!("Moving {n} …"),
-                    (false, crate::i18n::Lang::En) => format!("Copying {n} …"),
-                };
+                if !s.connected {
+                    let msg: String = crate::i18n::tr(
+                        "会话未连接，无法粘贴",
+                        "Session disconnected; cannot paste",
+                    )
+                    .into();
+                    s.status = msg.clone();
+                    self.toast = Some((msg, self.ctx.input(|i| i.time)));
+                    return;
+                }
+                if s.cmd_tx
+                    .send(UiCommand::CopyMove {
+                        srcs,
+                        dest_dir: plan.dest_dir.clone(),
+                        do_move: plan.is_cut,
+                        policy,
+                    })
+                    .is_ok()
+                {
+                    s.status = match (plan.is_cut, crate::i18n::current()) {
+                        (true, crate::i18n::Lang::Zh) => format!("移动 {n} 项 …"),
+                        (false, crate::i18n::Lang::Zh) => format!("复制 {n} 项 …"),
+                        (true, crate::i18n::Lang::En) => format!("Moving {n} …"),
+                        (false, crate::i18n::Lang::En) => format!("Copying {n} …"),
+                    };
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
             }
         } else if plan.src_local != plan.dest_local {
             // 本机↔远端：直接在远端 peer 上 Upload/Download（本机文件本就在宿主机上）。
-            self.execute_local_remote_paste(plan);
+            self.execute_local_remote_paste(plan)
         } else if plan.direct {
-            self.execute_direct(plan);
+            self.execute_direct(plan)
         } else {
             // 跨服务器中转：源会话与目标会话都须在线
             let Some(di) = self.session_idx_by_uid(plan.dest_uid) else {
@@ -128,12 +158,36 @@ impl App {
                 .into();
                 return;
             };
+            if !self.sessions[si].connected || !self.sessions[di].connected {
+                let msg: String = crate::i18n::tr(
+                    "源或目标会话未连接，无法跨服务器粘贴",
+                    "Source or destination session disconnected; cannot paste across servers",
+                )
+                .into();
+                self.sessions[di].status = msg.clone();
+                self.toast = Some((msg, self.ctx.input(|i| i.time)));
+                return;
+            }
+            let mut started_any = false;
             for (src_path, is_dir) in &plan.items {
-                let base = src_path
+                let Some(base) = src_path
                     .rsplit('/')
                     .find(|s| !s.is_empty())
-                    .unwrap_or("item")
-                    .to_string();
+                    .filter(|s| {
+                        *s != "."
+                            && *s != ".."
+                            && !s.contains('\0')
+                            && !(cfg!(windows) && (s.contains('\\') || s.contains(':')))
+                    })
+                    .map(|s| s.to_string())
+                else {
+                    self.sessions[di].status = crate::i18n::tr(
+                        "已跳过含非法路径字符的远端文件名",
+                        "Skipped remote filename with invalid path characters",
+                    )
+                    .into();
+                    continue;
+                };
                 self.xfer.relay_seq += 1;
                 // 中转临时目录：加入密码学随机段防 /tmp 可预测路径被 symlink 抢占；
                 // Unix 下目录权限收紧为 0700，避免同机其他用户读取中转内容
@@ -169,15 +223,32 @@ impl App {
                 let dlid = {
                     let s = &mut self.sessions[si];
                     let id = s.next_xfer;
+                    if s.cmd_tx
+                        .send(UiCommand::Download {
+                            id,
+                            remote: src_path.clone(),
+                            local: tmp.to_string_lossy().into_owned(),
+                            policy: ConflictPolicy::Overwrite,
+                        })
+                        .is_err()
+                    {
+                        super::super::App::cleanup_relay_tmp(&tmp, *is_dir);
+                        continue;
+                    }
                     s.next_xfer += 1;
-                    let _ = s.cmd_tx.send(UiCommand::Download {
+                    let mut tr = Transfer::new(
                         id,
-                        remote: src_path.clone(),
-                        local: tmp.to_string_lossy().into_owned(),
-                        policy: ConflictPolicy::Overwrite,
-                    });
+                        base.clone(),
+                        crate::proto::TransferDir::Download,
+                        0,
+                        Some(tmp.to_string_lossy().into_owned()),
+                        None,
+                    );
+                    tr.is_relay = true;
+                    s.transfers.push(tr);
                     id
                 };
+                started_any = true;
                 // 在目标会话预占一条「等待」上传占位行：源端下载期间 B 也有可见状态
                 let up_id = {
                     let s = &mut self.sessions[di];
@@ -192,6 +263,7 @@ impl App {
                         None,
                     );
                     t.queued = true;
+                    t.is_relay = true;
                     t.note =
                         crate::i18n::tr("等待源端下载…", "Waiting for source download…").into();
                     s.transfers.push(t);
@@ -209,40 +281,53 @@ impl App {
                     up_id,
                 });
             }
-            self.show_transfers = true;
-            self.xfer_just_opened = true;
-            let n = plan.items.len();
-            self.sessions[di].status = match (plan.is_cut, crate::i18n::current()) {
-                (true, crate::i18n::Lang::Zh) => format!("跨服务器移动 {n} 项（经本地中转）…"),
-                (false, crate::i18n::Lang::Zh) => format!("跨服务器复制 {n} 项（经本地中转）…"),
-                (true, crate::i18n::Lang::En) => {
-                    format!("Cross-server move {n} (via local relay) …")
-                }
-                (false, crate::i18n::Lang::En) => {
-                    format!("Cross-server copy {n} (via local relay) …")
-                }
-            };
-        }
-        // 剪切粘贴后清空剪贴板（复制保留，便于多次粘贴）
-        if is_cut {
+            if started_any {
+                self.show_transfers = true;
+                self.xfer_just_opened = true;
+                let n = plan.items.len();
+                self.sessions[di].status = match (plan.is_cut, crate::i18n::current()) {
+                    (true, crate::i18n::Lang::Zh) => format!("跨服务器移动 {n} 项（经本地中转）…"),
+                    (false, crate::i18n::Lang::Zh) => format!("跨服务器复制 {n} 项（经本地中转）…"),
+                    (true, crate::i18n::Lang::En) => {
+                        format!("Cross-server move {n} (via local relay) …")
+                    }
+                    (false, crate::i18n::Lang::En) => {
+                        format!("Cross-server copy {n} (via local relay) …")
+                    }
+                };
+            }
+            started_any
+        };
+        // 仅在传输真正下发后才清空剪切板（弹出主机密钥确认/转中转提醒或提前失败时不丢失剪贴板）
+        if is_cut && dispatched {
             self.xfer.file_clip = None;
         }
     }
 
-    /// 本机↔远端粘贴：一端是本机会话、另一端是远端会话时执行。本机文件就在 iShell 宿主机上，
-    /// 故**只在远端 peer 上**做一条普通 Upload / Download（本机侧只是提供/接收一个它本就能用
-    /// std/tokio fs 读写的路径），不涉及中转落盘或直连密钥。剪切在传输**成功后**才删源（安全）；
-    /// 远端→本机成功后刷新本机落地目录（远端上传方向则由 TransferDone.refresh_dir 自动刷新）。
-    fn execute_local_remote_paste(&mut self, plan: PendingPaste) {
+    /// 本机↔远端粘贴：一端是本机会话、另一端是远端会话时执行。返回是否至少下发了一条传输。
+    fn execute_local_remote_paste(&mut self, plan: PendingPaste) -> bool {
         let Some(di) = self.session_idx_by_uid(plan.dest_uid) else {
-            return;
+            return false;
         };
         let Some(si) = self.session_idx_by_uid(plan.src_uid) else {
             self.sessions[di].status =
                 crate::i18n::tr("源会话已关闭，无法粘贴", "Source session closed").into();
-            return;
+            return false;
         };
+        let peer_idx = if plan.src_local { di } else { si };
+        if !self.sessions[peer_idx].connected {
+            let msg: String = crate::i18n::tr(
+                "远端会话未连接，无法粘贴",
+                "Remote session disconnected; cannot paste",
+            )
+            .into();
+            self.sessions[di].status = msg.clone();
+            self.toast = Some((msg, self.ctx.input(|i| i.time)));
+            return false;
+        }
         let n = plan.items.len();
+        let policy = self.conflict_policy;
+        let mut started_any = false;
 
         if plan.src_local {
             // 本机 → 远端：在远端目标会话上传本机文件（远端 worker 直接读本机路径）。
@@ -253,30 +338,41 @@ impl App {
                     .find(|s| !s.is_empty())
                     .unwrap_or("upload")
                     .to_string();
-                let id = {
+                let Some(id) = ({
                     let s = &mut self.sessions[di];
                     let id = s.next_xfer;
-                    s.next_xfer += 1;
-                    s.transfers.push(Transfer::new(
-                        id,
-                        name,
-                        TransferDir::Upload,
-                        0,
-                        None,
-                        Some(XferSpec::Upload {
+                    if s.cmd_tx
+                        .send(UiCommand::Upload {
+                            id,
                             local: src_path.clone(),
                             remote_dir: plan.dest_dir.clone(),
-                        }),
-                    ));
-                    let _ = s.cmd_tx.send(UiCommand::Upload {
-                        id,
-                        local: src_path.clone(),
-                        remote_dir: plan.dest_dir.clone(),
-                        remote_name: None,
-                        policy: ConflictPolicy::Overwrite,
-                    });
-                    id
+                            remote_name: None,
+                            policy,
+                        })
+                        .is_ok()
+                    {
+                        s.next_xfer += 1;
+                        s.transfers.push(Transfer::new(
+                            id,
+                            name,
+                            TransferDir::Upload,
+                            0,
+                            None,
+                            Some(XferSpec::Upload {
+                                local: src_path.clone(),
+                                remote_dir: plan.dest_dir.clone(),
+                                remote_name: None,
+                                policy,
+                            }),
+                        ));
+                        Some(id)
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
                 };
+                started_any = true;
                 // 剪切：上传成功后删本机源（远端目录由 Upload 的 refresh_dir 自动刷新）。
                 if plan.is_cut {
                     self.xfer.local_xfers.push(LocalPeerXfer {
@@ -290,48 +386,73 @@ impl App {
                     });
                 }
             }
-            self.sessions[di].status = match (plan.is_cut, crate::i18n::current()) {
-                (true, crate::i18n::Lang::Zh) => format!("从本机移动 {n} 项到远端 …"),
-                (false, crate::i18n::Lang::Zh) => format!("从本机复制 {n} 项到远端 …"),
-                (true, crate::i18n::Lang::En) => format!("Moving {n} from local to remote …"),
-                (false, crate::i18n::Lang::En) => format!("Copying {n} from local to remote …"),
-            };
+            if started_any {
+                self.sessions[di].status = match (plan.is_cut, crate::i18n::current()) {
+                    (true, crate::i18n::Lang::Zh) => format!("从本机移动 {n} 项到远端 …"),
+                    (false, crate::i18n::Lang::Zh) => format!("从本机复制 {n} 项到远端 …"),
+                    (true, crate::i18n::Lang::En) => format!("Moving {n} from local to remote …"),
+                    (false, crate::i18n::Lang::En) => format!("Copying {n} from local to remote …"),
+                };
+            }
         } else {
             // 远端 → 本机：在远端源会话下载到本机目标目录；成功后刷新本机目录（+剪切删远端源）。
             let src_uid = self.sessions[si].uid;
             for (src_path, _is_dir) in &plan.items {
-                let base = src_path
+                let Some(base) = src_path
                     .rsplit('/')
                     .find(|s| !s.is_empty())
-                    .unwrap_or("download")
-                    .to_string();
+                    .filter(|s| {
+                        *s != "."
+                            && *s != ".."
+                            && !s.contains('\0')
+                            && !(cfg!(windows) && (s.contains('\\') || s.contains(':')))
+                    })
+                    .map(|s| s.to_string())
+                else {
+                    self.sessions[di].status = crate::i18n::tr(
+                        "已跳过含非法路径字符的远端文件名",
+                        "Skipped remote filename with invalid path characters",
+                    )
+                    .into();
+                    continue;
+                };
                 let local = std::path::Path::new(&plan.dest_dir)
                     .join(&base)
                     .to_string_lossy()
                     .into_owned();
-                let id = {
+                let Some(id) = ({
                     let s = &mut self.sessions[si];
                     let id = s.next_xfer;
-                    s.next_xfer += 1;
-                    s.transfers.push(Transfer::new(
-                        id,
-                        base,
-                        TransferDir::Download,
-                        0,
-                        Some(local.clone()),
-                        Some(XferSpec::Download {
+                    if s.cmd_tx
+                        .send(UiCommand::Download {
+                            id,
                             remote: src_path.clone(),
                             local: local.clone(),
-                        }),
-                    ));
-                    let _ = s.cmd_tx.send(UiCommand::Download {
-                        id,
-                        remote: src_path.clone(),
-                        local,
-                        policy: ConflictPolicy::Overwrite,
-                    });
-                    id
+                            policy,
+                        })
+                        .is_ok()
+                    {
+                        s.next_xfer += 1;
+                        s.transfers.push(Transfer::new(
+                            id,
+                            base,
+                            TransferDir::Download,
+                            0,
+                            Some(local.clone()),
+                            Some(XferSpec::Download {
+                                remote: src_path.clone(),
+                                local,
+                                policy,
+                            }),
+                        ));
+                        Some(id)
+                    } else {
+                        None
+                    }
+                }) else {
+                    continue;
                 };
+                started_any = true;
                 self.xfer.local_xfers.push(LocalPeerXfer {
                     xfer_uid: src_uid,
                     xfer_id: id,
@@ -342,14 +463,19 @@ impl App {
                     refresh_dir: plan.dest_dir.clone(),
                 });
             }
-            self.sessions[si].status = match (plan.is_cut, crate::i18n::current()) {
-                (true, crate::i18n::Lang::Zh) => format!("从远端移动 {n} 项到本机 …"),
-                (false, crate::i18n::Lang::Zh) => format!("从远端复制 {n} 项到本机 …"),
-                (true, crate::i18n::Lang::En) => format!("Moving {n} from remote to local …"),
-                (false, crate::i18n::Lang::En) => format!("Copying {n} from remote to local …"),
-            };
+            if started_any {
+                self.sessions[si].status = match (plan.is_cut, crate::i18n::current()) {
+                    (true, crate::i18n::Lang::Zh) => format!("从远端移动 {n} 项到本机 …"),
+                    (false, crate::i18n::Lang::Zh) => format!("从远端复制 {n} 项到本机 …"),
+                    (true, crate::i18n::Lang::En) => format!("Moving {n} from remote to local …"),
+                    (false, crate::i18n::Lang::En) => format!("Copying {n} from remote to local …"),
+                };
+            }
         }
-        self.show_transfers = true;
-        self.xfer_just_opened = true;
+        if started_any {
+            self.show_transfers = true;
+            self.xfer_just_opened = true;
+        }
+        started_any
     }
 }

@@ -24,6 +24,8 @@ pub(super) struct Transfer {
     pub(super) total: u64,
     /// None=进行中，Some(true/false)=完成/失败
     pub(super) ok: Option<bool>,
+    /// 是否因冲突策略 `ConflictPolicy::Skip` 被跳过（供剪切不删源与传输窗隐藏「删除本地文件」使用）
+    pub(super) skipped: bool,
     /// 下载到的本地路径（用于「打开所在文件夹」）
     pub(super) local: Option<String>,
     /// 完成/失败原因（点击状态可展开查看）
@@ -41,6 +43,8 @@ pub(super) struct Transfer {
     pub(super) queued: bool,
     /// 模式徽标（如「直传」）：显示在文件大小之后，标注传输方式；空串不显示
     pub(super) tag: String,
+    /// 是否为跨服务器中转的临时下载行（禁止在传输窗里「删除文件并移除」误删中转目录）
+    pub(super) is_relay: bool,
     /// 建立时刻。传输浮窗把同一服务器多个会话的列表合并展示，需要一个**跨会话可比**的
     /// 排序键——`id` 是每个会话各自的计数器，跨会话没有可比性；靠会话顺序更不行，
     /// `same_server_idxs` 把当前活动会话排在最前，那会让同一份传输在不同标签下顺序不同。
@@ -80,6 +84,7 @@ impl Transfer {
             done: 0,
             total,
             ok: None,
+            skipped: false,
             local,
             message: String::new(),
             show_err: false,
@@ -89,6 +94,7 @@ impl Transfer {
             note: String::new(),
             queued: false,
             tag: String::new(),
+            is_relay: false,
             started_at: std::time::Instant::now(),
         }
     }
@@ -143,8 +149,11 @@ pub(super) struct FileClip {
     /// true=剪切（粘贴时移动），false=复制
     pub(super) is_cut: bool,
     pub(super) src_uid: u64,
+    pub(super) src_user: String,
     pub(super) src_host: String,
     pub(super) src_port: u16,
+    /// 源会话跳板机 (host, port)：区分通过不同跳板机访问的同名内网目标（如 10.0.0.1:22）
+    pub(super) src_jump: Option<(String, u16)>,
     pub(super) src_label: String,
     /// 源会话是否为本机 PTY 会话（复制时记下，粘贴到远端时据此走「直接 Upload」而非中转）。
     pub(super) src_local: bool,
@@ -205,6 +214,8 @@ pub(super) struct DirectJob {
     pub(super) items: Vec<(String, bool)>,
     pub(super) src_label: String,
     pub(super) dest_label: String,
+    /// 发起直传时的冲突策略（纵深防御：Skip 下绝不删源）
+    pub(super) policy: crate::proto::ConflictPolicy,
     /// 用户主动取消（经取消按钮标记）：失败收尾时据此跳过「转中转」提醒，避免误弹
     pub(super) cancelled: bool,
 }
@@ -332,6 +343,8 @@ pub(super) enum DocKind {
         cache: Vec<(u32, egui::TextureHandle, egui::Vec2)>,
         /// 在途渲染请求的页码
         pending: std::collections::HashSet<u32>,
+        /// 渲染或解码失败的页码（防止失败后每帧无限重发 pdftoppm SSH 命令风暴）
+        failed: std::collections::HashSet<u32>,
         /// 上次滚动连续翻页时刻（冷却 0.3s，防滚轮惯性连环翻页）
         flip_at: f64,
         /// 全文查找：输入、开关、命中 (页码, 片段)、当前命中序号、在途标志、失败消息
@@ -649,6 +662,11 @@ impl EditorState {
             );
         }
         ctx.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(closed.text_id));
+        self.tab_drag = None;
+        if self.tabs.is_empty() || !self.tabs.iter().any(|t| t.editor.dirty()) {
+            self.close_confirm = false;
+        }
+        let _ = self.confirm_tab_index();
         self.trim_request = true;
         true
     }
@@ -660,6 +678,8 @@ impl EditorState {
         }
         self.active = 0;
         self.close_confirm = false;
+        self.close_tab_confirm = None;
+        self.tab_drag = None;
         self.trim_request = true;
     }
 
@@ -667,16 +687,29 @@ impl EditorState {
     /// 无 egui Context：跳过 TextEditState 细清，靠 `trim_request` 在下一帧收口。
     pub(super) fn drop_tabs_for_session(&mut self, uid: u64) {
         let before = self.tabs.len();
+        let active_id = self.tabs.get(self.active).map(|t| t.text_id);
         self.tabs.retain(|t| t.uid != uid);
         if self.tabs.len() == before {
             return;
         }
         if self.tabs.is_empty() {
             self.active = 0;
+            self.close_confirm = false;
+        } else if let Some(aid) = active_id {
+            self.active = self
+                .tabs
+                .iter()
+                .position(|t| t.text_id == aid)
+                .unwrap_or_else(|| self.active.min(self.tabs.len() - 1));
         } else if self.active >= self.tabs.len() {
             self.active = self.tabs.len() - 1;
         }
-        self.close_tab_confirm = None;
+        self.tab_drag = None;
+        // 仅当被确认的标签属于已关闭会话时才清掉，保留其他会话正在弹出的确认框
+        let _ = self.confirm_tab_index();
+        if !self.tabs.iter().any(|t| t.editor.dirty()) {
+            self.close_confirm = false;
+        }
         self.trim_request = true;
     }
 }

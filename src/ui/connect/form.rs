@@ -65,32 +65,65 @@ impl ConnectForm {
         let Some(cands) = self.import_candidates.take() else {
             return;
         };
+        // 与 save_current 一致：先在候选副本上合并，仅当 store::save 成功才提交到 self.saved
+        // 并同步刷新 prev_*（防止保存失败污染内存态，或重导入改 username 后再改名丢失未解密密文）。
+        let mut candidate = self.saved.clone();
+        let mut touched: Vec<usize> = Vec::new();
         let mut added = 0;
         let mut updated = 0;
         for (c, sel) in cands {
             if !sel {
                 continue;
             }
-            if let Some(slot) = self
-                .saved
-                .iter_mut()
-                .find(|s| s.name == c.name && s.host == c.host)
+            if let Some(i) = candidate
+                .iter()
+                .position(|s| s.name == c.name && s.host == c.host)
             {
-                *slot = c;
+                let slot = &mut candidate[i];
+                // 仅合并 SSH 配置字段：保留用户已保存的密码、私钥口令、分组/标签、转发选项及
+                // 未解密密文的保留标记（*_decrypt_failed / prev_*），防止重导入清空凭据。
+                slot.port = c.port;
+                slot.username = c.username;
+                if c.auth_kind == "key" && !c.key_path.is_empty() {
+                    slot.auth_kind = c.auth_kind;
+                    slot.key_path = c.key_path;
+                }
+                if c.use_jump {
+                    slot.use_jump = true;
+                    slot.jump_host = c.jump_host;
+                    slot.jump_port = c.jump_port;
+                    slot.jump_username = c.jump_username;
+                    if c.jump_auth_kind == "key" && !c.jump_key_path.is_empty() {
+                        slot.jump_auth_kind = c.jump_auth_kind;
+                        slot.jump_key_path = c.jump_key_path;
+                    }
+                }
+                touched.push(i);
                 updated += 1;
             } else {
-                self.saved.push(c);
+                candidate.push(c);
+                touched.push(candidate.len() - 1);
                 added += 1;
             }
         }
-        match store::save(&self.saved) {
+        match store::save(&candidate) {
             Ok(()) => {
+                for i in touched {
+                    candidate[i].prev_name = candidate[i].name.clone();
+                    candidate[i].prev_host = candidate[i].host.clone();
+                    candidate[i].prev_username = candidate[i].username.clone();
+                }
+                self.saved = candidate;
+                self.error = None;
                 self.notice = Some(match crate::i18n::current() {
                     crate::i18n::Lang::Zh => format!("已导入：新增 {added}，更新 {updated}"),
                     crate::i18n::Lang::En => format!("Imported: {added} new, {updated} updated"),
                 });
             }
-            Err(e) => self.error = Some(e),
+            Err(e) => {
+                self.notice = None;
+                self.error = Some(e);
+            }
         }
     }
 
@@ -233,24 +266,32 @@ impl ConnectForm {
                 .map(|p| p.prev_username.clone())
                 .unwrap_or_default(),
         };
-        let slot = match &self.editing {
-            Some((on, oh)) => self
-                .saved
-                .iter_mut()
-                .find(|c| &c.name == on && &c.host == oh),
-            None => self
-                .saved
-                .iter_mut()
-                .find(|c| c.name == name && c.host == entry.host),
+        // 先在候选副本上应用修改并写盘，保存成功后再提交内存态并刷新 prev_*：
+        // 1) 写盘失败时不会把未保存的修改留在 self.saved；
+        // 2) 连续两次改名保存时，prev_* 指向最新落盘的 (name, host, username)，不会丢失未解密密文。
+        let mut candidate = self.saved.clone();
+        let target_idx = match &self.editing {
+            Some((on, oh)) => candidate.iter().position(|c| &c.name == on && &c.host == oh),
+            None => candidate
+                .iter()
+                .position(|c| c.name == name && c.host == entry.host),
         };
-        if let Some(slot) = slot {
-            *slot = entry.clone();
+        let slot_idx = if let Some(i) = target_idx {
+            candidate[i] = entry.clone();
+            i
         } else {
-            self.saved.push(entry.clone());
-        }
-        self.editing = Some((entry.name, entry.host));
-        match store::save(&self.saved) {
-            Ok(()) => self.error = None,
+            candidate.push(entry.clone());
+            candidate.len() - 1
+        };
+        match store::save(&candidate) {
+            Ok(()) => {
+                candidate[slot_idx].prev_name = entry.name.clone();
+                candidate[slot_idx].prev_host = entry.host.clone();
+                candidate[slot_idx].prev_username = entry.username.clone();
+                self.saved = candidate;
+                self.editing = Some((entry.name, entry.host));
+                self.error = None;
+            }
             Err(e) => self.error = Some(e),
         }
     }
@@ -268,7 +309,9 @@ impl ConnectForm {
             .port
             .trim()
             .parse()
-            .map_err(|_| crate::i18n::tr("端口非法", "Invalid port").to_string())?;
+            .ok()
+            .filter(|&p| p != 0)
+            .ok_or_else(|| crate::i18n::tr("端口非法", "Invalid port").to_string())?;
         if self.username.trim().is_empty() {
             return Err(crate::i18n::tr("请填写用户名", "Enter user").into());
         }
@@ -312,10 +355,13 @@ impl ConnectForm {
             if self.j_host.trim().is_empty() {
                 return Err(crate::i18n::tr("请填写跳板主机地址", "Enter jump host").into());
             }
-            let jport: u16 =
-                self.j_port.trim().parse().map_err(|_| {
-                    crate::i18n::tr("跳板端口非法", "Invalid jump port").to_string()
-                })?;
+            let jport: u16 = self
+                .j_port
+                .trim()
+                .parse()
+                .ok()
+                .filter(|&p| p != 0)
+                .ok_or_else(|| crate::i18n::tr("跳板端口非法", "Invalid jump port").to_string())?;
             if self.j_username.trim().is_empty() {
                 return Err(crate::i18n::tr("请填写跳板用户名", "Enter jump user").into());
             }

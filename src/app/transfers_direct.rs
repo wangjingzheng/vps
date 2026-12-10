@@ -5,19 +5,19 @@ use egui::RichText;
 use crate::proto::UiCommand;
 use crate::theme::Palette;
 
-use super::super::util::host_in_known_hosts;
+use super::super::util::{host_in_known_hosts, known_host_lines_for};
 use super::super::widgets::{dialog_body, dialog_button};
 use super::super::{App, DirectFallback, DirectJob, PendingPaste, Session, Transfer};
 
 impl App {
     /// 执行跨服务器「直传」：据目标会话配置构造 DirectSpec，交源会话 worker 在源主机上
     /// 直接 rsync/scp 推到目标主机。仅目标为「无口令密钥」认证时可用；否则立即弹「转中转」。
-    /// `hostkey_confirmed`：目标不在本机 known_hosts 时须先经 UI 确认 TOFU。
-    pub(in crate::app) fn execute_direct(&mut self, plan: PendingPaste) {
-        self.execute_direct_inner(plan, false);
+    /// 返回 `true` 表示直传已实际下发（调用方可据此清空剪切板）。
+    pub(in crate::app) fn execute_direct(&mut self, plan: PendingPaste) -> bool {
+        self.execute_direct_inner(plan, false)
     }
 
-    fn execute_direct_inner(&mut self, plan: PendingPaste, hostkey_confirmed: bool) {
+    fn execute_direct_inner(&mut self, plan: PendingPaste, hostkey_confirmed: bool) -> bool {
         let Some(si) = self.session_idx_by_uid(plan.src_uid) else {
             if let Some(di) = self.session_idx_by_uid(plan.dest_uid) {
                 self.sessions[di].status = crate::i18n::tr(
@@ -26,11 +26,49 @@ impl App {
                 )
                 .into();
             }
-            return;
+            return false;
         };
         let Some(di) = self.session_idx_by_uid(plan.dest_uid) else {
-            return;
+            return false;
         };
+        if !self.sessions[si].connected || !self.sessions[di].connected {
+            let msg: String = crate::i18n::tr(
+                "源或目标会话未连接，无法发起直传",
+                "Source or destination session is disconnected; cannot direct-transfer",
+            )
+            .into();
+            self.sessions[di].status = msg.clone();
+            self.toast = Some((msg, self.ctx.input(|i| i.time)));
+            return false;
+        }
+        if matches!(self.conflict_policy, crate::proto::ConflictPolicy::Rename) {
+            self.xfer.pending_direct_fallback.push(DirectFallback {
+                plan: PendingPaste {
+                    direct: false,
+                    ..plan
+                },
+                reason: crate::i18n::tr(
+                    "当前冲突策略为「重命名」，直传无法自动改名保留目标，需改用中转。",
+                    "Conflict policy is Rename; direct transfer cannot auto-rename targets, use relay instead.",
+                )
+                .into(),
+            });
+            return false;
+        }
+        if plan.is_cut && matches!(self.conflict_policy, crate::proto::ConflictPolicy::Skip) {
+            self.xfer.pending_direct_fallback.push(DirectFallback {
+                plan: PendingPaste {
+                    direct: false,
+                    ..plan
+                },
+                reason: crate::i18n::tr(
+                    "当前为剪切且冲突策略为「跳过」，直传无法逐项区分被跳过文件，需改用中转以防误删源端。",
+                    "Conflict policy is Skip on a Cut; direct transfer cannot tell which files were skipped — use relay to avoid deleting uncopied sources.",
+                )
+                .into(),
+            });
+            return false;
+        }
         // 目标主机连接参数
         let dest_cfg = self.sessions[di].cfg.clone();
         // 仅支持「无口令密钥」认证的目标：取私钥本地路径
@@ -49,14 +87,19 @@ impl App {
                         "Target session is not passphrase-less key auth; direct transfer unavailable.",
                     ).into(),
                 });
-                return;
+                return false;
             }
         };
         let dest_host_known = host_in_known_hosts(&dest_cfg.host, dest_cfg.port);
         if !dest_host_known && !hostkey_confirmed {
             self.xfer.pending_direct_hostkey = Some(plan);
-            return;
+            return false;
         }
+        let dest_known_hosts = if dest_host_known {
+            known_host_lines_for(&dest_cfg.host, dest_cfg.port)
+        } else {
+            Vec::new()
+        };
         let n = plan.items.len();
         let first = plan
             .items
@@ -74,11 +117,41 @@ impl App {
             first
         };
         let tag = crate::i18n::tr("直传", "Direct").to_string();
-        // 源会话（A）：真实数据通路所在行。total 由 worker 的 du 估算后回填（字节计）
         let id = {
             let s = &mut self.sessions[si];
             let id = s.next_xfer;
             s.next_xfer += 1;
+            id
+        };
+        let spec = crate::proto::DirectSpec {
+            id,
+            srcs: plan.items.iter().map(|(p, _)| p.clone()).collect(),
+            dest_user: dest_cfg.username.clone(),
+            dest_host: dest_cfg.host.clone(),
+            dest_port: dest_cfg.port,
+            dest_dir: plan.dest_dir.clone(),
+            key_path,
+            label: label.clone(),
+            dest_host_known,
+            dest_known_hosts,
+            policy: self.conflict_policy,
+        };
+        if self.sessions[si]
+            .cmd_tx
+            .send(UiCommand::DirectTransfer(Box::new(spec)))
+            .is_err()
+        {
+            let msg: String = crate::i18n::tr(
+                "源会话后台通道已断开，无法发起直传",
+                "Source session channel closed; cannot direct-transfer",
+            )
+            .into();
+            self.sessions[di].status = msg.clone();
+            self.toast = Some((msg, self.ctx.input(|i| i.time)));
+            return false;
+        }
+        // 源会话（A）：真实数据通路所在行。total 由 worker 的 du 估算后回填（字节计）
+        {
             let mut t = Transfer::new(
                 id,
                 label.clone(),
@@ -88,9 +161,8 @@ impl App {
                 None,
             );
             t.tag = tag.clone();
-            s.transfers.push(t);
-            id
-        };
+            self.sessions[si].transfers.push(t);
+        }
         // 目标会话（B）：镜像进度行（直传不经 B，App 据源端进度同步显示），方向取「接收=下载」绿色
         let mir_id = {
             let s = &mut self.sessions[di];
@@ -108,20 +180,6 @@ impl App {
             s.transfers.push(t);
             mid
         };
-        let spec = crate::proto::DirectSpec {
-            id,
-            srcs: plan.items.iter().map(|(p, _)| p.clone()).collect(),
-            dest_user: dest_cfg.username.clone(),
-            dest_host: dest_cfg.host.clone(),
-            dest_port: dest_cfg.port,
-            dest_dir: plan.dest_dir.clone(),
-            key_path,
-            label: label.clone(),
-            dest_host_known,
-        };
-        let _ = self.sessions[si]
-            .cmd_tx
-            .send(UiCommand::DirectTransfer(Box::new(spec)));
         self.xfer.direct_jobs.push(DirectJob {
             id,
             mir_id,
@@ -133,6 +191,7 @@ impl App {
             items: plan.items.clone(),
             src_label: plan.src_label.clone(),
             dest_label: plan.dest_label.clone(),
+            policy: self.conflict_policy,
             cancelled: false,
         });
         self.show_transfers = true;
@@ -150,6 +209,7 @@ impl App {
                 format!("Direct transfer of {n} item(s) into this folder…")
             }
         };
+        true
     }
 
     /// 收尾直传在目标端（B）的镜像进度行：标记完成/失败；完成时进度拉满。
@@ -209,8 +269,8 @@ impl App {
                         true,
                         crate::i18n::tr("直传完成", "Direct transfer done"),
                     );
-                    // 剪切：直传成功后删源
-                    if job.is_cut {
+                    // 剪切：直传成功后删源（纵深防御：Skip 策略下绝不删源）
+                    if job.is_cut && !matches!(job.policy, crate::proto::ConflictPolicy::Skip) {
                         if let Some(sidx) = self.session_idx_by_uid(job.src_uid) {
                             let paths: Vec<String> =
                                 job.items.iter().map(|(p, _)| p.clone()).collect();
@@ -242,11 +302,14 @@ impl App {
                             crate::i18n::tr("直传失败", "Direct failed")
                         },
                     );
-                    // 真失败：入队「转中转」提醒，确认后走中转链路（队列避免多任务同帧互相覆盖）
-                    if !cancelled
-                        && self.session_idx_by_uid(job.src_uid).is_some()
-                        && self.session_idx_by_uid(job.dest_uid).is_some()
-                    {
+                    // 真失败：仅当源与目标会话均在线时才入队「转中转」提醒（断线触发的失败不弹无效中转）
+                    let src_ok = self
+                        .session_idx_by_uid(job.src_uid)
+                        .is_some_and(|si| self.sessions[si].connected);
+                    let dest_ok = self
+                        .session_idx_by_uid(job.dest_uid)
+                        .is_some_and(|di| self.sessions[di].connected);
+                    if !cancelled && src_ok && dest_ok {
                         self.xfer.pending_direct_fallback.push(DirectFallback {
                             plan: PendingPaste {
                                 items: job.items,
@@ -315,7 +378,10 @@ impl App {
         });
         if go {
             if let Some(plan) = self.xfer.pending_direct_hostkey.take() {
-                self.execute_direct_inner(plan, true);
+                let is_cut = plan.is_cut;
+                if self.execute_direct_inner(plan, true) && is_cut {
+                    self.xfer.file_clip = None;
+                }
             }
         } else if cancel {
             self.xfer.pending_direct_hostkey = None;

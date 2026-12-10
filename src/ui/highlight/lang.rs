@@ -16,6 +16,8 @@ pub(super) struct Lang {
     pub(super) char_lit: bool,
     /// 有正则字面量 `/…/flags`（JS / TS）：要整体成段，里面的引号、括号不是代码
     pub(super) regex_lit: bool,
+    /// 反引号字符串是 raw 字面量（Go）：内部的 `\` 不作转义
+    pub(super) raw_backtick: bool,
 }
 
 /// 语言规格缺省值：各分支用 `..BASE` 只填差异字段。
@@ -29,6 +31,7 @@ const BASE: Lang = Lang {
     deco: false,
     char_lit: false,
     regex_lit: false,
+    raw_backtick: false,
 };
 
 /// Python / TOML 共用的三引号定界符。
@@ -101,6 +104,7 @@ pub(super) fn lang_for(ext: &str) -> Lang {
             block: Some(("/*", "*/")),
             strings: cl,
             keywords: KW_GO,
+            raw_backtick: true,
             ..BASE
         },
         "java" | "kt" | "kts" | "swift" | "scala" => Lang {

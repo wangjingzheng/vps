@@ -1,12 +1,12 @@
 //! 跨主机直传（源机 rsync/scp）。
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use russh::client::Handle;
 use russh::ChannelMsg;
 
-use crate::proto::WorkerEvent;
+use crate::proto::{ConflictPolicy, WorkerEvent};
 
 use super::super::auth::{exec_capture, exec_status, ClientHandler};
 use super::super::sftp::{remote_parent, sftp_overwrite};
@@ -14,21 +14,114 @@ use super::super::{sh_quote, UiSink};
 use super::rand_hex;
 use super::util::join_quoted;
 
+/// 单条 SSH 会话私有的临时私钥清理跟踪器：仅跟踪属于**当前会话**的临时私钥目录，
+/// 避免一个会话的直传让其它无关会话在关闭时白等；归零时通过 `Notify` 立即唤醒 teardown。
+#[derive(Clone, Default)]
+pub(in crate::ssh) struct KeyCleanupTracker {
+    inner: Arc<(AtomicUsize, tokio::sync::Notify)>,
+}
+
+impl KeyCleanupTracker {
+    pub(in crate::ssh) fn new() -> Self {
+        Self::default()
+    }
+
+    fn acquire(&self) -> CleanupCountGuard {
+        self.inner.0.fetch_add(1, Ordering::Release);
+        CleanupCountGuard {
+            inner: self.inner.clone(),
+        }
+    }
+
+    pub(in crate::ssh) async fn wait_zero(&self, max: std::time::Duration) {
+        if self.inner.0.load(Ordering::Acquire) == 0 {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + max;
+        loop {
+            let notified = self.inner.1.notified();
+            if self.inner.0.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+fn key_cleanup_cmd(dir: &str) -> String {
+    let d = sh_quote(dir);
+    format!(
+        "sh -c {}",
+        sh_quote(&format!(
+            "shred -uf {d}/key 2>/dev/null; rm -rf {d}"
+        ))
+    )
+}
+
+async fn run_key_cleanup(handle: &Handle<ClientHandler>, dir: &str) {
+    let cmd = key_cleanup_cmd(dir);
+    for attempt in 0..2 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
+        if matches!(
+            tokio::time::timeout(std::time::Duration::from_secs(3), exec_status(handle, &cmd)).await,
+            Ok(Ok((0, _)))
+        ) {
+            return;
+        }
+    }
+}
+
+struct CleanupCountGuard {
+    inner: Arc<(AtomicUsize, tokio::sync::Notify)>,
+}
+
+impl Drop for CleanupCountGuard {
+    fn drop(&mut self) {
+        if self.inner.0.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.inner.1.notify_waiters();
+        }
+    }
+}
+
 struct TmpKeyGuard {
     handle: Arc<Handle<ClientHandler>>,
     dir: String,
+    /// 从临时私钥目录创建那一刻即持有计数槽位，直到 `cleanup().await` 或 `Drop` 派生的
+    /// 后台 `shred/rm` 真正结束才释放——彻底关闭 teardown 与清理之间的竞态窗口。
+    slot: Option<CleanupCountGuard>,
+}
+
+impl TmpKeyGuard {
+    fn new(handle: Arc<Handle<ClientHandler>>, dir: String, tracker: &KeyCleanupTracker) -> Self {
+        Self {
+            handle,
+            dir,
+            slot: Some(tracker.acquire()),
+        }
+    }
+
+    async fn cleanup(&mut self) {
+        let Some(_slot) = self.slot.take() else {
+            return;
+        };
+        run_key_cleanup(&self.handle, &self.dir).await;
+    }
 }
 
 impl Drop for TmpKeyGuard {
     fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
         let handle = self.handle.clone();
-        let d = sh_quote(&self.dir);
+        let dir = self.dir.clone();
         tokio::spawn(async move {
-            let _ = exec_status(
-                &handle,
-                &format!("shred -uf {d}/key 2>/dev/null; rm -rf {d}"),
-            )
-            .await;
+            let _slot = slot;
+            run_key_cleanup(&handle, &dir).await;
         });
     }
 }
@@ -42,6 +135,7 @@ pub(super) async fn direct_transfer(
     spec: crate::proto::DirectSpec,
     sink: &UiSink,
     cancel: Arc<AtomicBool>,
+    key_tracker: KeyCleanupTracker,
 ) {
     let id = spec.id;
     // 先用 du 估算源端总字节，让进度条与文件大小都按真实字节显示
@@ -53,7 +147,7 @@ pub(super) async fn direct_transfer(
         dir: crate::proto::TransferDir::Upload,
         local: None,
     });
-    let res = direct_transfer_inner(&handle, &sftp, &spec, sink, &cancel).await;
+    let res = direct_transfer_inner(&handle, &sftp, &spec, sink, &cancel, &key_tracker).await;
     match res {
         Ok(()) => {
             // 收尾把进度拉满（du 估算与实传可能有微小出入）
@@ -63,6 +157,7 @@ pub(super) async fn direct_transfer(
             sink.send(WorkerEvent::TransferDone {
                 id,
                 ok: true,
+                skipped: false,
                 message: crate::i18n::tr("直传完成", "Direct transfer done").into(),
                 refresh_dir: None,
             });
@@ -70,6 +165,7 @@ pub(super) async fn direct_transfer(
         Err(e) => sink.send(WorkerEvent::TransferDone {
             id,
             ok: false,
+            skipped: false,
             message: format!("{e}"),
             refresh_dir: None,
         }),
@@ -95,6 +191,7 @@ pub(super) async fn direct_transfer_inner(
     spec: &crate::proto::DirectSpec,
     sink: &UiSink,
     cancel: &Arc<AtomicBool>,
+    key_tracker: &KeyCleanupTracker,
 ) -> anyhow::Result<()> {
     // 1) 读取本地 B 私钥（本进程可直接访问本地文件）
     let key_bytes = std::fs::read(&spec.key_path).map_err(|e| {
@@ -121,92 +218,152 @@ pub(super) async fn direct_transfer_inner(
             }
         );
     }
-    let _key_guard = TmpKeyGuard {
-        handle: handle.clone(),
-        dir: tmp_dir.clone(),
-    };
-    let tmp_key = format!("{tmp_dir}/key");
-    sftp_overwrite(sftp, &tmp_key, &key_bytes)
-        .await
-        .map_err(|e| {
-            anyhow::anyhow!(
+    let mut key_guard = TmpKeyGuard::new(handle.clone(), tmp_dir.clone(), key_tracker);
+    let run_res: anyhow::Result<()> = async {
+        let tmp_key = format!("{tmp_dir}/key");
+        sftp_overwrite(sftp, &tmp_key, &key_bytes)
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "{}",
+                    match crate::i18n::current() {
+                        crate::i18n::Lang::Zh => format!("投放临时密钥失败：{e}"),
+                        crate::i18n::Lang::En => format!("Place temp key failed: {e}"),
+                    }
+                )
+            })?;
+        let _ = exec_status(handle, &format!("chmod 600 {}", sh_quote(&tmp_key))).await; // 纵深防御（目录已 700）
+
+        // 3) 拼接源路径与目标（IPv6 字面量在 user@[host]:path 语法里必须加方括号）
+        let srcs = join_quoted(&spec.srcs);
+        let dest_host_fmt = if spec.dest_host.contains(':') && !spec.dest_host.starts_with('[') {
+            format!("[{}]", spec.dest_host)
+        } else {
+            spec.dest_host.clone()
+        };
+        // 目标强制以 "/" 结尾，令 rsync/scp 把源放「入目录」而非改名
+        let dest = sh_quote(&format!(
+            "{}@{}:{}/",
+            spec.dest_user, dest_host_fmt, spec.dest_dir
+        ));
+        // 主机密钥策略：本机已信任且导出了目标公钥行 → 投放临时 known_hosts + StrictHostKeyChecking=yes
+        // （真正在源主机上校验本机已信任的指纹，而非查源主机自己的 known_hosts）；否则使用用户确认过的 accept-new。
+        let mut kh_opt = String::new();
+        let hk = if !spec.dest_known_hosts.is_empty() {
+            let tmp_kh = format!("{tmp_dir}/known_hosts");
+            let mut body = spec.dest_known_hosts.join("\n");
+            body.push('\n');
+            sftp_overwrite(sftp, &tmp_kh, body.as_bytes())
+                .await
+                .map_err(|e| anyhow::anyhow!("投放临时 known_hosts 失败：{e}"))?;
+            let _ = exec_status(handle, &format!("chmod 600 {}", sh_quote(&tmp_kh))).await;
+            kh_opt = format!(" -o UserKnownHostsFile={}", sh_quote(&tmp_kh));
+            "yes"
+        } else if spec.dest_host_known {
+            // 极端兜底：标记为 known 但未能导出公钥行时仍保持严格校验
+            "yes"
+        } else {
+            "accept-new"
+        };
+        let ssh_opt = format!(
+            "ssh -p {} -i {}{} -o StrictHostKeyChecking={} -o BatchMode=yes -o ConnectTimeout=15",
+            spec.dest_port,
+            sh_quote(&tmp_key),
+            kh_opt,
+            hk
+        );
+
+        // 冲突策略 Rename 无法仅靠 rsync/scp 原子实现，直接报错由上层转中转（中转完整支持 Rename）。
+        if matches!(spec.policy, ConflictPolicy::Rename) {
+            anyhow::bail!(
+                "{}",
+                crate::i18n::tr(
+                    "冲突策略为「重命名」时直传不支持，请改用中转",
+                    "Direct transfer does not support Rename conflict policy; use relay instead"
+                )
+            );
+        }
+
+        // 4) 优先 rsync（-s/--protect-args 阻止远端 shell 二次解析目标路径中的空格与元字符）；
+        // 缺失则回退 scp；scp 不支持 Skip 策略，且目标路径含 shell 元字符时直接拒绝。
+        let has_rsync = matches!(
+            exec_status(handle, "sh -c 'command -v rsync >/dev/null 2>&1'").await,
+            Ok((0, _))
+        );
+        let cmd = if has_rsync {
+            let extra = if matches!(spec.policy, ConflictPolicy::Skip) {
+                " --ignore-existing"
+            } else {
+                ""
+            };
+            format!(
+                "rsync -a -s{extra} --info=progress2 -e {} -- {}{}",
+                sh_quote(&ssh_opt),
+                srcs,
+                dest
+            )
+        } else {
+            if matches!(spec.policy, ConflictPolicy::Skip) {
+                anyhow::bail!(
+                    "{}",
+                    crate::i18n::tr(
+                        "源主机缺少 rsync，scp 无法保证「跳过已存在」策略，请改用中转",
+                        "Source lacks rsync; scp cannot honor Skip policy, use relay instead"
+                    )
+                );
+            }
+            if spec
+                .dest_dir
+                .chars()
+                .any(|c| !(c.is_alphanumeric() || "/._-+@~".contains(c)))
+            {
+                anyhow::bail!(
+                    "{}",
+                    crate::i18n::tr(
+                        "源主机缺少 rsync 且目标路径含特殊字符，已中止 scp 直连以防命令注入",
+                        "Source lacks rsync and destination path contains special characters; aborted direct scp"
+                    )
+                );
+            }
+            // scp 用大写 -P 指定端口；其余 ssh 选项同样适用
+            format!(
+                "scp -P {} -i {}{} -o StrictHostKeyChecking={} -o BatchMode=yes -o ConnectTimeout=15 -r -- {}{}",
+                spec.dest_port, sh_quote(&tmp_key), kh_opt, hk, srcs, dest
+            )
+        };
+
+        let sh_cmd = format!("sh -c {}", sh_quote(&cmd));
+        let (code, err) = exec_direct_progress(handle, &sh_cmd, spec.id, sink, cancel, None).await?;
+        if code != 0 {
+            let reason = err.trim();
+            anyhow::bail!(
                 "{}",
                 match crate::i18n::current() {
-                    crate::i18n::Lang::Zh => format!("投放临时密钥失败：{e}"),
-                    crate::i18n::Lang::En => format!("Place temp key failed: {e}"),
+                    crate::i18n::Lang::Zh => format!(
+                        "直传失败（码 {code}）：{}",
+                        if reason.is_empty() {
+                            "源主机无法连到目标主机"
+                        } else {
+                            reason
+                        }
+                    ),
+                    crate::i18n::Lang::En => format!(
+                        "Direct transfer failed (code {code}): {}",
+                        if reason.is_empty() {
+                            "source host cannot reach target"
+                        } else {
+                            reason
+                        }
+                    ),
                 }
-            )
-        })?;
-    let _ = exec_status(handle, &format!("chmod 600 {}", sh_quote(&tmp_key))).await; // 纵深防御（目录已 700）
-
-    // 3) 拼接源路径与目标
-    let srcs = join_quoted(&spec.srcs);
-    // 目标强制以 "/" 结尾，令 rsync/scp 把源放「入目录」而非改名
-    let dest = sh_quote(&format!(
-        "{}@{}:{}/",
-        spec.dest_user, spec.dest_host, spec.dest_dir
-    ));
-    // 主机密钥策略：本机已信任目标 → yes（拒绝未知/变更）；用户确认过的首次 → accept-new。
-    // 绝不使用 StrictHostKeyChecking=no。
-    let hk = if spec.dest_host_known {
-        "yes"
-    } else {
-        "accept-new"
-    };
-    let ssh_opt = format!(
-        "ssh -p {} -i {} -o StrictHostKeyChecking={} -o BatchMode=yes -o ConnectTimeout=15",
-        spec.dest_port,
-        sh_quote(&tmp_key),
-        hk
-    );
-
-    // 4) 优先 rsync（可解析进度、可续传）；缺失则回退 scp（仅 spinner）
-    let has_rsync = matches!(
-        exec_status(handle, "command -v rsync >/dev/null 2>&1").await,
-        Ok((0, _))
-    );
-    let cmd = if has_rsync {
-        format!(
-            "rsync -a --info=progress2 -e {} -- {}{}",
-            sh_quote(&ssh_opt),
-            srcs,
-            dest
-        )
-    } else {
-        // scp 用大写 -P 指定端口；其余 ssh 选项同样适用
-        format!(
-            "scp -P {} -i {} -o StrictHostKeyChecking={} -o BatchMode=yes -o ConnectTimeout=15 -r -- {}{}",
-            spec.dest_port, sh_quote(&tmp_key), hk, srcs, dest
-        )
-    };
-
-    // 临时私钥的清理交由 _key_guard 在作用域结束（含取消时的 future drop）异步完成
-    let (code, err) = exec_direct_progress(handle, &cmd, spec.id, sink, cancel, None).await?;
-    if code != 0 {
-        let reason = err.trim();
-        anyhow::bail!(
-            "{}",
-            match crate::i18n::current() {
-                crate::i18n::Lang::Zh => format!(
-                    "直传失败（码 {code}）：{}",
-                    if reason.is_empty() {
-                        "源主机无法连到目标主机"
-                    } else {
-                        reason
-                    }
-                ),
-                crate::i18n::Lang::En => format!(
-                    "Direct transfer failed (code {code}): {}",
-                    if reason.is_empty() {
-                        "source host cannot reach target"
-                    } else {
-                        reason
-                    }
-                ),
-            }
-        );
+            );
+        }
+        Ok(())
     }
-    Ok(())
+    .await;
+    // 正常与错误退出均显式 await 清理临时私钥（Drop 仅作被取消 drop future 时的兜底）
+    key_guard.cleanup().await;
+    run_res
 }
 
 /// 执行直传命令并解析 rsync `--info=progress2` 的「已传字节」（首列），按字节上报进度。
@@ -231,10 +388,24 @@ pub(super) async fn exec_direct_progress(
     let mut code = -1i32;
     let mut err = Vec::new();
     let mut tail = String::new();
-    while let Some(msg) = channel.wait().await {
+    let mut cancel_tick = tokio::time::interval(std::time::Duration::from_millis(250));
+    cancel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
+        let msg = tokio::select! {
+            m = channel.wait() => match m {
+                Some(m) => m,
+                None => break,
+            },
+            _ = cancel_tick.tick() => {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                continue;
+            }
+        };
         match msg {
             ChannelMsg::Data { data } => {
                 // rsync 进度写在 stdout，用 \r 原地刷新；累积当前行并提取首列「已传字节」
@@ -247,7 +418,14 @@ pub(super) async fn exec_direct_progress(
                     tail = tail[p + 1..].to_string();
                 }
             }
-            ChannelMsg::ExtendedData { data, ext: 1 } => err.extend_from_slice(&data),
+            ChannelMsg::ExtendedData { data, ext: 1 } => {
+                // 上限 256 KiB，防止大量权限报错把内存灌满
+                const ERR_CAP: usize = 256 * 1024;
+                if err.len() < ERR_CAP {
+                    let take = (ERR_CAP - err.len()).min(data.len());
+                    err.extend_from_slice(&data[..take]);
+                }
+            }
             ChannelMsg::ExitStatus { exit_status } => code = exit_status as i32,
             _ => {}
         }
@@ -276,8 +454,13 @@ pub(crate) async fn trust_temp_key(
     handle: &Handle<ClientHandler>,
     pub_key_line: &str,
 ) -> anyhow::Result<()> {
-    let home = exec_capture(handle, "echo -n $HOME").await?;
-    let home = home.trim();
+    let home_out = exec_capture(handle, "printf '%s\\n' \"$HOME\"").await?;
+    let home = home_out
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     if home.is_empty() {
         anyhow::bail!("探测不到远端 HOME");
     }
@@ -289,14 +472,19 @@ pub(crate) async fn trust_temp_key(
     // 读改写若和另一次 trust 的追加/另一次 untrust 交错，会丢标记（残留）或互相覆盖；
     // 用同一把 flock 串行化两者即可根治。flock 缺失（极少见）时 `|| true` 退化为无锁执行
     //——单次操作本身仍正确（追加是原子的），只是失去跨并发操作的串行保证。
-    let cmd = format!(
+    // 追加前确保独占一行：若原 authorized_keys 末行缺少换行符，直接追加会把临时公钥拼在用户
+    // 最后一条合法公钥后面，随后的 `grep -vF {marker}` 会把合并后的整行删掉、直接锁死 SSH！
+    let body = format!(
         "mkdir -p -m 700 {ssh_dir} && ( flock 9 2>/dev/null || true; \
-         touch {ak} && chmod 600 {ak} && printf '%s\\n' {line} >> {ak} ) 9>{lock}",
+         touch {ak} && chmod 600 {ak} && \
+         if [ -s {ak} ] && [ \"$(tail -c 1 {ak} 2>/dev/null | wc -l)\" -eq 0 ]; then printf '\\n' >> {ak}; fi && \
+         printf '%s\\n' {line} >> {ak} ) 9>{lock}",
         ssh_dir = sh_quote(&ssh_dir),
         ak = sh_quote(&auth_keys),
         line = sh_quote(pub_key_line),
         lock = sh_quote(&lock),
     );
+    let cmd = format!("sh -c {}", sh_quote(&body));
     let (code, err) = exec_status(handle, &cmd).await?;
     if code != 0 {
         anyhow::bail!("写入 authorized_keys 失败（码 {code}）：{}", err.trim());
@@ -311,8 +499,13 @@ pub(crate) async fn untrust_temp_key(
     handle: &Handle<ClientHandler>,
     marker: &str,
 ) -> anyhow::Result<()> {
-    let home = exec_capture(handle, "echo -n $HOME").await?;
-    let home = home.trim();
+    let home_out = exec_capture(handle, "printf '%s\\n' \"$HOME\"").await?;
+    let home = home_out
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     if home.is_empty() {
         anyhow::bail!("探测不到远端 HOME");
     }
@@ -322,7 +515,7 @@ pub(crate) async fn untrust_temp_key(
     // 临时文件名带随机后缀：即使 flock 缺失退化为无锁，并发 untrust 也不会互相踩同一个
     // 临时文件（叠加下面的 flock 是双保险）。
     let tmp_path = format!("{auth_keys}.ishell_tmp.{}", super::rand_hex(6));
-    let cmd = untrust_cmd(marker, &auth_keys, &tmp_path, &lock);
+    let cmd = format!("sh -c {}", sh_quote(&untrust_cmd(marker, &auth_keys, &tmp_path, &lock)));
     // 结果**必须**看：这一步失败意味着那把带 `restrict` 的临时公钥留在了目标机的
     // authorized_keys 里。以前这里是 `let _ = ...`，无论远端怎么答都当成撤销成功，UI 也照报
     // 「已撤销」——残留是静默的，用户没有任何机会知道该去手工清。
@@ -373,8 +566,8 @@ pub(super) fn untrust_cmd(marker: &str, auth_keys: &str, tmp_path: &str, lock: &
     format!(
         "( flock 9 2>/dev/null || true; \
          grep -vF {marker} {ak} > {tmp} 2>/dev/null; code=$?; \
-         if [ \"$code\" -le 1 ]; then chmod 600 {tmp} && mv {tmp} {ak} || rm -f {tmp}; \
-         else rm -f {tmp}; fi ) 9>{lock}",
+         if [ \"$code\" -le 1 ]; then chmod 600 {tmp} && mv {tmp} {ak} || {{ rm -f {tmp}; exit 1; }}; \
+         else rm -f {tmp}; exit \"$code\"; fi ) 9>{lock}",
         marker = sh_quote(marker),
         ak = sh_quote(auth_keys),
         tmp = sh_quote(tmp_path),
@@ -396,6 +589,7 @@ pub(crate) async fn direct_relay_copy(
     dest_path: String,
     priv_key_pem: Vec<u8>,
     cancel: Arc<AtomicBool>,
+    key_tracker: KeyCleanupTracker,
     sink: &UiSink,
 ) {
     // 源类型必须先探一次：copy_between_sessions 的契约是「仅支持单个文件」，中转那侧靠
@@ -435,12 +629,18 @@ pub(crate) async fn direct_relay_copy(
         });
         return;
     }
-    let _key_guard = TmpKeyGuard {
-        handle: handle.clone(),
-        dir: tmp_dir.clone(),
-    };
+    if cancel.load(Ordering::Relaxed) {
+        sink.send(WorkerEvent::DirectRelayDone {
+            op_id,
+            ok: false,
+            message: crate::i18n::tr("已取消", "Canceled").into(),
+        });
+        return;
+    }
+    let mut key_guard = TmpKeyGuard::new(handle.clone(), tmp_dir.clone(), &key_tracker);
     let tmp_key = format!("{tmp_dir}/key");
     if let Err(e) = sftp_overwrite(&sftp, &tmp_key, &priv_key_pem).await {
+        key_guard.cleanup().await;
         sink.send(WorkerEvent::DirectRelayDone {
             op_id,
             ok: false,
@@ -450,19 +650,13 @@ pub(crate) async fn direct_relay_copy(
     }
     let _ = exec_status(&handle, &format!("chmod 600 {}", sh_quote(&tmp_key))).await; // 纵深防御（目录已 700）
 
-    // 直连**绝不**直接写 dest_path：先传到目标主机上的一个临时名，传完才 mv 就位。
-    //
-    // 因为 cancel 拦不住已经发出去的远端命令：App 层的 20s 短超时只是置位 cancel 然后转中转，
-    // 而 exec_direct_progress 是先 channel_open_session + exec（命令已经在目标主机上跑起来了）
-    // 才在收数据的循环里看 cancel。最坏的排序是——中转已经把完整文件原子换入 dest_path
-    // （upload_from_mcp 是事务写），姗姗来迟的 scp 这时才以 O_TRUNC 打开 dest_path、写了半截、
-    // 随通道关闭而死：留下一个半截文件，而调用方收到的是「中转成功」。
-    //
-    // 传临时名 + 成功才 mv 之后，这个排序最坏只留下一个孤儿临时文件，dest_path 分毫未动。
-    // 这是靠**构造**消除竞争，而不是靠证明「远端进程已经死了」——后者根本证不出来：跳出
-    // exec_direct_progress 的收数据循环只是本地不再读，远端的 scp 进程照样在跑。
     let dest_tmp = format!("{dest_path}.ishell-direct-tmp-{}", rand_hex(6));
-    let dest_spec = sh_quote(&format!("{dest_user}@{dest_host}:{dest_tmp}"));
+    let dest_host_fmt = if dest_host.contains(':') && !dest_host.starts_with('[') {
+        format!("[{dest_host}]")
+    } else {
+        dest_host.clone()
+    };
+    let dest_spec = sh_quote(&format!("{dest_user}@{dest_host_fmt}:{dest_tmp}"));
     let host_spec = sh_quote(&format!("{dest_user}@{dest_host}"));
     let src = sh_quote(&src_path);
     let ssh_opt = format!(
@@ -470,47 +664,50 @@ pub(crate) async fn direct_relay_copy(
         sh_quote(&tmp_key),
     );
     let has_rsync = matches!(
-        exec_status(&handle, "command -v rsync >/dev/null 2>&1").await,
+        exec_status(&handle, "sh -c 'command -v rsync >/dev/null 2>&1'").await,
         Ok((0, _))
     );
     let xfer = if has_rsync {
+        // -L（--copy-links）：与 scp / SFTP 中转一致，解引用指向普通文件的符号链接拷贝真实字节，
+        // 避免 rsync -a 默认保留软链在目标机落成断链却报直连成功。
         format!(
-            "rsync -a --info=progress2 -e {} -- {src} {dest_spec}",
+            "rsync -aL -s --info=progress2 -e {} -- {src} {dest_spec}",
             sh_quote(&ssh_opt)
         )
     } else {
+        if dest_tmp
+            .chars()
+            .any(|c| !(c.is_alphanumeric() || "/._-+@~".contains(c)))
+        {
+            key_guard.cleanup().await;
+            sink.send(WorkerEvent::DirectRelayDone {
+                op_id,
+                ok: false,
+                message: "源主机缺少 rsync 且目标路径含特殊字符，转中转".into(),
+            });
+            return;
+        }
         format!(
             "scp -P {dest_port} -i {} -o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=15 -- {src} {dest_spec}",
             sh_quote(&tmp_key),
         )
     };
-    // 就位与清理都在目标主机上执行，所以远端命令要再包一层引号（sh_quote 可安全嵌套：多一跳
-    // shell 就多包一层）。`mv -f` 在同目录内是原子的——临时名就是在 dest_path 后面缀出来的。
-    // 任一步失败都顺手清掉临时文件，再以非 0 退出交给 App 层转中转；清理是尽力而为（此刻临时
-    // 公钥可能已经被撤销，这条 ssh 会连不上），失败不改变判定结果，孤儿文件的名字也带着
-    // `.ishell-direct-tmp-` 前缀，便于人工识别。
-    // `mv -f tmp dest` 在 dest 是**已存在的目录**时不会失败，而是把临时文件挪进那个目录、
-    // 保留它的临时名——落成 `dest/dest.ishell-direct-tmp-ab12` 这种垃圾名字，还 exit 0，
-    // 调用方收到的是「直连成功」。先判一下目录：不成立就让整条命令非 0 退出、转中转，由
-    // 中转那侧给出正常的报错（upload_from_mcp 往目录上开写会失败）——两条路径的行为因此
-    // 一致。用 `[ ! -d ]` 而不是 GNU 的 `mv -T`：目标主机不保证是 GNU coreutils。
     let commit = format!(
         "{ssh_opt} -- {host_spec} {}",
         sh_quote(&format!(
-            "[ ! -d {} ] && mv -f {} {}",
-            sh_quote(&dest_path),
-            sh_quote(&dest_tmp),
-            sh_quote(&dest_path)
+            "sh -c {}",
+            sh_quote(&format!(
+                "[ ! -d {} ] && mv -f {} {}",
+                sh_quote(&dest_path),
+                sh_quote(&dest_tmp),
+                sh_quote(&dest_path)
+            ))
         )),
     );
     let discard = format!(
         "{ssh_opt} -- {host_spec} {}",
         sh_quote(&format!("rm -f {}", sh_quote(&dest_tmp))),
     );
-    // 传输前先在目标主机建好目标父目录（copy_between_sessions 承诺"目录不存在自动创建"）：
-    // scp/rsync 都不会替你补建缺失的父目录，缺了就直接失败。这一步失败（如无权限）会让整条
-    // 链非 0 退出 → App 转中转，中转侧 upload_from_mcp 会以同样方式尝试建目录并给出清晰错误，
-    // 两条路径行为一致。`mkdir -p` 对已存在目录 / 根目录 "/" 都是幂等的无害操作。
     let mkpath = format!(
         "{ssh_opt} -- {host_spec} {}",
         sh_quote(&format!(
@@ -518,23 +715,16 @@ pub(crate) async fn direct_relay_copy(
             sh_quote(&remote_parent(&dest_path))
         )),
     );
-    let cmd = format!(
+    let inner_cmd = format!(
         "{{ {mkpath} && {xfer} && {commit}; }} || {{ {discard} >/dev/null 2>&1; exit 1; }}"
     );
+    let cmd = format!("sh -c {}", sh_quote(&inner_cmd));
 
-    // 临时私钥的清理交由 _key_guard 在作用域结束（含超时取消时的 future drop）异步完成。
-    // `DirectRelayStarted` 必须在 exec_direct_progress 内部真正 `channel_open_session`+
-    // `exec` 成功之后才发（见该函数的 `on_exec_started` 回调）——如果像这里曾经写的那样
-    // 在调用前就无条件发送，会让 App 层"20s 内未建连就转中转"的短超时形同虚设（`started`
-    // 瞬间变 true，短超时永远不会命中，网络不通时只能死等到总超时才降级）。
     fn announce_started(sink: &UiSink, op_id: u64) {
         sink.send(WorkerEvent::DirectRelayStarted { op_id });
     }
-    // 已经被放弃了就别再把命令发出去：上面几步（mkdir/投私钥/探测 rsync）都是 await，20s 的
-    // 短超时完全可能在这期间到点。这一下**不是**正确性所依赖的——cancel 和 exec 之间永远存在
-    // 窗口，正确性靠的是上面「传临时名、成功才 mv」的构造——它只是避免平白无故在目标主机上
-    // 起一条注定要被丢弃的传输、少留一个孤儿临时文件。
     if cancel.load(Ordering::Relaxed) {
+        key_guard.cleanup().await;
         sink.send(WorkerEvent::DirectRelayDone {
             op_id,
             ok: false,
@@ -542,7 +732,9 @@ pub(crate) async fn direct_relay_copy(
         });
         return;
     }
-    match exec_direct_progress(&handle, &cmd, op_id, sink, &cancel, Some(announce_started)).await {
+    let run = exec_direct_progress(&handle, &cmd, op_id, sink, &cancel, Some(announce_started)).await;
+    key_guard.cleanup().await;
+    match run {
         Ok((0, _)) => sink.send(WorkerEvent::DirectRelayDone {
             op_id,
             ok: true,

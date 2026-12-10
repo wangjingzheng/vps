@@ -674,8 +674,9 @@ impl GlowWinitRunning<'_> {
         egui_winit.handle_platform_output(&window, platform_output);
 
         // iShell: decided before `post_rendering` clears the first-frame flag.
-        let skip_swap = crate::native::winit_integration::skip_swap_while_minimized(
+        let skip_swap = crate::native::winit_integration::skip_swap_while_hidden(
             window.is_minimized(),
+            viewport.info.occluded,
             integration.is_first_frame(),
         );
 

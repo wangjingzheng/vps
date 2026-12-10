@@ -19,6 +19,10 @@ impl NetHistory {
             self.up.pop_front();
         }
     }
+    pub fn clear(&mut self) {
+        self.down.clear();
+        self.up.clear();
+    }
     pub fn down_slice(&self) -> Vec<f64> {
         self.down.iter().cloned().collect()
     }

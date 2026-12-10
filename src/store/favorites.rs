@@ -7,16 +7,73 @@ fn favorites_path() -> Option<PathBuf> {
     Some(config_dir()?.join("favorites.json"))
 }
 
+fn load_favorites_map_checked() -> Result<HashMap<String, Vec<String>>, String> {
+    let Some(p) = favorites_path() else {
+        return Err(crate::i18n::tr("⚠ 收藏配置目录不可用", "⚠ Favorites config dir unavailable").into());
+    };
+    let text = match std::fs::read_to_string(&p) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+        Err(e) => {
+            log::warn!("读取收藏文件失败，拒绝覆盖 {}: {e}", p.display());
+            return Err(match crate::i18n::current() {
+                crate::i18n::Lang::Zh => format!("⚠ 无法读取收藏文件（{}）：{e}", p.display()),
+                crate::i18n::Lang::En => format!("⚠ Failed to read favorites ({}): {e}", p.display()),
+            });
+        }
+    };
+    match serde_json::from_str(&text) {
+        Ok(map) => Ok(map),
+        Err(e) => {
+            let bak = p.with_extension("json.bak");
+            let _ = std::fs::copy(&p, &bak);
+            log::warn!(
+                "收藏文件解析失败（已备份到 {}），拒绝覆盖: {e}",
+                bak.display()
+            );
+            Err(match crate::i18n::current() {
+                crate::i18n::Lang::Zh => {
+                    format!("⚠ 收藏文件已损坏（已备份至 {}），本次未修改", bak.display())
+                }
+                crate::i18n::Lang::En => format!(
+                    "⚠ Favorites file is corrupt (backed up to {}); change not saved",
+                    bak.display()
+                ),
+            })
+        }
+    }
+}
+
 fn load_favorites_map() -> HashMap<String, Vec<String>> {
-    favorites_path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default()
+    load_favorites_map_checked().unwrap_or_default()
 }
 
 /// 读取某服务器的收藏路径列表。
 pub fn load_favorites(server: &str) -> Vec<String> {
     load_favorites_map().remove(server).unwrap_or_default()
+}
+
+/// 在总表上**幂等**添加一条收藏（已存在则不重复写入，顺带清理历史重复项），返回最新列表。纯函数，便于测试。
+pub(super) fn add_in_map(
+    map: &mut HashMap<String, Vec<String>>,
+    server: &str,
+    path: &str,
+) -> Vec<String> {
+    let list = map.entry(server.to_string()).or_default();
+    let mut seen = false;
+    list.retain(|f| {
+        if f == path {
+            if seen {
+                return false;
+            }
+            seen = true;
+        }
+        true
+    });
+    if !seen {
+        list.push(path.to_string());
+    }
+    list.clone()
 }
 
 /// 在总表上切换一条收藏，返回该服务器**切换后的新列表**。纯函数，便于测试。
@@ -26,11 +83,10 @@ pub(super) fn toggle_in_map(
     path: &str,
 ) -> Vec<String> {
     let list = map.entry(server.to_string()).or_default();
-    match list.iter().position(|f| f == path) {
-        Some(i) => {
-            list.remove(i);
-        }
-        None => list.push(path.to_string()),
+    if list.iter().any(|f| f == path) {
+        list.retain(|f| f != path);
+    } else {
+        list.push(path.to_string());
     }
     let out = list.clone();
     if out.is_empty() {
@@ -59,6 +115,24 @@ pub(super) fn remove_in_map(
     out
 }
 
+/// 幂等添加一条收藏：**读盘 → 改 → 写回**，仅在磁盘写回成功时返回最新列表。
+/// 相比 `toggle_favorite`，多标签并发操作时不会因旧快照把已收藏路径反向删掉。
+pub fn add_favorite(server: &str, path: &str) -> Option<Vec<String>> {
+    let mut map = match load_favorites_map_checked() {
+        Ok(m) => m,
+        Err(msg) => {
+            super::settings::push_write_error(msg);
+            return None;
+        }
+    };
+    let out = add_in_map(&mut map, server, path);
+    if let Err(msg) = write_map(&map) {
+        super::settings::push_write_error(msg);
+        return None;
+    }
+    Some(out)
+}
+
 /// 切换一条收藏：**读盘 → 改 → 写回**，返回最新列表。
 ///
 /// 为什么不能沿用「改内存里的 Vec 再整个写回去」：同一台服务器可以同时开好几个标签页，
@@ -66,30 +140,71 @@ pub(super) fn remove_in_map(
 /// 就是典型的「基于陈旧数据的最后写入者获胜」——A 标签加了四条，B 标签（还拿着两条的旧快照）
 /// 再加一条，就把 A 那四条全抹了。用户看到的现象是「明明收藏了五六个，点开只剩两行」。
 /// 每次都从盘上读最新的再改，这一类丢失就不可能发生。
-pub fn toggle_favorite(server: &str, path: &str) -> Vec<String> {
-    let mut map = load_favorites_map();
+#[allow(dead_code)]
+pub fn toggle_favorite(server: &str, path: &str) -> Option<Vec<String>> {
+    let mut map = match load_favorites_map_checked() {
+        Ok(m) => m,
+        Err(msg) => {
+            super::settings::push_write_error(msg);
+            return None;
+        }
+    };
     let out = toggle_in_map(&mut map, server, path);
-    write_map(&map);
-    out
+    if let Err(msg) = write_map(&map) {
+        super::settings::push_write_error(msg);
+        return None;
+    }
+    Some(out)
 }
 
-/// 按路径删除一条收藏：同样走读盘→改→写回，返回最新列表。
-pub fn remove_favorite(server: &str, path: &str) -> Vec<String> {
-    let mut map = load_favorites_map();
+/// 按路径删除一条收藏：同样走读盘→改→写回，返回最新列表；磁盘文件异常或写回失败时弹提示并返回 None（不覆盖）。
+pub fn remove_favorite(server: &str, path: &str) -> Option<Vec<String>> {
+    let mut map = match load_favorites_map_checked() {
+        Ok(m) => m,
+        Err(msg) => {
+            super::settings::push_write_error(msg);
+            return None;
+        }
+    };
     let out = remove_in_map(&mut map, server, path);
-    write_map(&map);
-    out
+    if let Err(msg) = write_map(&map) {
+        super::settings::push_write_error(msg);
+        return None;
+    }
+    Some(out)
 }
 
-fn write_map(map: &HashMap<String, Vec<String>>) {
+fn write_map(map: &HashMap<String, Vec<String>>) -> Result<(), String> {
     let Some(path) = favorites_path() else {
-        return;
+        return Err(crate::i18n::tr("⚠ 收藏配置目录不可用", "⚠ Favorites config dir unavailable").into());
     };
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            log::warn!("创建收藏配置目录失败 {}: {e}", dir.display());
+            return Err(match crate::i18n::current() {
+                crate::i18n::Lang::Zh => format!("⚠ 无法创建收藏目录（{}）：{e}", dir.display()),
+                crate::i18n::Lang::En => format!("⚠ Failed to create favorites dir ({}): {e}", dir.display()),
+            });
+        }
     }
-    if let Ok(json) = serde_json::to_string_pretty(map) {
-        let _ = write_atomic(&path, &json);
+    match serde_json::to_string_pretty(map) {
+        Ok(json) => match write_atomic(&path, &json) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                log::warn!("写入收藏文件失败 {}: {e}", path.display());
+                Err(match crate::i18n::current() {
+                    crate::i18n::Lang::Zh => format!("⚠ 收藏未能保存（{}）：{e}", path.display()),
+                    crate::i18n::Lang::En => format!("⚠ Failed to save favorites ({}): {e}", path.display()),
+                })
+            }
+        },
+        Err(e) => {
+            log::warn!("序列化收藏列表失败: {e}");
+            Err(match crate::i18n::current() {
+                crate::i18n::Lang::Zh => format!("⚠ 序列化收藏失败：{e}"),
+                crate::i18n::Lang::En => format!("⚠ Failed to serialize favorites: {e}"),
+            })
+        }
     }
 }
 
@@ -106,7 +221,9 @@ pub fn save_favorites(server: &str, list: &[String]) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    let mut map = load_favorites_map();
+    let Ok(mut map) = load_favorites_map_checked() else {
+        return;
+    };
     if list.is_empty() {
         map.remove(server);
     } else {
@@ -199,5 +316,16 @@ mod tests {
         let mut disk = map_of(&[(srv, &["/a", "/b"])]);
         let left = remove_in_map(&mut disk, srv, "/nope");
         assert_eq!(left, vec!["/a", "/b"]);
+    }
+
+    /// 幂等添加收藏：重复添加已存在路径不会反向删除，也不会产生重复项。
+    #[test]
+    fn add_in_map_is_idempotent_and_deduplicates() {
+        let srv = "s";
+        let mut disk = map_of(&[(srv, &["/a", "/a", "/b"])]);
+        let res = add_in_map(&mut disk, srv, "/a");
+        assert_eq!(res, vec!["/a", "/b"]);
+        let res2 = add_in_map(&mut disk, srv, "/c");
+        assert_eq!(res2, vec!["/a", "/b", "/c"]);
     }
 }

@@ -5,7 +5,7 @@ use egui::{RichText, Sense};
 use super::super::{
     join_path, open_intent, Dialog, FileAction, FilePanelState, OpenIntent, Renaming, SortKey,
 };
-use super::helpers::{clip_targets, spring_navigate, toggle_favorite, Menu};
+use super::helpers::{add_favorite, clip_targets, remove_favorite, spring_navigate, Menu};
 use crate::theme::Palette;
 
 #[path = "table_rows.rs"]
@@ -14,6 +14,12 @@ mod table_rows;
 mod table_selection;
 #[path = "table_tail.rs"]
 mod table_tail;
+
+/// 文件列表专用键盘焦点 ID（仿 usage.rs 的 `list_focus_id`）：只有用户显式点击文件列表时才
+/// 持有焦点，点击其它面板/弹窗/终端或 App 模态框弹出时自动让出，彻底避免无焦点时误抢快捷键。
+pub(in crate::ui::file_panel) fn list_focus_id() -> egui::Id {
+    egui::Id::new("file_panel_list_focus")
+}
 
 /// 排序：目录始终在前，组内按所选键升/降序。
 ///
@@ -44,11 +50,26 @@ pub(super) fn file_table(
     ui: &mut egui::Ui,
     state: &mut FilePanelState,
     has_clip: bool,
+    panel_rect: egui::Rect,
     actions: &mut Vec<FileAction>,
 ) {
     use egui_phosphor::regular as icon;
     let mut paste_here = false;
     let mut spring_target: Option<String> = None;
+    let focus_id = list_focus_id();
+    // 文件列表持焦时锁住上下方向键：否则 egui 0.34 的空间焦点导航会在按一次 ArrowUp/ArrowDown 后
+    // 把焦点挪走（落到上方过滤框或表头），导致后续方向键与 Enter/Delete/Ctrl+A/Ctrl+Z 全失效。
+    if ui.memory(|m| m.has_focus(focus_id)) {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                focus_id,
+                egui::EventFilter {
+                    vertical_arrows: true,
+                    ..Default::default()
+                },
+            );
+        });
+    }
 
     if state.loading.contains(&state.cwd) && !state.listings.contains_key(&state.cwd) {
         // 已重试过（att>1）即视为弱网，给出「网络较慢，正在重试」提示，避免看似卡死无反馈
@@ -89,12 +110,21 @@ pub(super) fn file_table(
                         .size(12.0),
                 );
                 let clear_w = if state.filter.is_empty() { 0.0 } else { 22.0 };
+                let filter_id = ui.make_persistent_id("file_panel_filter");
+                let prev_filter = state.filter.clone();
+                super::super::ime::ime_apply_events(
+                    ui,
+                    filter_id,
+                    &mut state.filter,
+                    &mut state.filter_ime,
+                );
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut state.filter)
+                        .id(filter_id)
                         .desired_width(ui.available_width() - clear_w - 2.0)
                         .hint_text(crate::i18n::tr("按名称过滤", "Filter by name")),
                 );
-                if resp.changed() {
+                if resp.changed() || state.filter != prev_filter {
                     // 过滤变化会改变行索引，清空选择避免错位
                     state.selected.clear();
                     state.anchor = None;
@@ -111,6 +141,11 @@ pub(super) fn file_table(
                         .clicked()
                 {
                     state.filter.clear();
+                    state.filter_ime = None;
+                    // 清除过滤会改变行索引，同步清空选择避免 Delete/右键误操作其它文件，并将焦点还给文件列表
+                    state.selected.clear();
+                    state.anchor = None;
+                    ui.memory_mut(|m| m.request_focus(focus_id));
                 }
             });
         });
@@ -185,7 +220,8 @@ pub(super) fn file_table(
     }
 
     // 上传成功后选中所传文件：当前目录刷新出新列表时，按文件名定位行号并选中（命中后才清空，
-    // 以兼容「刷新尚未到达、文件暂未出现」的情形）。
+    // 以兼容「刷新尚未到达、文件暂未出现」的情形；若已被当前过滤词隐藏但实际已在目录中，也清空
+    // pending_select，避免稍后清过滤时意外劫持用户选区）。
     if let Some(names) = state
         .pending_select
         .as_ref()
@@ -201,6 +237,12 @@ pub(super) fn file_table(
         if !sel.is_empty() {
             state.anchor = sel.iter().min().copied();
             state.selected = sel;
+            state.pending_select = None;
+        } else if state
+            .listings
+            .get(&cwd)
+            .is_some_and(|all| all.iter().any(|e| names.contains(&e.name)))
+        {
             state.pending_select = None;
         }
     }
@@ -224,20 +266,39 @@ pub(super) fn file_table(
     let (mod_ctrl, mod_shift) =
         ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.modifiers.shift));
 
-    // 空白区域右键 -> 新建文件/目录（仅覆盖列表区域，避免遮挡上方路径栏）
+    // 空白区域右键 -> 新建文件/目录（仅覆盖列表区域，避免遮挡上方路径栏）；
+    // 同时以 `list_focus_id()` 作为文件列表的键盘焦点宿主。
     let bg = ui.interact(
         ui.available_rect_before_wrap(),
-        ui.id().with("filelist_bg"),
+        focus_id,
         Sense::click(),
     );
-    // 点击列表空白 → 让出当前(终端)焦点：终端仅在被点击时夺焦，让焦后 focused()=None，
-    // ↑/↓/Enter 即作用于文件列表而非被终端的焦点锁吞掉。
-    if bg.clicked() {
-        ui.memory_mut(|m| {
-            if let Some(f) = m.focused() {
-                m.surrender_focus(f);
+    // App 模态框打开或点击落在整个文件面板外/上层浮窗时，释放列表焦点，避免误吃终端/其它面板快捷键；
+    // 点击落在文件面板内部（目录树/工具栏/面包屑/表头等）则保留列表焦点（若是输入框由 egui 自然切走焦点）。
+    // 注意：绝不能在 `ui.input(...)` 闭包内调用 `ui.ctx().layer_id_at(...)`——egui 0.34 中
+    // `Context::input` 持写锁而 `layer_id_at`（经 `memory`）取读锁，嵌套调用会直接自死锁！
+    if ui.memory(|m| m.has_focus(focus_id)) {
+        let press_pos = ui.input(|i| {
+            if i.pointer.any_pressed() {
+                i.pointer.interact_pos()
+            } else {
+                None
             }
         });
+        let clicked_outside = press_pos.is_some_and(|p| {
+            !panel_rect.contains(p)
+                || ui
+                    .ctx()
+                    .layer_id_at(p)
+                    .is_some_and(|lid| lid != ui.layer_id())
+        });
+        if state.modal_blocked || clicked_outside {
+            ui.memory_mut(|m| m.surrender_focus(focus_id));
+        }
+    }
+    // 点击/右键列表空白 → 夺取文件列表焦点（用 clicked_by(Primary) 而非 clicked()，避免 Enter/Space 触发 egui 伪点击）。
+    if bg.clicked_by(egui::PointerButton::Primary) || bg.secondary_clicked() {
+        ui.memory_mut(|m| m.request_focus(focus_id));
     }
     // 注意：bg 几何上覆盖整个列表，dnd_release_payload 用 contains_pointer 判定并「取走」载荷，
     // 若在此处先检查会把本应落到文件夹行的拖放抢走。故放到表格之后、仅当无行接收时再兜底。
@@ -245,7 +306,7 @@ pub(super) fn file_table(
     let mut bg_new_file = false;
     let mut bg_upload = false;
     let mut bg_cd = false;
-    let mut bg_fav = false;
+    let mut bg_fav: Option<bool> = None; // Some(true)=添加收藏，Some(false)=取消收藏
     let mut bg_refresh = false;
     let mut bg_usage = false;
     bg.context_menu(|ui| {
@@ -323,7 +384,7 @@ pub(super) fn file_table(
                 )
             };
             if ui.button(lbl).clicked() {
-                bg_fav = true;
+                bg_fav = Some(!faved);
                 ui.close();
             }
             if ui
@@ -350,31 +411,42 @@ pub(super) fn file_table(
             }
         }
     });
-    if bg_fav {
-        toggle_favorite(state, state.cwd.clone());
+    let mut restore_focus = false;
+    match bg_fav {
+        Some(true) => {
+            add_favorite(state, state.cwd.clone());
+            restore_focus = true;
+        }
+        Some(false) => {
+            remove_favorite(state, state.cwd.clone());
+            restore_focus = true;
+        }
+        None => {}
     }
     if bg_refresh && state.refresh_dir(&cwd) {
         actions.push(FileAction::List(cwd.clone()));
+        restore_focus = true;
     }
     if bg_usage {
         actions.push(FileAction::OpenUsage);
     }
 
-    // —— 键盘导航：↑/↓ 移动选中行、Enter 打开/进入目录（与 Ctrl+A/Delete 同一聚焦门：无文本框聚焦时生效）——
-    let mut focus_list = false; // 本帧是否有行被点击 → 表外为文件列表夺取键盘焦点
+    // —— 键盘导航：↑/↓ 移动选中行、Enter 打开/进入目录（仅当文件列表自身持焦且无弹窗/模态框时生效）——
+    let mut focus_list = false; // 本帧是否有行被点击/右键 → 表外为文件列表夺取键盘焦点
     let mut scroll_to_row: Option<usize> = None;
-    let kbd_nav = state.renaming.is_none()
+    let kbd_nav = !state.modal_blocked
+        && !egui::Popup::is_any_open(ui.ctx())
+        && state.renaming.is_none()
         && state.path_edit.is_none()
         && state.dialog.is_none()
-        && ui.ctx().memory(|m| m.focused().is_none());
+        && ui.ctx().memory(|m| m.has_focus(focus_id));
     if kbd_nav && !entries.is_empty() {
         let n = entries.len();
+        let has_sel = !state.selected.is_empty();
         let cur = state
             .anchor
             .filter(|&a| a < n)
-            .or_else(|| state.selected.iter().min().copied())
-            .unwrap_or(0)
-            .min(n - 1);
+            .or_else(|| state.selected.iter().min().copied().filter(|&a| a < n));
         let (down, up, enter) = ui.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowDown),
@@ -383,17 +455,28 @@ pub(super) fn file_table(
             )
         });
         if down || up {
-            let nc = if down {
-                (cur + 1).min(n - 1)
-            } else {
-                cur.saturating_sub(1)
+            let nc = match cur {
+                Some(c) if has_sel => {
+                    if down {
+                        (c + 1).min(n - 1)
+                    } else {
+                        c.saturating_sub(1)
+                    }
+                }
+                _ => {
+                    if down {
+                        0
+                    } else {
+                        n - 1
+                    }
+                }
             };
             state.selected.clear();
             state.selected.insert(nc);
             state.anchor = Some(nc);
             scroll_to_row = Some(nc);
-        } else if enter {
-            if let Some(e) = entries.get(cur) {
+        } else if enter && has_sel {
+            if let Some(e) = cur.and_then(|c| entries.get(c)) {
                 let full = join_path(&cwd, &e.name);
                 match open_intent(e, &full) {
                     OpenIntent::Navigate(p) => navigate = Some(p),
@@ -456,16 +539,19 @@ pub(super) fn file_table(
 
     // 背景右键新建
     if bg_new_dir {
+        state.pending_rename = None;
         state.dialog = Some(Dialog::NewDir {
             name: String::new(),
         });
     }
     if bg_new_file {
+        state.pending_rename = None;
         state.dialog = Some(Dialog::NewFile {
             name: String::new(),
         });
     }
     if bg_upload {
+        state.pending_rename = None;
         state.dialog = Some(Dialog::Upload {
             local: String::new(),
         });
@@ -473,17 +559,29 @@ pub(super) fn file_table(
     if bg_cd {
         actions.push(FileAction::CdTerminal(state.cwd.clone()));
     }
-    // 点击列表空白处（非任何行）：若有选中则全部取消选中
-    if bg.clicked() && !state.selected.is_empty() {
+    if !ui.input(|i| i.pointer.any_down()) {
+        state.drag_paths.clear();
+    }
+    // 点击列表空白处（非任何行）：用 clicked_by(Primary) 避免 Enter/Space 的 egui 伪点击清空选区
+    if bg.clicked_by(egui::PointerButton::Primary) && !state.selected.is_empty() {
         state.selected.clear();
         state.anchor = None;
         state.pending_rename = None;
     }
 
     // 延时重命名触发：单击后 0.4s 内无双击则进入重命名。
-    // 按完整路径匹配（pending 存的是路径）：期间列表刷新/排序/切目录都不会错位到别的条目。
+    // 若期间用户已切到输入框/路径栏/弹窗/终端或模态框打开，立即取消待触发重命名，避免突然弹出编辑框抢焦。
     if let Some((path, t)) = state.pending_rename.clone() {
-        if now - t > 0.40 {
+        let interrupted = state.path_edit.is_some()
+            || state.dialog.is_some()
+            || state.modal_blocked
+            || egui::Popup::is_any_open(ui.ctx())
+            || ui
+                .ctx()
+                .memory(|m| m.focused().is_some_and(|id| id != focus_id));
+        if interrupted {
+            state.pending_rename = None;
+        } else if now - t > 0.40 {
             if let Some(e) = entries.iter().find(|e| join_path(&cwd, &e.name) == path) {
                 state.renaming = Some(Renaming {
                     full: path.clone(),
@@ -501,11 +599,30 @@ pub(super) fn file_table(
     // 提交 / 取消重命名
     if let Some((from, to)) = rename_commit.take() {
         if from != to {
-            actions.push(FileAction::Rename { from, to });
+            let new_name = super::super::basename(&to);
+            let dup = state
+                .listings
+                .get(&cwd)
+                .is_some_and(|list| list.iter().any(|e| e.name == new_name));
+            if dup {
+                actions.push(FileAction::Status(
+                    crate::i18n::tr(
+                        "重命名失败：同名文件或目录已存在",
+                        "Rename failed: target name already exists",
+                    )
+                    .into(),
+                ));
+            } else {
+                state.evict_cache_subtree(&from, true);
+                state.evict_cache_subtree(&to, true);
+                actions.push(FileAction::Rename { from, to });
+            }
         }
         state.renaming = None;
+        restore_focus = true;
     } else if cancel_rename {
         state.renaming = None;
+        restore_focus = true;
     }
     // 双击断链：目标不存在，提示用户（不进入、不打开）
     if broken_link {
@@ -537,12 +654,20 @@ pub(super) fn file_table(
         state.dialog = Some(Dialog::ConfirmOpenAsText { path: p, size });
     }
 
-    table_selection::apply_click_selection(state, clicks, rclick, mod_ctrl, mod_shift);
+    table_selection::apply_click_selection(
+        state,
+        entries.len(),
+        clicks,
+        rclick,
+        mod_ctrl,
+        mod_shift,
+    );
 
-    // 处理右键菜单结果：下载/复制立即成动作，改权限/重命名/删除打开对话框
+    // 处理右键菜单结果：下载/复制立即成动作，改权限/重命名/删除打开对话框；非对话框动作完成后恢复列表焦点
     for m in menu {
         match m {
             Menu::Download(idx) => {
+                restore_focus = true;
                 // 多选时批量下载（文件与文件夹均可，文件夹递归下载）
                 let targets: Vec<usize> =
                     if state.selected.contains(&idx) && state.selected.len() > 1 {
@@ -558,14 +683,20 @@ pub(super) fn file_table(
                     }
                 }
             }
-            Menu::CopyPath(p) => actions.push(FileAction::CopyPath(p)),
+            Menu::CopyPath(p) => {
+                restore_focus = true;
+                actions.push(FileAction::CopyPath(p));
+            }
             Menu::Chmod { path, mode, name } => {
+                state.pending_rename = None;
                 state.dialog = Some(Dialog::Chmod { path, mode, name });
             }
             Menu::Rename { path, name } => {
+                state.pending_rename = None;
                 state.dialog = Some(Dialog::Rename { path, name });
             }
             Menu::Delete(idx) => {
+                state.pending_rename = None;
                 // 多选时批量删除（含文件夹，递归删除）；否则只删右键的那一项
                 let targets: Vec<usize> =
                     if state.selected.contains(&idx) && state.selected.len() > 1 {
@@ -588,31 +719,48 @@ pub(super) fn file_table(
                 }
             }
             Menu::Copy(idx) => {
+                restore_focus = true;
                 let items = clip_targets(state, entries, &cwd, idx);
                 if !items.is_empty() {
                     actions.push(FileAction::ClipCopy { items });
                 }
             }
             Menu::Cut(idx) => {
+                restore_focus = true;
                 let items = clip_targets(state, entries, &cwd, idx);
                 if !items.is_empty() {
                     actions.push(FileAction::ClipCut { items });
                 }
             }
-            Menu::Paste => paste_here = true,
+            Menu::Paste => {
+                restore_focus = true;
+                paste_here = true;
+            }
             Menu::NewDir => {
+                state.pending_rename = None;
                 state.dialog = Some(Dialog::NewDir {
                     name: String::new(),
                 })
             }
             Menu::NewFile => {
+                state.pending_rename = None;
                 state.dialog = Some(Dialog::NewFile {
                     name: String::new(),
                 })
             }
             Menu::CdHere(p) => actions.push(FileAction::CdTerminal(p)),
-            Menu::Favorite(p) => toggle_favorite(state, p),
+            Menu::AddFavorite(p) => {
+                restore_focus = true;
+                add_favorite(state, p);
+            }
+            Menu::RemoveFavorite(p) => {
+                restore_focus = true;
+                remove_favorite(state, p);
+            }
         }
+    }
+    if restore_focus && state.dialog.is_none() && !state.modal_blocked {
+        ui.memory_mut(|m| m.request_focus(focus_id));
     }
 
     // 粘贴：工具栏按钮 / 右键菜单触发；具体同机或跨机、是否确认由 App 决定

@@ -103,7 +103,7 @@ pub fn lint_syntax(text: &str, ext: &str) -> (Vec<usize>, Vec<Range<usize>>, Opt
         "json" => lint_json(text, &segs, &mut bad),
         "js" | "jsx" | "ts" | "tsx" | "mjs" | "cjs" | "rs" | "go" | "c" | "h" | "cpp" | "cc"
         | "cxx" | "java" => {
-            lint_comma_in_brackets(text, &segs, &mut bad);
+            lint_comma_in_brackets(text, &segs, &mut bad, true);
         }
         _ => {}
     }
@@ -185,8 +185,8 @@ fn str_segment_unclosed(text: &str, s: usize, e: usize, lang: &Lang) -> bool {
     };
     for (o, cl) in lang.multi {
         if body.starts_with(o) {
-            // 未闭合：整段不以收尾定界符结束（scan_pair 染到文末时亦如此）
-            return body.len() == o.len() || !body.ends_with(cl);
+            // 未闭合：整段短于起止定界符之和或不以收尾定界符结束（如 `"""` / `""""`）
+            return body.len() < o.len() + cl.len() || !body.ends_with(cl);
         }
     }
     let Some(q) = body.chars().next().filter(|c| lang.strings.contains(c)) else {
@@ -198,8 +198,8 @@ fn str_segment_unclosed(text: &str, s: usize, e: usize, lang: &Lang) -> bool {
     if !body.ends_with(q) {
         return true;
     }
-    // 以引号结束，但可能是转义的假收尾：…\"
-    if body.len() > q.len_utf8() {
+    // 以引号结束，但可能是转义的假收尾：…\"（Go 的 raw 反引号串不做 `\` 转义）
+    if !(q == '`' && lang.raw_backtick) && body.len() > q.len_utf8() {
         let before = &body[..body.len() - q.len_utf8()];
         // 奇数个连续反斜杠 → 引号被转义 → 未真正闭合
         let mut bs = 0usize;
@@ -219,7 +219,12 @@ fn str_segment_unclosed(text: &str, s: usize, e: usize, lang: &Lang) -> bool {
 
 /// 在 () [] {} 内两个相邻字面量之间缺逗号时标出（跳过注释）。
 /// 启发式：字面量结束后仅空白再接另一个字面量，且无逗号 → 缺逗号（如 `[1, 2 3]`）。
-fn lint_comma_in_brackets(text: &str, segs: &[(usize, usize, Tok)], bad: &mut Vec<usize>) {
+fn lint_comma_in_brackets(
+    text: &str,
+    segs: &[(usize, usize, Tok)],
+    bad: &mut Vec<usize>,
+    allow_adj_str: bool,
+) {
     let mut depth = 0i32;
     // 上一「值」token（跳过纯空白 Plain，避免 `2` 与 `3` 被空格段隔开）
     let mut prev_val: Option<(usize, usize, Tok)> = None;
@@ -239,7 +244,7 @@ fn lint_comma_in_brackets(text: &str, segs: &[(usize, usize, Tok)], bad: &mut Ve
                         prev_val = None; // 新括号层重新开始
                     }
                     ')' | ']' | '}' => {
-                        depth -= 1;
+                        depth = (depth - 1).max(0);
                         prev_val = None;
                     }
                     ',' => prev_val = None, // 已有逗号，重置
@@ -257,13 +262,13 @@ fn lint_comma_in_brackets(text: &str, segs: &[(usize, usize, Tok)], bad: &mut Ve
         }
         // Plain 里可能混有标点+标识；按「值起点/终点」判断
         if let Some((_, pe, ptok)) = prev_val {
-            // 只认**两个字面量**挨在一起（数字/字符串，且不是两个字符串——相邻字符串在
-            // C、Python 等语言里是合法的拼接）。原先连「关键字 + 标识符」「标识符 + 标识符」
+            // 只认**两个字面量**挨在一起（数字/字符串；C/Python 等允许相邻字符串字面量拼接，
+            // JSON 则不允许 `["a" "b"]` 缺逗号）。原先连「关键字 + 标识符」「标识符 + 标识符」
             // 也算，而代码里到处都是这种相邻：`let x`、`int a`、`x for x in y`、`a if b`……
             // 函数体本身就在 `{}` 里，于是正常代码成片报错。
             let literal = |t: Tok| matches!(t, Tok::Num | Tok::Str);
             let both_str = ptok == Tok::Str && tok == Tok::Str;
-            if literal(ptok) && literal(tok) && !both_str {
+            if literal(ptok) && literal(tok) && !(allow_adj_str && both_str) {
                 let between = &text[pe..s];
                 if !between.contains(',') && between.chars().all(|c| c.is_whitespace()) {
                     bad.push(s);
@@ -299,7 +304,7 @@ fn looks_like_value_end(text: &str, s: usize, e: usize, tok: Tok) -> bool {
 }
 
 fn lint_python(text: &str, segs: &[(usize, usize, Tok)], bad: &mut Vec<usize>) {
-    lint_comma_in_brackets(text, segs, bad);
+    lint_comma_in_brackets(text, segs, bad, true);
 
     // 混用 Tab / 空格缩进
     // 落在字符串内部的位置（多行字符串 / docstring 的正文不是代码，不受缩进规则约束）
@@ -456,5 +461,5 @@ fn lint_json(text: &str, segs: &[(usize, usize, Tok)], bad: &mut Vec<usize>) {
         }
         i += 1;
     }
-    lint_comma_in_brackets(text, segs, bad);
+    lint_comma_in_brackets(text, segs, bad, false);
 }

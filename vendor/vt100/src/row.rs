@@ -8,8 +8,12 @@ pub struct Row {
 
 impl Row {
     pub fn new(cols: u16) -> Self {
+        Self::new_with_attrs(cols, crate::attrs::Attrs::default())
+    }
+
+    pub fn new_with_attrs(cols: u16, attrs: crate::attrs::Attrs) -> Self {
         Self {
-            cells: vec![crate::Cell::new(); usize::from(cols)],
+            cells: vec![crate::Cell::new_with_attrs(attrs); usize::from(cols)],
             wrapped: false,
         }
     }
@@ -64,15 +68,23 @@ impl Row {
     pub fn truncate(&mut self, len: u16) {
         self.cells.truncate(usize::from(len));
         self.wrapped = false;
-        let last_cell = &mut self.cells[usize::from(len) - 1];
-        if last_cell.is_wide() {
-            last_cell.clear(*last_cell.attrs());
+        if let Some(last_cell) = self.cells.last_mut() {
+            if last_cell.is_wide() {
+                last_cell.clear(*last_cell.attrs());
+            }
         }
     }
 
     pub fn resize(&mut self, len: u16, cell: crate::Cell) {
         self.cells.resize(usize::from(len), cell);
         self.wrapped = false;
+        // 与 truncate 保持一致：缩窄刚好切在宽字符两格中间时，末尾不能留下孤立的 IS_WIDE 格，
+        // 否则后续 clear_wide / drawing_cell_mut 访问 col + 1 会越界 panic。
+        if let Some(last_cell) = self.cells.last_mut() {
+            if last_cell.is_wide() {
+                last_cell.clear(*last_cell.attrs());
+            }
+        }
     }
 
     pub fn wrap(&mut self, wrap: bool) {
@@ -84,15 +96,20 @@ impl Row {
     }
 
     pub fn clear_wide(&mut self, col: u16) {
-        let cell = &self.cells[usize::from(col)];
-        let other = if cell.is_wide() {
-            &mut self.cells[usize::from(col + 1)]
-        } else if cell.is_wide_continuation() {
-            &mut self.cells[usize::from(col - 1)]
+        let idx = usize::from(col);
+        let Some(cell) = self.cells.get(idx) else {
+            return;
+        };
+        let other_idx = if cell.is_wide() {
+            idx + 1
+        } else if cell.is_wide_continuation() && idx > 0 {
+            idx - 1
         } else {
             return;
         };
-        other.clear(*other.attrs());
+        if let Some(other) = self.cells.get_mut(other_idx) {
+            other.clear(*other.attrs());
+        }
     }
 
     pub fn write_contents(

@@ -344,6 +344,7 @@ impl ConnectForm {
                     Ok(_) => {
                         self.save_current();
                         if self.error.is_none() {
+                            self.notice = None;
                             self.mode = Mode::List;
                         }
                     }

@@ -64,41 +64,51 @@ pub fn editable_virtual(ui: &mut egui::Ui, ed: &mut Editor, text_id: egui::Id) -
     // highlight_segment 按错误范围边界切片就 panic 整个应用闪退
     //（`end byte index N is not a char boundary`）。放到输入之后即可根治：缓存与被绘制的
     // 内容永远同一个版本。
-    if ed.lint_ver != ed.vver {
-        ed.lint_ver = ed.vver;
-        if ed.content.len() <= LINT_LIMIT && highlight::lint_enabled(&ed.language) {
-            let (lines, ranges, msg) = highlight::lint_syntax(&ed.content, &ed.language);
-            ed.lint_lines = lines.into_iter().collect();
-            ed.lint_ranges = ranges;
-            ed.lint_msg = msg;
-        } else {
-            ed.lint_lines.clear();
-            ed.lint_ranges.clear();
-            ed.lint_msg = None;
+    let sync_caches = |ed: &mut Editor| {
+        if ed.lint_ver != ed.vver {
+            ed.lint_ver = ed.vver;
+            if ed.content.len() <= LINT_LIMIT && highlight::lint_enabled(&ed.language) {
+                let (lines, ranges, msg) = highlight::lint_syntax(&ed.content, &ed.language);
+                ed.lint_lines = lines.into_iter().collect();
+                ed.lint_ranges = ranges;
+                ed.lint_msg = msg;
+            } else {
+                ed.lint_lines.clear();
+                ed.lint_ranges.clear();
+                ed.lint_msg = None;
+            }
         }
-    }
 
-    // 跨行高亮状态（docstring / 块注释延续）：全文单遍扫描，按内容版本缓存。
-    // 超大文件跳过（退化为逐行独立高亮），避免每次编辑付全文扫描成本。
-    if ed.hl_ver != ed.vver {
-        ed.hl_ver = ed.vver;
-        if ed.content.len() <= HL_STATE_LIMIT {
-            ed.hl_states = highlight::line_states(&ed.content, &ed.language);
-        } else {
-            ed.hl_states.clear();
+        // 跨行高亮状态（docstring / 块注释延续）：全文单遍扫描，按内容版本缓存。
+        // 超大文件跳过（退化为逐行独立高亮），避免每次编辑付全文扫描成本。
+        if ed.hl_ver != ed.vver {
+            ed.hl_ver = ed.vver;
+            if ed.content.len() <= HL_STATE_LIMIT {
+                ed.hl_states = highlight::line_states(&ed.content, &ed.language);
+            } else {
+                ed.hl_states.clear();
+            }
         }
-    }
 
-    // 每行缩进列宽缓存：缩进线/粘性作用域行/折叠判定的按行探测据此做 O(1) 查表，
-    // 避免拖动大文件时每帧反复切片扫描缩进造成的卡顿。同样要在 handle_input 之后，
-    // 否则本帧绘制拿到的是改动前的行缩进。
-    let unit_cols_now = match ed.indent {
-        Indent::Spaces(n) => n.max(1),
-        Indent::Tab => 4,
+        // 每行缩进列宽缓存：缩进线/粘性作用域行/折叠判定的按行探测据此做 O(1) 查表，
+        // 避免拖动大文件时每帧反复切片扫描缩进造成的卡顿。同样要在 handle_input 之后，
+        // 否则本帧绘制拿到的是改动前的行缩进。
+        let unit_cols_now = match ed.indent {
+            Indent::Spaces(n) => n.max(1),
+            Indent::Tab => 4,
+        };
+        v_sync_leads(ed, unit_cols_now);
     };
-    v_sync_leads(ed, unit_cols_now);
 
+    sync_caches(ed);
+
+    let pre_find_vver = ed.vver;
     show_status_and_find(ui, ed, text_id);
+    // 查找/替换栏里的「替换 / 全部替换」会在 show_status_and_find 中改动 content 并自增 vver；
+    // 立刻重算派生缓存，避免本帧 paint_visible_rows 用到旧的 lint_ranges / hl_states / leads。
+    if ed.vver != pre_find_vver {
+        sync_caches(ed);
+    }
     // 折叠维护：编辑时区间已由 v_remap_folds 平移/展开；
     // 这里只处理跳转/查找把光标放进隐藏行的情况——自动展开所在折叠。
     // 必须排在 show_status_and_find **之后**：查找跳转、跳转到行就发生在那里面。排在前面的话

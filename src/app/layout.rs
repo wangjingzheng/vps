@@ -14,7 +14,11 @@ impl App {
         if !self.show_broadcast {
             return;
         }
-        let targets = self.sessions.iter().filter(|s| s.connected).count();
+        let targets = self
+            .sessions
+            .iter()
+            .filter(|s| s.connected && !s.ai_owned)
+            .count();
         let mut send = false;
         egui::Panel::top("broadcast")
             .frame(

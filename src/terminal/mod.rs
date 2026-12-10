@@ -154,14 +154,18 @@ pub struct Terminal {
     /// shell 集成（OSC 133）的 token：只认带 `aid=<它>` 的标记。None = 没注入过我们的片段，
     /// 一条 133 都不认（见 `set_integration_token`）。
     osc133_token: Option<String>,
-    /// 上一段喂给解析器的普通字节是否以 `ESC[2J` 结尾（`clear` 的 `[3J` 可能在下一包）。
-    ended_with_2j: bool,
+    /// 首次 `ui()` 是否已完成初始布局尺寸对齐（首次跳过 130ms resize 去抖，避免 PTY 先按 80×24 启动）。
+    has_initial_size: bool,
     /// OSC 通知限速窗口：(窗口起点, 窗口内已放行的条数)。
     notice_window: (std::time::Instant, u32),
     /// 上一次上报的鼠标移动：(行, 列, 按钮码)。同一格内的移动不重复上报。
     last_motion: Option<(u16, u16, u8)>,
+    /// 最近一次鼠标上报坐标（离开上报模式时用于合成释放事件）。
+    last_mouse_cell: (u16, u16),
     /// 离散滚轮路径（鼠标上报 / 备用屏转方向键）的亚行余量，攒够一行才发一步。
     wheel_accum: f32,
+    /// 水平滚轮余量（鼠标上报 66/67）。
+    wheel_accum_x: f32,
     /// 输入行影子已不可信（按过跟踪不了的键）：到下一次回车 / Ctrl+C 为止停用本地前缀历史。
     input_untracked: bool,
     /// 跨数据块暂存的不完整 UTF-8 尾字节（避免多字节中文被拆分后乱码）
@@ -346,10 +350,12 @@ impl Terminal {
             right_fwd: false,
             clipboard_note: None,
             osc133_token: None,
-            ended_with_2j: false,
+            has_initial_size: false,
             notice_window: (std::time::Instant::now(), 0),
             last_motion: None,
+            last_mouse_cell: (0, 0),
             wheel_accum: 0.0,
+            wheel_accum_x: 0.0,
             input_untracked: false,
             utf8_pending: Vec::new(),
             notice_tail: Vec::new(),
@@ -594,6 +600,10 @@ impl Terminal {
         self.last_output_at.is_some_and(|t| t.elapsed() >= d)
     }
 
+    pub fn last_output_at(&self) -> Option<std::time::Instant> {
+        self.last_output_at
+    }
+
     /// 本次（重）连以来用户一次键都没敲过。
     ///
     /// 自动注入（重连后 cd 回原目录）的**必要**前提。光靠「输出静止 + 用户停笔」分不清
@@ -628,6 +638,19 @@ impl Terminal {
         self.wheel_accum += raw_lines;
         let steps = self.wheel_accum.trunc();
         self.wheel_accum -= steps;
+        (steps as i32).clamp(-3, 3)
+    }
+
+    fn wheel_steps_x(&mut self, raw_cols: f32) -> i32 {
+        if raw_cols == 0.0 {
+            return 0;
+        }
+        if self.wheel_accum_x * raw_cols < 0.0 {
+            self.wheel_accum_x = 0.0;
+        }
+        self.wheel_accum_x += raw_cols;
+        let steps = self.wheel_accum_x.trunc();
+        self.wheel_accum_x -= steps;
         (steps as i32).clamp(-3, 3)
     }
 
@@ -695,13 +718,20 @@ impl Terminal {
     pub fn ui(&mut self, ui: &mut egui::Ui) -> Vec<u8> {
         // 从全局配色同步：任一终端切换后，所有终端下一帧统一生效
         self.theme = term_theme().load(std::sync::atomic::Ordering::Relaxed);
-        // Ctrl+Shift+F 切换终端内容搜索
-        if ui.input(|i| {
-            (i.modifiers.ctrl || i.modifiers.command) && i.modifiers.shift && i.key_pressed(Key::F)
-        }) {
+        // Ctrl+Shift+F 切换终端内容搜索（仅当终端或查找栏聚焦，或无其他文本控件占用键盘时响应）
+        let allow_find_shortcut =
+            self.prev_focused || self.find.is_some() || !ui.ctx().egui_wants_keyboard_input();
+        if allow_find_shortcut
+            && ui.input(|i| {
+                (i.modifiers.ctrl || i.modifiers.command)
+                    && i.modifiers.shift
+                    && i.key_pressed(Key::F)
+            })
+        {
             if self.find.is_some() {
                 self.find = None;
                 self.search_hl = None;
+                self.focus_req = true;
             } else {
                 self.find = Some(Find {
                     focus: true,
@@ -718,6 +748,7 @@ impl Terminal {
                     self.search_hl = None;
                     self.scrollback = 0;
                     self.parser.screen_mut().set_scrollback(0);
+                    self.focus_req = true;
                 }
                 FindAction::None => {}
             }
@@ -740,9 +771,9 @@ impl Terminal {
         let cell = Vec2::new(char_w, char_h);
 
         let avail = ui.available_size();
-        // 申请整块区域并捕获键盘/鼠标焦点
+        // 申请整块区域并捕获键盘/鼠标焦点（按下即聚焦，避免拖拽/鼠标上报模式下漏聚焦）
         let (rect, resp) = ui.allocate_exact_size(avail, Sense::click_and_drag());
-        if resp.clicked() {
+        if resp.clicked() || resp.is_pointer_button_down_on() {
             resp.request_focus();
         }
         if self.focus_req {
@@ -750,15 +781,20 @@ impl Terminal {
             self.focus_req = false;
         }
         let focused = resp.has_focus();
-        // 诊断：焦点变化时打印一次（IME 启用依赖终端持有焦点）
-        if focused != self.prev_focused {
-            log::debug!("terminal focus = {focused}");
-            self.prev_focused = focused;
+        let eff_focused = focused && ui.input(|i| i.focused);
+        let mut focus_out: Vec<u8> = Vec::new();
+        // 诊断：焦点变化时打印一次（DEC ?1004 焦点上报依赖有效焦点；IME 保持绑定控件持焦以防 X11 重建 IC 卡死）
+        if eff_focused != self.prev_focused {
+            log::debug!("terminal focus = {eff_focused}");
+            self.prev_focused = eff_focused;
+            if self.parser.screen().focus_reporting() {
+                focus_out.extend_from_slice(if eff_focused { b"\x1b[I" } else { b"\x1b[O" });
+            }
             // 组字状态自愈（失焦）：把还挂在屏幕上的组字预编辑清掉。输入法半路没了
             // （fcitx 崩溃/重启、远程桌面会话切换）时 `Disabled` 永远不会来，这截拼音
             // 就会一直画在光标处，看起来像终端花了。用户「重启输入法」这条自救路径
             // 必须能把界面恢复干净。
-            if !focused {
+            if !eff_focused {
                 self.ime_preedit.clear();
             }
             // 「被吞掉的 Ctrl+V」的判定靠一对跨事件的标记（见 collect_input）；按键按到一半
@@ -784,15 +820,16 @@ impl Terminal {
         }
 
         // 根据可用区域换算行列，必要时上报 resize（由调用方读 size 比较）。
-        // 去抖：拖拽窗口时尺寸每帧都变，稳定 ~130ms 后才真正 resize——避免普通屏每帧序列化+重建
-        // 解析器、以及向远端连发 SIGWINCH 触发 codex 等 TUI 反复重绘（表现为历史从头刷到尾）。
-        // 注意：worker 侧的 Resize 上报读的是 self.size()，本地推迟 resize 后上报自然一并去抖。
-        // 右侧 8pt 留给滚动条：不扣的话最右一列字符被滑块盖住，在那一列按下拖动还会被判成
-        // 拖滚动条、选不了文本。始终预留（而不是「有历史才留」），列数才不会随输出跳变。
+        // 首帧直接对齐真实尺寸（不走 130ms 去抖），让刚连接的 PTY 直接以真实行列启动；
+        // 后续窗口缩放走 130ms 去抖，避免拖窗时向远端连发 SIGWINCH。
         let new_cols = ((avail.x - 8.0) / char_w).floor().max(2.0) as u16;
         let new_rows = (avail.y / char_h).floor().max(1.0) as u16;
         const RESIZE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(130);
-        if (new_cols, new_rows) == (self.cols, self.rows) {
+        if !self.has_initial_size {
+            self.has_initial_size = true;
+            self.resize(new_cols, new_rows);
+            self.pending_resize = None;
+        } else if (new_cols, new_rows) == (self.cols, self.rows) {
             self.pending_resize = None; // 已是目标尺寸，无待决
         } else {
             let now = std::time::Instant::now();
@@ -840,20 +877,11 @@ impl Terminal {
         // 变成「越滚越快、停不下来」（这正是 claude code 里滚动特别快的根因）。本地像素级
         // 回滚（最后的 else 分支）仍用 smooth_scroll_delta，因为它要的就是这种连续平滑感。
         if resp.hovered() {
-            let (smooth, raw, zoom) = ui.input(|i| {
-                // smooth_scroll_delta 带惯性平滑：一次真实滚动会在其后连续多帧持续吐出衰减的
-                // 非零值。离散点击/按键语义的两条路径需要「这一帧真实发生了多少」，故从本帧
-                // 原始事件里自己累加（单位统一换算成「行」，与 char_h 步长口径一致）。
-                //
-                // Ctrl+滚轮缩放同样必须只看本帧真实事件、且用**事件自带的**修饰键状态
-                // （MouseWheel.modifiers 记录的是「该事件发生那一刻」的按键状态）：
-                // 之前用的是 `i.modifiers`（本帧末的全局状态）+ smooth（带惯性），于是
-                // 「滚完轮子后、惯性还在吐值的那几帧里按下 Ctrl」会凭空触发缩放——用户
-                // 只是滚动时顺手按了 Ctrl，界面却莫名放大/缩小（几率小，因为要恰好按在
-                // 惯性窗口内）。顺带也修掉了「一次 Ctrl+滚动被惯性放大成连续多帧、每帧
-                // 各缩放一级」的失控问题。
+            let (smooth, raw, raw_x, zoom, wheel_alt) = ui.input(|i| {
                 let mut raw_lines = 0.0f32;
+                let mut raw_cols = 0.0f32;
                 let mut zoom_lines = 0.0f32;
+                let mut alt_mod = false;
                 for ev in &i.events {
                     if let egui::Event::MouseWheel {
                         unit,
@@ -867,20 +895,26 @@ impl Terminal {
                             egui::MouseWheelUnit::Point => delta.y / char_h,
                             egui::MouseWheelUnit::Page => delta.y * rows as f32,
                         };
+                        let hcols = match unit {
+                            egui::MouseWheelUnit::Line => delta.x,
+                            egui::MouseWheelUnit::Point => delta.x / char_w,
+                            egui::MouseWheelUnit::Page => delta.x * cols as f32,
+                        };
                         if modifiers.ctrl || modifiers.command {
                             zoom_lines += lines;
                         } else {
                             raw_lines += lines;
+                            raw_cols += hcols;
+                            if modifiers.alt {
+                                alt_mod = true;
+                            }
                         }
                     }
                 }
-                (i.smooth_scroll_delta.y, raw_lines, zoom_lines)
+                (i.smooth_scroll_delta.y, raw_lines, raw_cols, zoom_lines, alt_mod)
             });
             let alt = self.parser.screen().alternate_screen();
             if raw != 0.0 {
-                // 诊断日志（RUST_LOG=debug 可见）：完整记录一次滚轮事件从「到达」到「落地」的
-                // 全过程状态，而不是只挑几个字段——否则没法回答"事件到底有没有到、走了哪条路、
-                // scrollback 是否真的变了"这几个关键问题（外部审查报告 5.3 的意见）。
                 log::debug!(
                     "term scroll: alt={alt} report_mouse={report_mouse} mmode={mmode:?} \
                      menc={menc:?} app_cursor={} raw={raw:.3} smooth={smooth:.2} char_h={char_h:.2} \
@@ -891,46 +925,65 @@ impl Terminal {
                 );
             }
             if zoom != 0.0 {
-                // 一次滚轮缺口 = 一级字号；不吃惯性尾巴（见上面 zoom_lines 的说明）
+                // 一次滚轮缺口 = 一级字号；不吃惯性尾巴
                 self.font_size = (self.font_size + zoom.signum() * 1.0).clamp(8.0, 32.0);
                 crate::store::save_term_font(self.font_size);
                 self.local_scroll_accum = 0.0; // 缩放不该顺带把余量带进回滚
                 self.wheel_accum = 0.0;
+                self.wheel_accum_x = 0.0;
             } else if report_mouse {
                 self.local_scroll_accum = 0.0; // 切换路径：旧余量不该带到鼠标上报语义里
-                let steps = self.wheel_steps(raw);
-                if steps != 0 {
-                    if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
-                        let (r, c) = cell_at(p);
-                        let cb = if steps > 0 { 64 } else { 65 };
-                        for _ in 0..steps.abs() {
-                            encode_mouse(menc, cb, c, r, true, &mut mouse_out);
+                // X10 (`?9` Press) 协议不支持滚轮与修饰键位
+                if mmode != vt100::MouseProtocolMode::Press {
+                    let steps = self.wheel_steps(raw);
+                    let steps_x = self.wheel_steps_x(raw_x);
+                    if steps != 0 || steps_x != 0 {
+                        if let Some(p) = ui.input(|i| i.pointer.hover_pos()) {
+                            let (r, c) = cell_at(p);
+                            let mod_bits = if wheel_alt { 8u8 } else { 0 };
+                            if steps != 0 {
+                                let cb = (if steps > 0 { 64 } else { 65 }) + mod_bits;
+                                for _ in 0..steps.abs() {
+                                    encode_mouse(menc, cb, c, r, true, &mut mouse_out);
+                                }
+                            }
+                            if steps_x != 0 {
+                                let cb = (if steps_x > 0 { 66 } else { 67 }) + mod_bits;
+                                for _ in 0..steps_x.abs() {
+                                    encode_mouse(menc, cb, c, r, true, &mut mouse_out);
+                                }
+                            }
                         }
                     }
                 }
-            } else if alt {
-                // 备用屏幕没有回滚历史（本地 set_scrollback 在这里是空操作），大多数不开
-                // 鼠标上报的全屏程序（less/htop 等）靠自己拦截方向键实现翻页/滚动——把滚轮转成
-                // 方向键转发过去；这只是经验性兼容策略，不是任何终端协议承诺的行为，具体某个
-                // TUI 是否真的把方向键当滚动用，以它自己的按键处理为准。
+            } else if alt
+                && self.parser.screen().alternate_scroll()
+                && mmode == vt100::MouseProtocolMode::None
+            {
+                // 备用屏幕且未显式关闭 `?1007`（Alternate Scroll Mode）、未开启鼠标上报时，
+                // 将滚轮转换为方向键转发（less/man/htop 等）。按住 Shift 临时绕过鼠标上报时不走此路。
                 self.local_scroll_accum = 0.0;
+                self.wheel_accum_x = 0.0;
                 let steps = self.wheel_steps(raw);
                 if steps != 0 {
-                    let key = if steps > 0 {
-                        b"\x1b[A".as_slice()
-                    } else {
-                        b"\x1b[B".as_slice()
+                    let app_cur = self.parser.screen().application_cursor();
+                    let key = match (steps > 0, app_cur) {
+                        (true, true) => b"\x1bOA".as_slice(),
+                        (true, false) => b"\x1b[A".as_slice(),
+                        (false, true) => b"\x1bOB".as_slice(),
+                        (false, false) => b"\x1b[B".as_slice(),
                     };
                     for _ in 0..steps.abs() {
                         mouse_out.extend_from_slice(key);
                     }
                 }
-            } else if smooth != 0.0 {
+            } else if smooth != 0.0 && !alt {
                 // 本地像素级回滚要的是连续平滑感，用 smooth_scroll_delta；但触控板/平滑滚轮
                 // 的单帧增量常常小于半个字符高度，逐帧 round 会让这些小增量永远舍入成 0、
                 // 白白丢掉（"滚了但纹丝不动"）。这里跨帧累计余量，凑够整行才真正移动
                 // scrollback，不足一行的部分留到下一帧继续累加，方向反转时自然抵消。
                 self.wheel_accum = 0.0;
+                self.wheel_accum_x = 0.0;
                 self.local_scroll_accum += smooth;
                 let whole_lines = (self.local_scroll_accum / char_h).trunc() as i64;
                 if whole_lines != 0 {
@@ -938,9 +991,6 @@ impl Terminal {
                     let nb = (self.scrollback as i64 + whole_lines)
                         .clamp(0, DEFAULT_SCROLLBACK as i64) as usize;
                     self.parser.screen_mut().set_scrollback(nb);
-                    // 回读 vt100 按「实际历史行数」钳制后的真实值：否则 self.scrollback 可能远超真实历史，
-                    // 之后要空滚很多步才重新移动视口（「死滚动」）。到达边界时顺带清空余量，避免
-                    // 继续同向空滚积累巨量余数（外部审查报告 5.1 的边界注意事项）。
                     let clamped = self.parser.screen().scrollback();
                     if clamped != nb {
                         self.local_scroll_accum = 0.0;
@@ -986,47 +1036,82 @@ impl Terminal {
             let term_layer = resp.layer_id;
             let ctx = ui.ctx().clone();
             let events = ui.input(|i| i.events.clone());
+            let cur_mods = ui.input(|i| i.modifiers);
             for ev in &events {
-                let egui::Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Secondary,
-                    pressed,
-                    modifiers,
-                } = ev
-                else {
-                    continue;
-                };
-                let mut cb = 2u8;
-                if modifiers.alt {
-                    cb += 8;
-                }
-                if modifiers.ctrl || modifiers.command {
-                    cb += 16;
-                }
-                let (r, c) = cell_at(*pos);
-                if *pressed {
-                    let on_top = rect.contains(*pos) && ctx.layer_id_at(*pos) == Some(term_layer);
-                    if modifiers.shift && mmode != vt100::MouseProtocolMode::None && on_top {
-                        self.right_fwd = true;
-                        encode_mouse(menc, cb, c, r, true, &mut mouse_out);
+                match ev {
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Secondary,
+                        pressed,
+                        modifiers,
+                    } => {
+                        let mut cb = 2u8;
+                        if mmode != vt100::MouseProtocolMode::Press {
+                            if modifiers.alt {
+                                cb += 8;
+                            }
+                            if modifiers.ctrl {
+                                cb += 16;
+                            }
+                        }
+                        let (r, c) = cell_at(*pos);
+                        if *pressed {
+                            let on_top =
+                                rect.contains(*pos) && ctx.layer_id_at(*pos) == Some(term_layer);
+                            if modifiers.shift && mmode != vt100::MouseProtocolMode::None && on_top
+                            {
+                                self.right_fwd = true;
+                                self.last_mouse_cell = (r, c);
+                                encode_mouse(menc, cb, c, r, true, &mut mouse_out);
+                            }
+                        } else if self.right_fwd {
+                            self.right_fwd = false;
+                            right_fwd_click = true;
+                            // 远端关闭鼠标上报（None）或处于 X10(Press) 时均不上报释放
+                            if !matches!(
+                                mmode,
+                                vt100::MouseProtocolMode::None | vt100::MouseProtocolMode::Press
+                            ) {
+                                let rel = if menc == vt100::MouseProtocolEncoding::Sgr {
+                                    cb
+                                } else {
+                                    3 + (cb - 2)
+                                };
+                                encode_mouse(menc, rel, c, r, false, &mut mouse_out);
+                            }
+                        }
                     }
-                } else if self.right_fwd {
-                    self.right_fwd = false;
-                    right_fwd_click = true;
-                    // X10(Press) 模式不上报释放；SGR 用原按钮码，传统编码用 3
-                    if mmode != vt100::MouseProtocolMode::Press {
-                        let rel = if menc == vt100::MouseProtocolEncoding::Sgr {
-                            cb
-                        } else {
-                            3 + (cb - 2)
-                        };
-                        encode_mouse(menc, rel, c, r, false, &mut mouse_out);
+                    // Shift+右键拖拽期间（Shift 仍按着，不走下方 report_mouse 分支）：补发右键移动事件
+                    egui::Event::PointerMoved(pos)
+                        if self.right_fwd
+                            && !report_mouse
+                            && matches!(
+                                mmode,
+                                vt100::MouseProtocolMode::ButtonMotion
+                                    | vt100::MouseProtocolMode::AnyMotion
+                            ) =>
+                    {
+                        let (r, c) = cell_at(*pos);
+                        self.last_mouse_cell = (r, c);
+                        let mut cb = 32 + 2u8;
+                        if cur_mods.alt {
+                            cb += 8;
+                        }
+                        if cur_mods.ctrl {
+                            cb += 16;
+                        }
+                        if self.last_motion != Some((r, c, cb)) {
+                            self.last_motion = Some((r, c, cb));
+                            encode_mouse(menc, cb, c, r, true, &mut mouse_out);
+                        }
                     }
+                    _ => {}
                 }
             }
         }
 
         if report_mouse {
+            self.sb_dragging = false;
             // 转发鼠标按键/移动给远端。注意：这些事件取自全局输入队列（未经 egui 分层命中），
             // 故须自行判定终端是否为该点最上层——否则弹窗（如「新建连接」）盖在终端上时，
             // 在弹窗内点击/双击会被透传到背后的鼠标上报程序（vim/tmux/htop）。
@@ -1044,38 +1129,34 @@ impl Terminal {
                         pressed,
                         modifiers,
                     } => {
-                        // 右键默认属于本地菜单（复制 / 粘贴 / 查找都在那里），不在这里转发；
-                        // Shift+右键转发给远端，见下面的右键转发块。
-                        //
-                        // 这里曾一度反过来（右键归远端、Shift+右键才是本地菜单）：而 Claude Code
-                        // 全屏模式 / codex / opencode 这类 TUI 一启动就开鼠标上报（`?1000h`
-                        // `?1006h`）又根本不处理右键——于是在它们里面右键既没有菜单、也没有
-                        // 任何反应，右键粘贴 / 复制 / 查找全部无路可走。转发右键带来的好处
-                        // （tmux / mc 的右键菜单）远小于这个代价；它们要用右键时按住 Shift。
                         let base = match button {
                             egui::PointerButton::Primary => 0u8,
                             egui::PointerButton::Middle => 1,
                             _ => continue,
                         };
-                        // 按下必须落在终端上；释放不管落在哪都要上报——只要这个键是在终端里
-                        // 按下的。拖到侧栏 / 窗口外松开时不报释放，远端的拖选就卡住了，我们
-                        // 自己也一直以为键还按着（之后划过终端就持续上报拖动）。
-                        if !(on_top(*pos) || (!*pressed && self.held_btns.held(base))) {
+                        // 按下必须落在终端上；释放必须配对在本终端内按下过的键（避免窗外按下拖入松开发孤立释放）。
+                        if (*pressed && !on_top(*pos))
+                            || (!*pressed && !self.held_btns.held(base))
+                        {
                             continue;
                         }
                         let (r, c) = cell_at(*pos); // 终端外的位置钳到边缘格
                         let mut cb = base;
-                        if modifiers.alt {
-                            cb += 8;
-                        }
-                        if modifiers.ctrl || modifiers.command {
-                            cb += 16;
+                        if mmode != vt100::MouseProtocolMode::Press {
+                            if modifiers.alt {
+                                cb += 8;
+                            }
+                            if modifiers.ctrl {
+                                cb += 16;
+                            }
                         }
                         if *pressed {
                             self.held_btns.press(base);
+                            self.last_mouse_cell = (r, c);
                             encode_mouse(menc, cb, c, r, true, &mut mouse_out);
                         } else {
                             self.held_btns.release(base);
+                            self.last_mouse_cell = (r, c);
                             // X10(Press) 模式不上报释放；SGR 用原按钮码，传统编码用 3
                             //（修饰键位照带，与 xterm 一致）
                             if mmode != vt100::MouseProtocolMode::Press {
@@ -1088,23 +1169,29 @@ impl Terminal {
                             }
                         }
                     }
-                    egui::Event::PointerMoved(pos) if on_top(*pos) => {
+                    egui::Event::PointerMoved(pos)
+                        if on_top(*pos) || self.held_btns.any() || self.right_fwd =>
+                    {
+                        let motion_base = if self.held_btns.any() {
+                            self.held_btns.motion_base()
+                        } else if self.right_fwd {
+                            Some(2)
+                        } else {
+                            None
+                        };
                         let motion = mmode == vt100::MouseProtocolMode::AnyMotion
                             || (mmode == vt100::MouseProtocolMode::ButtonMotion
-                                && self.held_btns.any());
+                                && motion_base.is_some());
                         if motion {
                             let (r, c) = cell_at(*pos);
-                            // 移动事件同样要带上当前 alt/ctrl（vim Ctrl+拖拽等）；多键
-                            // 同持时用最近按下仍按住的基码，而不是单槽退回默认 3。
-                            let mut cb = 32 + self.held_btns.motion_base().unwrap_or(3);
+                            self.last_mouse_cell = (r, c);
+                            let mut cb = 32 + motion_base.unwrap_or(3);
                             if cur_mods.alt {
                                 cb += 8;
                             }
-                            if cur_mods.ctrl || cur_mods.command {
+                            if cur_mods.ctrl {
                                 cb += 16;
                             }
-                            // 按单元格去重（xterm 只在跨格时上报）：同一格里挪几十像素不该
-                            // 给远端发几十条一模一样的坐标
                             if self.last_motion != Some((r, c, cb)) {
                                 self.last_motion = Some((r, c, cb));
                                 encode_mouse(menc, cb, c, r, true, &mut mouse_out);
@@ -1115,11 +1202,30 @@ impl Terminal {
                 }
             }
         } else {
-            // 没在上报（远端关了鼠标模式，或按着 Shift 临时本地选择）：按键状态不能留着。
-            // 否则按下后按住 Shift 再松开、或按住期间远端关了又开鼠标模式，都会让我们一直
-            // 以为键还按着。
+            // 离开鼠标上报（例如拖拽中途按下 Shift 切到本地选择）：若远端仍开着支持释放的鼠标模式，
+            // 先为还按着的键补发释放事件，避免 vim/tmux 永久卡在拖拽态。
+            if self.held_btns.any()
+                && !matches!(
+                    mmode,
+                    vt100::MouseProtocolMode::None | vt100::MouseProtocolMode::Press
+                )
+            {
+                let (r, c) = self.last_mouse_cell;
+                for base in 0u8..3 {
+                    if self.held_btns.held(base) {
+                        let rel = if menc == vt100::MouseProtocolEncoding::Sgr {
+                            base
+                        } else {
+                            3
+                        };
+                        encode_mouse(menc, rel, c, r, false, &mut mouse_out);
+                    }
+                }
+            }
             self.held_btns = HeldButtons::default();
-            self.last_motion = None;
+            if !self.right_fwd {
+                self.last_motion = None;
+            }
             // 拖动起点落在右侧滚动条上 → 拖滚动条；否则本地拖拽选择文本。
             // 拖拽需移动超过阈值才激活，此刻指针已离开真实按下点——路由判断（滚动条/文本）
             // 和选区锚点都必须用「按下位置」，否则起始处会被误判/漏选（与 editor.rs 的同类修法一致）。
@@ -1190,7 +1296,8 @@ impl Terminal {
                 char_h,
                 cell,
                 ppp,
-                focused,
+                focused: eff_focused,
+                widget_focused: focused,
                 report_mouse,
                 max_sb,
                 sb_w,
@@ -1397,11 +1504,8 @@ impl Terminal {
         if do_paste {
             match self.read_clipboard() {
                 Some(t) => {
-                    // 与键盘粘贴一致：贴进去的内容也记进输入行影子
-                    if !self.parser.screen().alternate_screen() && !self.input_untracked {
-                        self.input_line.push_str(&t);
-                        self.hist = None;
-                    }
+                    // 与键盘粘贴共用同一输入行影子追踪规则（含未开 bracketed paste 的多行粘贴保护）
+                    self.record_paste_line(&t);
                     out.extend_from_slice(&self.wrap_paste(t.as_bytes()))
                 }
                 // 剪贴板里没有文本：可能是一张图（截图工具刚截的），走「落地成文件再贴路径」。
@@ -1436,8 +1540,16 @@ impl Terminal {
         if do_paste || !mouse_out.is_empty() {
             self.note_user_input();
         }
-        // 鼠标上报字节（若有）
+        // 鼠标上报字节（若有）与 DEC ?1004 焦点上报（焦点事件不触发 scrollback 归零或用户输入时钟）：
+        // 获得焦点（\x1b[I）必须排在同帧键盘/鼠标事件之前，失去焦点（\x1b[O）排在之后。
         out.extend_from_slice(&mouse_out);
+        if !focus_out.is_empty() {
+            if eff_focused {
+                focus_out.extend_from_slice(&out);
+                return focus_out;
+            }
+            out.extend_from_slice(&focus_out);
+        }
         out
     }
 }

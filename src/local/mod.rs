@@ -40,6 +40,13 @@ pub async fn run(
         crate::pty_size::resolve_initial_pty_size(&mut cmd_rx, std::collections::VecDeque::new())
             .await;
 
+    if cmd_prelude.iter().any(|c| matches!(c, UiCommand::Disconnect)) {
+        sink.send(WorkerEvent::Disconnected(
+            crate::i18n::tr("已断开", "Disconnected").into(),
+        ));
+        return;
+    }
+
     let (master, mut child, out_rx, in_tx) = match spawn_pty(pty_cols, pty_rows) {
         Ok(v) => v,
         Err(e) => {
@@ -106,43 +113,23 @@ pub async fn run(
     // 否则子目录大小来不及记下来。
     let mut usage_level: Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)> = None;
     let mut usage_list: Option<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)> = None;
+    // 变更类本机文件操作走独立 FIFO 队列任务（不在终端退出时 abort，避免中断在途写入/复制留下半截损坏文件）；
+    // 只读类文件操作进 `read_tasks`，随终端退出统一中止。
+    let (mut_tx, mut mut_rx) = tokio::sync::mpsc::unbounded_channel::<UiCommand>();
+    {
+        let s = sink.clone();
+        tokio::spawn(async move {
+            while let Some(cmd) = mut_rx.recv().await {
+                files::handle(cmd, &s).await;
+            }
+        });
+    }
+    let mut read_tasks: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
 
     loop {
         tokio::select! {
             biased;
-            // PTY 输出 → 终端。通道关闭（None）= 读线程收到 EOF = shell 已退出。
-            chunk = out_rx.recv() => match chunk {
-                Some(bytes) => sink.send(WorkerEvent::TerminalData(bytes)),
-                None => {
-                    // 读线程 EOF = shell 已退出。退出码带给 UI：挂起的 AI 运行能拿到
-                    // finished=true + 真实退出码（exit 42 不再丢码），而不是笼统的断线。
-                    // portable_pty 的 ExitStatus 是自有结构体（不是 std 的枚举）：
-                    // exit_code() 直接给出码；被信号杀死时它记为 code=1。
-                    let code = child.wait().map(|s| s.exit_code() as i32).unwrap_or(-1);
-                    sink.send(WorkerEvent::ShellExited(code));
-                    sink.send(WorkerEvent::Disconnected(
-                        crate::i18n::tr("本机终端已退出", "Local terminal exited").into(),
-                    ));
-                    break;
-                }
-            },
-            _ = child_poll.tick() => {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        // 排空读线程已送出、尚未被 select 取走的残留输出
-                        while let Ok(bytes) = out_rx.try_recv() {
-                            sink.send(WorkerEvent::TerminalData(bytes));
-                        }
-                        let code = status.exit_code() as i32;
-                        sink.send(WorkerEvent::ShellExited(code));
-                        sink.send(WorkerEvent::Disconnected(
-                            crate::i18n::tr("本机终端已退出", "Local terminal exited").into(),
-                        ));
-                        break;
-                    }
-                    Ok(None) | Err(_) => {}
-                }
-            },
+            // 优先响应 UI 指令（Ctrl+C / Resize / Disconnect），避免 PTY 高吞吐刷屏饿死控制通路。
             cmd = async {
                 if let Some(c) = cmd_prelude.pop_front() {
                     Some(c)
@@ -156,8 +143,8 @@ pub async fn run(
                 }
                 Some(UiCommand::Resize { cols, rows }) => {
                     let _ = master.resize(PtySize {
-                        rows,
-                        cols,
+                        rows: rows.max(1),
+                        cols: cols.max(1),
                         pixel_width: 0,
                         pixel_height: 0,
                     });
@@ -193,11 +180,12 @@ pub async fn run(
                             crate::usage::run_local(kind, &run_flag, &progress)
                         })
                         .await;
-                        // 算完了就交回去。进子目录不会停掉这一次，已经算出来的大小要记下来。
+                        // 已取消的本地扫描不得把半截结果发回 UI 污染缓存。
                         match joined {
-                            Ok(Ok(body)) => {
+                            Ok(Ok(body)) if !watch.load(Ordering::Relaxed) => {
                                 s.send(WorkerEvent::UsageReady { id, result: Ok(body) });
                             }
+                            Ok(Ok(_)) => {}
                             Ok(Err(e)) if e.is_empty() || watch.load(Ordering::Relaxed) => {}
                             Ok(result) => s.send(WorkerEvent::UsageReady { id, result }),
                             Err(_) => {}
@@ -210,29 +198,91 @@ pub async fn run(
                     }
                 }
                 Some(UiCommand::Disconnect) | None => {
-                    // 主动断开 / UI 侧通道关闭：杀掉 shell 子进程并收尾。
-                    // `kill` 之后必须 `wait` 回收，否则每关一个本机标签就留一个僵尸进程
-                    // （上面的 EOF 分支本来就是这么做的，这里漏了）。
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    // 主动断开 / UI 侧通道关闭：放到阻塞线程池里杀掉并回收 shell 子进程，不阻塞 tokio worker。
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    })
+                    .await;
                     sink.send(WorkerEvent::Disconnected(
                         crate::i18n::tr("已断开", "Disconnected").into(),
                     ));
                     break;
                 }
-                // 文件浏览/读写/增删改（Phase 2）：交给本地文件处理器，独立任务执行不阻塞终端 I/O。
-                // 尚不支持的命令（传输/转发/进程/PDF 等）由 files::handle 内部忽略。
+                // 文件浏览/读写/增删改：变更类入 FIFO 串行通道（严格按到达顺序执行，且终端退出时不强杀在途写）；
+                // 只读类并行执行并随终端退出中止。
                 Some(other) => {
-                    let s = sink.clone();
-                    tokio::spawn(async move {
-                        files::handle(other, &s).await;
+                    while read_tasks.try_join_next().is_some() {}
+                    let is_mutation = matches!(
+                        other,
+                        UiCommand::WriteFile { .. }
+                            | UiCommand::Mkdir(_)
+                            | UiCommand::CreateFile(_)
+                            | UiCommand::Chmod { .. }
+                            | UiCommand::Rename { .. }
+                            | UiCommand::DeleteMany { .. }
+                            | UiCommand::CopyMove { .. }
+                    );
+                    if is_mutation {
+                        let _ = mut_tx.send(other);
+                    } else {
+                        let s = sink.clone();
+                        read_tasks.spawn(async move {
+                            files::handle(other, &s).await;
+                        });
+                    }
+                }
+            },
+            // PTY 输出 → 终端。通道关闭（None）= 读线程收到 EOF = shell 已退出。
+            chunk = out_rx.recv() => match chunk {
+                Some(bytes) => sink.send(WorkerEvent::TerminalData(bytes)),
+                None => {
+                    // 读线程 EOF：把阻塞 wait 挪到 blocking 线程，并在循环内持续监听 Disconnect，
+                    // 防止其它杂项命令（Resize/ListDir 等）先到达后丧失响应 Disconnect 的能力。
+                    let mut killer = child.clone_killer();
+                    let mut wait_task = tokio::task::spawn_blocking(move || {
+                        child.wait().map(|s| s.exit_code() as i32).unwrap_or(-1)
                     });
+                    let code = loop {
+                        tokio::select! {
+                            res = &mut wait_task => break res.unwrap_or(-1),
+                            cmd = cmd_rx.recv() => {
+                                if matches!(cmd, Some(UiCommand::Disconnect) | None) {
+                                    let _ = killer.kill();
+                                    break wait_task.await.unwrap_or(-1);
+                                }
+                            }
+                        }
+                    };
+                    sink.send(WorkerEvent::ShellExited(code));
+                    sink.send(WorkerEvent::Disconnected(
+                        crate::i18n::tr("本机终端已退出", "Local terminal exited").into(),
+                    ));
+                    break;
+                }
+            },
+            _ = child_poll.tick() => {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        // 排空读线程已送出、尚未被 select 取走的残留输出
+                        while let Ok(bytes) = out_rx.try_recv() {
+                            sink.send(WorkerEvent::TerminalData(bytes));
+                        }
+                        let code = status.exit_code() as i32;
+                        sink.send(WorkerEvent::ShellExited(code));
+                        sink.send(WorkerEvent::Disconnected(
+                            crate::i18n::tr("本机终端已退出", "Local terminal exited").into(),
+                        ));
+                        break;
+                    }
+                    Ok(None) | Err(_) => {}
                 }
             },
         }
     }
-    // 循环退出：停掉系统信息采样任务；master/in_tx 在此 drop → PTY 关闭、写线程结束；
-    // out_rx drop → 读线程下次发送失败退出。
+    // 循环退出：停掉只读文件任务与系统信息采样任务；变更类任务已脱离且 mut_tx 在此 drop，
+    // 让排队的写/改/复制自然收尾不留损坏文件；master/in_tx 在此 drop → PTY 关闭、写线程结束。
+    read_tasks.abort_all();
     for mut slot in [usage_level.take(), usage_list.take()] {
         if let Some((task, flag)) = slot.take() {
             flag.store(true, Ordering::Relaxed);
@@ -269,7 +319,7 @@ fn spawn_pty(
 ) -> anyhow::Result<(
     Box<dyn MasterPty + Send>,
     Box<dyn Child + Send + Sync>,
-    UnboundedReceiver<Vec<u8>>,
+    tokio::sync::mpsc::Receiver<Vec<u8>>,
     std::sync::mpsc::Sender<Vec<u8>>,
 )> {
     use std::io::{Read, Write};
@@ -284,13 +334,33 @@ fn spawn_pty(
         pixel_height: 0,
     })?;
 
-    // 组装 shell 命令：继承本进程环境（保证 PATH/HOME 等齐全），再显式声明终端能力。
+    // 组装 shell 命令：继承本进程环境（保证 PATH/HOME 等齐全），但剥离父终端/复用器私有变量
+    // （避免在本机终端里误报自己在 tmux/kitty/wezterm/iterm 内），再显式声明终端能力。
+    const STRIP_ENVS: &[&str] = &[
+        "TMUX",
+        "TMUX_PANE",
+        "KITTY_WINDOW_ID",
+        "KITTY_PID",
+        "WEZTERM_PANE",
+        "GHOSTTY_RESOURCES_DIR",
+        "ITERM_SESSION_ID",
+        "VTE_VERSION",
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+    ];
     let mut cmd = CommandBuilder::new(default_shell());
+    // portable_pty::CommandBuilder::new 会预填整个继承环境，必须先 env_clear 再按白名单重建，
+    // 否则仅跳过 cmd.env 不会把 TMUX/KITTY_WINDOW_ID 等父终端变量剥离掉。
+    cmd.env_clear();
     for (k, v) in std::env::vars() {
-        cmd.env(k, v);
+        if !STRIP_ENVS.iter().any(|&s| s.eq_ignore_ascii_case(&k)) {
+            cmd.env(k, v);
+        }
     }
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
+    cmd.env("TERM_PROGRAM", "iShell");
+    cmd.env("TERM_PROGRAM_VERSION", env!("CARGO_PKG_VERSION"));
     if let Some(home) = home_dir() {
         cmd.cwd(home);
     }
@@ -303,14 +373,15 @@ fn spawn_pty(
     let mut writer = pair.master.take_writer()?;
     let master = pair.master;
 
-    let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    // 有界通道 + blocking_send：把背压真正传回内核 PTY，防止 `yes` 等刷屏命令无限涨内存 OOM。
+    let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(128);
     std::thread::spawn(move || {
         let mut buf = [0u8; 8192];
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break, // EOF 或读错误：shell 已退出
                 Ok(n) => {
-                    if out_tx.send(buf[..n].to_vec()).is_err() {
+                    if out_tx.blocking_send(buf[..n].to_vec()).is_err() {
                         break; // 下游已关闭
                     }
                 }

@@ -104,16 +104,15 @@ impl Terminal {
     /// 仅在「主屏且远端未接管键盘」时由 input.rs 调用（vim 等程序下该组合键需透传）。
     pub(super) fn shift_select(&mut self, key: egui::Key) {
         use egui::Key;
-        // 键盘交互先回底（与「输入即回底」的既有行为一致）——回看中光标位置的
-        // 绝对行换算会错（光标属于当前屏幕区而非历史区）
-        if self.scrollback != 0 {
-            self.parser.screen_mut().set_scrollback(0);
-            self.scrollback = 0;
-        }
         let (rows, cols) = (self.rows as usize, self.cols);
-        // 首次按下：锚定终端光标处（无选区时 Shift+点击/拖动已建的选区上继续扩展亦可）
+        // 首次按下：先回底再锚定终端光标处（回看历史中光标坐标只属于实时屏幕区）；
+        // 已有选区时允许在当前视口直接扩展，不强行跳回底部。
         if self.sel_anchor.is_none() {
-            let (cr, cc) = self.parser.screen().cursor_position();
+            if self.scrollback != 0 {
+                self.parser.screen_mut().set_scrollback(0);
+                self.scrollback = 0;
+            }
+            let (cr, cc) = self.cursor_cell();
             let a = self.abs_of_view(cr);
             self.sel_anchor = Some((a, cc));
             self.sel_cursor = Some((a, cc));

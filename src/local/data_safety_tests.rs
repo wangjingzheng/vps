@@ -293,6 +293,7 @@ fn a_skipped_move_leaves_both_sides_untouched() {
 /// `remove_file` 本身就是 lstat 语义（前者对符号链接直接报错、不肯递归进去）。也就是说
 /// 当前实现是双保险。留着它是因为：一旦将来有人改成手写递归删除、或先 `canonicalize`
 /// 再删，std 那层保护就没了，这条会立刻炸。别因为"它现在总是绿的"就删掉。
+#[cfg(unix)]
 #[test]
 fn deleting_a_symlink_never_touches_its_target() {
     let tmp = TmpDir::new("ds-symdel");
@@ -330,6 +331,7 @@ fn deleting_a_symlink_never_touches_its_target() {
 
 /// 复制一条符号链接：复制的是**链接本身**，不能顺着它把目标内容写到别处，
 /// 更不能改动目标。
+#[cfg(unix)]
 #[test]
 fn copying_a_symlink_does_not_write_through_to_its_target() {
     let tmp = TmpDir::new("ds-symcopy");
@@ -418,6 +420,7 @@ fn read_only_operations_never_modify_anything() {
 
 /// 在只读目录 `locked/` 里放（或不放）一个文件，保存 `REPLACEMENT` 进去，返回
 /// (保存后的文件内容, 收到的保存结果事件, 目录里的文件名)。
+#[cfg(unix)]
 fn save_into_read_only_dir(
     tag: &str,
     existing: Option<u32>,
@@ -465,6 +468,7 @@ fn save_into_read_only_dir(
     (std::fs::read(&target).ok(), result, names, notices)
 }
 
+#[cfg(unix)]
 fn running_as_root() -> bool {
     // root 会无视权限位，那种环境下这几条测不了
     let root = unsafe { libc::geteuid() } == 0;
@@ -476,6 +480,7 @@ fn running_as_root() -> bool {
 
 /// 目录只读但文件本身可写：事务写做不了，退化成直接覆盖写，并带上「非原子」标记让 UI
 /// 提示。新内容比旧的短——尾巴必须截掉。
+#[cfg(unix)]
 #[test]
 fn a_read_only_directory_falls_back_to_writing_in_place() {
     if running_as_root() {
@@ -494,6 +499,7 @@ fn a_read_only_directory_falls_back_to_writing_in_place() {
 
 /// 钉子不是门禁：只读文件带不带 truncate 都打不开，「先截断再写」的回归在这里测不出来。
 /// 目录只读、文件也只读：保存必须失败，原文件原封不动——绝不能先截断再发现写不进去。
+#[cfg(unix)]
 #[test]
 fn a_failed_save_leaves_the_original_file_intact() {
     if running_as_root() {
@@ -510,6 +516,7 @@ fn a_failed_save_leaves_the_original_file_intact() {
 
 /// 钉子不是门禁：不带 create 的 open 本来也建不出文件。
 /// 目录只读、目标不存在（新建）：不退化，保存失败，什么都不留下。
+#[cfg(unix)]
 #[test]
 fn a_new_file_in_a_read_only_directory_is_not_created() {
     if running_as_root() {
@@ -519,4 +526,107 @@ fn a_new_file_in_a_read_only_directory_is_not_created() {
     assert_eq!(content, None);
     assert!(matches!(result, Some(WorkerEvent::FileSaveFailed { .. })));
     assert!(names.is_empty(), "留下了文件：{names:?}");
+}
+
+/// C2 回归：把目录覆盖复制到「目标处是一个指向外部目录的符号链接」时，必须先解绑该符号链接，
+/// 绝不能顺着符号链接把文件写进外部目录。
+#[cfg(unix)]
+#[test]
+fn copying_dir_over_symlink_to_dir_does_not_write_through() {
+    let tmp = TmpDir::new("ds-symdst");
+    let outside = tmp.0.join("outside");
+    std::fs::create_dir_all(&outside).expect("mkdir outside");
+    std::fs::write(outside.join("keep.txt"), b"OUTSIDE").expect("w");
+
+    let src = tmp.0.join("src").join("proj");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    std::fs::write(src.join("new.txt"), b"NEW").expect("w");
+
+    let dst_parent = tmp.0.join("dst");
+    std::fs::create_dir_all(&dst_parent).expect("mkdir dst");
+    let dst_link = dst_parent.join("proj");
+    std::os::unix::fs::symlink(&outside, &dst_link).expect("symlink");
+
+    run_copy_move(&[src], &dst_parent, false, ConflictPolicy::Overwrite);
+
+    // 外部目录不能被写入 new.txt，且原有 keep.txt 完好
+    assert!(!outside.join("new.txt").exists(), "顺着目标软链写穿到了外部目录");
+    assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"OUTSIDE");
+    // 目标处应已变成真实目录，包含 new.txt
+    assert!(!std::fs::symlink_metadata(&dst_link).unwrap().file_type().is_symlink());
+    assert_eq!(std::fs::read(dst_link.join("new.txt")).unwrap(), b"NEW");
+}
+
+/// H2 回归：重命名目标已存在不同文件时必须拒绝，不得静默覆盖目标文件。
+#[test]
+fn rename_refuses_to_overwrite_existing_target() {
+    let tmp = TmpDir::new("ds-rename-no-clobber");
+    let a = tmp.0.join("a.txt");
+    let b = tmp.0.join("b.txt");
+    std::fs::write(&a, b"AAA").expect("a");
+    std::fs::write(&b, b"BBB").expect("b");
+
+    let (sink, rx) = test_sink();
+    block_on(rename(
+        &a.to_string_lossy(),
+        &b.to_string_lossy(),
+        &sink,
+    ));
+
+    assert_eq!(std::fs::read(&a).unwrap(), b"AAA");
+    assert_eq!(std::fs::read(&b).unwrap(), b"BBB");
+    let failed = rx.try_iter().any(|e| match e {
+        WorkerEvent::OpDone { message, .. } => {
+            message.contains("失败") || message.to_ascii_lowercase().contains("failed")
+        }
+        _ => false,
+    });
+    assert!(failed, "覆盖已存在目标的重命名应当失败");
+}
+
+/// H3 回归：目录内含指向目标的硬链接时，覆盖复制不得把源文件截断为 0 字节。
+#[cfg(unix)]
+#[test]
+fn copy_dir_containing_hardlink_never_truncates() {
+    let tmp = TmpDir::new("ds-hardlink");
+    let src_dir = tmp.0.join("src").join("d");
+    let dst_parent = tmp.0.join("dst");
+    let dst_dir = dst_parent.join("d");
+    std::fs::create_dir_all(&src_dir).expect("src");
+    std::fs::create_dir_all(&dst_dir).expect("dst");
+    let f_src = src_dir.join("same.txt");
+    let f_dst = dst_dir.join("same.txt");
+    std::fs::write(&f_src, b"IMPORTANT DATA").expect("w");
+    std::fs::hard_link(&f_src, &f_dst).expect("hard_link");
+
+    run_copy_move(&[src_dir], &dst_parent, false, ConflictPolicy::Overwrite);
+
+    assert_eq!(
+        std::fs::read(&f_src).unwrap(),
+        b"IMPORTANT DATA",
+        "硬链接覆盖复制把文件截断成了 0 字节"
+    );
+}
+
+/// M2 回归：带 UTF-16LE BOM 的纯文本文件含大量 NUL 字节，不应被误判为二进制拒绝打开。
+#[test]
+fn utf16_bom_text_file_is_not_rejected_as_binary() {
+    let tmp = TmpDir::new("ds-utf16");
+    let f = tmp.0.join("hello.txt");
+    let mut bytes = vec![0xFFu8, 0xFE]; // UTF-16LE BOM
+    for u in "Hello 世界".encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&f, &bytes).expect("w");
+
+    let (sink, rx) = test_sink();
+    block_on(read_file(&f.to_string_lossy(), false, None, 1, &sink));
+
+    let opened = rx.try_iter().any(|e| {
+        matches!(
+            e,
+            WorkerEvent::FileOpened { content, .. } if content == "Hello 世界"
+        )
+    });
+    assert!(opened, "UTF-16LE BOM 文本文件不应被 NUL 检查误拒");
 }

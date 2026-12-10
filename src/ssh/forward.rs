@@ -49,9 +49,56 @@ async fn run_remote_forward(
         spec.bind_host.clone()
     };
     let want_port = spec.bind_port as u32;
+    // 预登记守卫：仅当该 (listen, want_port) 当前为空位时预插，避免覆盖或失败时误删正在运行的
+    // 同端口转发；同时挂在 RAII Drop 上，若在 `tcpip_forward` 挂起期间被 RemoveForward abort，
+    // 自动回滚摘除、绝不泄漏路由表条目。
+    struct PreInsertGuard {
+        remote_fwds: RemoteFwdTable,
+        key: Option<(String, u32)>,
+        target: (String, u16),
+    }
+    impl Drop for PreInsertGuard {
+        fn drop(&mut self) {
+            if let Some(k) = self.key.take() {
+                let mut map = self.remote_fwds.lock().unwrap_or_else(|e| e.into_inner());
+                if map.get(&k) == Some(&self.target) {
+                    map.remove(&k);
+                }
+            }
+        }
+    }
+    let mut pre_guard = {
+        let target = (local_host.clone(), local_port);
+        let inserted = if want_port != 0 {
+            let mut map = remote_fwds.lock().unwrap_or_else(|e| e.into_inner());
+            let k = (listen.clone(), want_port);
+            if let std::collections::hash_map::Entry::Vacant(v) = map.entry(k.clone()) {
+                v.insert(target.clone());
+                Some(k)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        PreInsertGuard {
+            remote_fwds: remote_fwds.clone(),
+            key: inserted,
+            target,
+        }
+    };
     let bound = match handle.tcpip_forward(listen.clone(), want_port).await {
-        Ok(p) => p,
+        // RFC 4254 §7.1：客户端请求非 0 端口时，服务端 SSH_MSG_REQUEST_SUCCESS 不带端口载荷，
+        // russh 会返回 Ok(0)；仅当 want_port == 0（动态分配）时响应才携带真实分配端口。
+        Ok(p) => {
+            if p == 0 && want_port != 0 {
+                want_port
+            } else {
+                p
+            }
+        }
         Err(e) => {
+            drop(pre_guard);
             sink.send(WorkerEvent::ForwardStatus {
                 id: spec.id,
                 ok: false,
@@ -67,8 +114,14 @@ async fn run_remote_forward(
     };
     let key = (listen.clone(), bound);
     {
-        let mut map = remote_fwds.lock().unwrap_or_else(|e| e.into_inner());
-        map.insert(key.clone(), (local_host.clone(), local_port));
+        if pre_guard.key.as_ref() == Some(&key) {
+            // 监听端口与预登记一致：解除预登记回滚，交给下方 Guard 接管生命周期
+            pre_guard.key = None;
+        } else {
+            drop(pre_guard);
+            let mut map = remote_fwds.lock().unwrap_or_else(|e| e.into_inner());
+            map.insert(key.clone(), (local_host.clone(), local_port));
+        }
     }
     let label = format!("{listen}:{bound} ← {local_host}:{local_port}");
     sink.send(WorkerEvent::ForwardStatus {

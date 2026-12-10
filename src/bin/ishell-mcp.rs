@@ -48,16 +48,28 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// 找到的连接信息。
 #[cfg(unix)]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Launch {
     endpoint: std::path::PathBuf,
     key: String,
 }
 
-/// 当前用户的家目录：先看 `$HOME`，没有（agent 过滤了环境）就问系统的用户数据库。
+#[cfg(unix)]
+impl std::fmt::Debug for Launch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Launch")
+            .field("endpoint", &self.endpoint)
+            .field("key", &"[REDACTED]")
+            .finish()
+    }
+}
+
+/// 当前用户的家目录：先看 `$HOME`，没有（agent 过滤了环境）或无效就问系统的用户数据库。
 #[cfg(unix)]
 fn home_dir() -> Option<std::path::PathBuf> {
-    if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+    if let Some(h) = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty() && std::path::Path::new(h).is_absolute())
+    {
         return Some(h.into());
     }
     let mut buf = vec![0u8; 4096];
@@ -84,15 +96,27 @@ fn home_dir() -> Option<std::path::PathBuf> {
 /// 在共享目录里放个文件冒充」和「权限被改宽后被别人换了内容」。
 #[cfg(unix)]
 fn load_session_file(path: &std::path::Path) -> Option<String> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path).ok()?;
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    // 单次 O_NOFOLLOW | O_NONBLOCK 打开后在 fd 上 fstat，消除 symlink_metadata → read_to_string 的 TOCTOU
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let meta = f.metadata().ok()?;
     if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
         return None;
     }
     if meta.len() > 4096 {
         return None;
     }
-    std::fs::read_to_string(path).ok()
+    let mut buf = Vec::with_capacity(meta.len() as usize);
+    f.take(4097).read_to_end(&mut buf).ok()?;
+    if buf.len() > 4096 {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// 登记晚于 agent 启动的最长等待。iShell 连上后要探测 HOME、注册反向转发、跑登记脚本（正常几百毫秒，慢链路上可达数秒；iShell 侧最多重试约 6 秒、单次执行上限 15 秒），
@@ -116,7 +140,7 @@ fn resolve_launch() -> Result<Launch, String> {
             Err(e) => {
                 // 被 Codex 共享后台服务拉起的进程永远不会有登记，不必等。
                 if std::time::Instant::now() >= deadline || e.hopeless {
-                    return Err(e.message);
+                    return Err(e.into_message());
                 }
                 std::thread::sleep(REGISTRATION_POLL);
             }
@@ -126,16 +150,34 @@ fn resolve_launch() -> Result<Launch, String> {
 
 #[cfg(unix)]
 struct NoSession {
-    message: String,
-    /// 祖先里有 `app-server`：再等也不会有登记。
+    chain: Vec<u32>,
+    dir: Option<std::path::PathBuf>,
+    /// 祖先里有 `app-server` 或无家目录：再等也不会有登记。
     hopeless: bool,
+}
+
+#[cfg(unix)]
+impl NoSession {
+    /// 仅在真正放弃等待、要返回错误时才构造完整诊断文案（避免宽限期内每 500ms 读目录和多次调 `ps`）。
+    fn into_message(self) -> String {
+        let Some(dir) = self.dir else {
+            return no_session_message(&[], "（找不到家目录）");
+        };
+        let sess_state = match std::fs::read_dir(&dir).map(|rd| rd.count()) {
+            Err(_) => "会话目录不存在（这台机器上没有任何 iShell 登记过）",
+            Ok(0) => "会话目录是空的",
+            Ok(_) => "会话目录里有别的终端的登记，但没有一个属于你的祖先进程",
+        };
+        no_session_message(&self.chain, sess_state)
+    }
 }
 
 #[cfg(unix)]
 fn resolve_launch_once() -> Result<Launch, NoSession> {
     let Some(home) = home_dir() else {
         return Err(NoSession {
-            message: no_session_message(&[], "（找不到家目录）"),
+            chain: Vec::new(),
+            dir: None,
             hopeless: true,
         });
     };
@@ -147,14 +189,10 @@ fn resolve_launch_once() -> Result<Launch, NoSession> {
             key: rec.key,
         }),
         Err(chain) => {
-            let sess_state = match std::fs::read_dir(&dir).map(|rd| rd.count()) {
-                Err(_) => "会话目录不存在（这台机器上没有任何 iShell 登记过）",
-                Ok(0) => "会话目录是空的",
-                Ok(_) => "会话目录里有别的终端的登记，但没有一个属于你的祖先进程",
-            };
             let hopeless = chain.iter().any(|&p| cmdline_has_word(p, "app-server"));
             Err(NoSession {
-                message: no_session_message(&chain, sess_state),
+                chain,
+                dir: Some(dir),
                 hopeless,
             })
         }
@@ -238,21 +276,23 @@ fn cmdline_has_word(pid: u32, word: &str) -> bool {
 #[cfg(unix)]
 fn write_diag(line: &str) {
     use std::io::Write;
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     let Some(home) = home_dir() else {
         return;
     };
     let dir = home.join(".ishell-mcp");
     // 目录、文件都只给本人读写（iShell 登记会话时建这个目录也是 0700）
     let _ = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir);
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
     let path = dir.join("diag.log");
-    let too_big = std::fs::metadata(&path).is_ok_and(|m| m.len() > 64 * 1024);
+    let too_big = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 64 * 1024);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .append(!too_big)
         .truncate(too_big)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&path);
     if let Ok(mut f) = file {
         let secs = std::time::SystemTime::now()
@@ -307,10 +347,20 @@ async fn connect_endpoint(l: &Launch) -> Result<UnixStream, String> {
 
 /// 握手成功后得到的东西。
 #[cfg(unix)]
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct Granted {
     ticket: String,
     peer: mcp_protocol::Peer,
+}
+
+#[cfg(unix)]
+impl std::fmt::Debug for Granted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Granted")
+            .field("ticket", &"[REDACTED]")
+            .field("peer", &self.peer)
+            .finish()
+    }
 }
 
 /// 本进程的连接凭据：握手一次、之后每条请求都带。**只有「还没握手」和「握手成功」两种状态**；
@@ -457,12 +507,12 @@ async fn connect_with(
     l: &Launch,
     slot: &tokio::sync::Mutex<Option<Granted>>,
 ) -> Result<(UnixStream, String), String> {
+    let mut connected_banner: Option<String> = None;
     let ticket = {
         let mut g = slot.lock().await;
         if g.is_none() {
             let granted = handshake(l).await?;
-            // 不用 `eprintln!`：stderr 被关掉时它会 panic，这次工具调用就再也收不到回应。
-            log_stderr(&format!(
+            connected_banner = Some(format!(
                 "ishell-mcp: 已连接 iShell（主机 {}，运行 {}）",
                 granted.peer.host, granted.peer.run
             ));
@@ -470,6 +520,10 @@ async fn connect_with(
         }
         g.as_ref().map(|g| g.ticket.clone()).unwrap_or_default()
     };
+    if let Some(banner) = connected_banner {
+        // 释放 GRANTED 锁后再写 stderr，避免阻塞管道拖住其它并发请求；不用 `eprintln!`（stderr 关闭会 panic）。
+        log_stderr(&banner);
+    }
     let stream = connect_endpoint(l).await?;
     Ok((stream, ticket))
 }
@@ -510,60 +564,113 @@ fn request_lines(id: u64, ticket: &str, kind: McpReqKind) -> Result<String, Stri
     Ok(format!("{bearer}\n{request}"))
 }
 
+/// 单条业务响应行的上限（128 MiB，远高于 GUI 文本返回上限 200 KB，防异常对端无界灌内存）。
+#[cfg(unix)]
+const MAX_RESP_LINE_BYTES: usize = 128 * 1024 * 1024;
+
+#[cfg(unix)]
+enum ExchangeErr {
+    /// GUI 正常回包但业务层面失败（凭据有效，不应清空凭据也不应重试）。
+    App(String),
+    /// 对端未回任何响应行就断开（凭据可能被淘汰或隧道瞬间抖动）。
+    SilentDisconnect(String),
+    /// 写入/超时/解析等传输错误。
+    Transport(String),
+}
+
+#[cfg(all(test, unix))]
+impl ExchangeErr {
+    fn into_message(self) -> String {
+        match self {
+            Self::App(m) | Self::SilentDisconnect(m) | Self::Transport(m) => m,
+        }
+    }
+}
+
 /// 在一条已建立的连接上完成一问一答：写凭据行 + 请求行，读一行响应 JSON。
 ///
 /// `origin`（可读来源）仅供 iShell 在会话旁标注「谁开的」，不是身份；身份只来自 `ticket`
 /// （绑定了握手时声明的 actor，iShell 以它为准）。
 #[cfg(unix)]
+async fn exchange_inner(
+    stream: UnixStream,
+    ticket: String,
+    kind: McpReqKind,
+    response_timeout: std::time::Duration,
+) -> Result<McpReqResult, ExchangeErr> {
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let (r, mut w) = stream.into_split();
+    let mut line = request_lines(id, &ticket, kind).map_err(ExchangeErr::Transport)?;
+    line.push('\n');
+    // 大请求（如多 MB 的 write_file）经跨网 SSH 反向隧道发送时不能用固定短超时，按载荷大小线性放宽。
+    let write_timeout = CONNECT_WRITE_TIMEOUT.max(
+        std::time::Duration::from_secs(30)
+            + std::time::Duration::from_secs((line.len() as u64) / (256 * 1024)),
+    );
+    tokio::time::timeout(write_timeout, w.write_all(line.as_bytes()))
+        .await
+        .map_err(|_| ExchangeErr::Transport("发送请求给 iShell 超时".to_string()))?
+        .map_err(|e| ExchangeErr::Transport(e.to_string()))?;
+    let mut reader = BufReader::new(r);
+    let resp_line = tokio::time::timeout(
+        response_timeout,
+        mcp_protocol::read_line_bounded(&mut reader, MAX_RESP_LINE_BYTES),
+    )
+    .await
+    .map_err(|_| {
+        ExchangeErr::Transport(
+            "等待 iShell 响应超时（远超请求本身的 timeout_ms，可能是 GUI 卡死或连接异常）"
+                .to_string(),
+        )
+    })?;
+    let Some(resp_line) = resp_line else {
+        return Err(ExchangeErr::SilentDisconnect(
+            "iShell 没有应答就断开了连接：连接凭据无效（通常是 iShell 重启过）或反向隧道中断。\
+             若为有副作用的操作，无法确认是否已执行，请勿盲目重试，先用只读工具核实状态；\
+             若 iShell 已重启请在 iShell 终端里重新启动 AI。"
+                .into(),
+        ));
+    };
+    let resp: McpResponse = serde_json::from_str(resp_line.trim())
+        .map_err(|e| ExchangeErr::Transport(e.to_string()))?;
+    resp.result.map_err(ExchangeErr::App)
+}
+
+#[cfg(all(test, unix))]
 async fn exchange(
     stream: UnixStream,
     ticket: String,
     kind: McpReqKind,
     response_timeout: std::time::Duration,
 ) -> Result<McpReqResult, String> {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let (r, mut w) = stream.into_split();
-    let mut line = request_lines(
-        id,
-        &ticket,
-        kind,
-    )?;
-    line.push('\n');
-    tokio::time::timeout(CONNECT_WRITE_TIMEOUT, w.write_all(line.as_bytes()))
+    exchange_inner(stream, ticket, kind, response_timeout)
         .await
-        .map_err(|_| "发送请求给 iShell 超时".to_string())?
-        .map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(r);
-    let mut resp_line = String::new();
-    let read = tokio::time::timeout(response_timeout, reader.read_line(&mut resp_line))
-        .await
-        .map_err(|_| {
-            "等待 iShell 响应超时（远超请求本身的 timeout_ms，可能是 GUI 卡死或连接异常）"
-                .to_string()
-        })?
-        .map_err(|e| e.to_string())?;
-    if read == 0 {
-        return Err(
-            "iShell 没有应答就断开了连接：连接凭据无效（iShell 重启过，或凭据已被淘汰——极少见），\
-             或 iShell 正在退出。请在 iShell 终端里重新启动 AI。"
-                .into(),
-        );
-    }
-    let resp: McpResponse = serde_json::from_str(resp_line.trim()).map_err(|e| e.to_string())?;
-    resp.result
+        .map_err(ExchangeErr::into_message)
 }
 
-/// 本地 socket connect/写请求的超时：正常情况下应该是瞬时的（同机 Unix socket，GUI 活着的
-/// 话），卡住这么久基本可以断定对端有问题，没必要陪它无限等。
-const CONNECT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// socket connect / 认证握手每一步的超时：同机 Unix socket 几乎瞬时，但反向转发的 socket
+/// 背后是跨广域网且与终端/SFTP 复用的 SSH 通道，与服务端 `AUTH_LINE_TIMEOUT_REMOTE`（15s）对齐。
+const CONNECT_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// 等 GUI 写出传输判定的上限。必须 **长于** GUI 侧 `VERDICT_TIMEOUT`（30s）：判定本身
-/// 只在字节流发完后才产生，慢主机上 worker 收尾可能超过 5s 的 connect 超时，agent 会误报
+/// 只在字节流发完后才产生，慢主机上 worker 收尾可能超过 connect 超时，agent 会误报
 /// 「等待 iShell 的传输判定超时」而 GUI 其实还在 30s 窗口内。
 const VERDICT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 /// 等响应的超时：某些调用（run_command/poll_run/write_file/read_file）自带 timeout_ms，
 /// GUI 侧已经把它 clamp 到最长 24 小时——这里给一个比那个上限稍宽松的兜底，只用来防
 /// "GUI 卡死/半关闭连接导致这次工具调用永远挂起"，不应该在正常使用中被触发。
 const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25 * 60 * 60);
+
+/// 是否是严格只读幂等请求：仅这类请求在遇到瞬时隧道断连/凭据淘汰时允许自动重试一次。
+#[cfg(unix)]
+fn is_idempotent_read(kind: &McpReqKind) -> bool {
+    matches!(
+        kind,
+        McpReqKind::ListSessions
+            | McpReqKind::ListSavedConnections
+            | McpReqKind::ReadScreen { .. }
+            | McpReqKind::ReadHistory { .. }
+    )
+}
 
 /// 连接 iShell 主进程的本地 socket，发一条请求、等一行 JSON 响应（一次连接=一问一答）。
 /// 整套本地 IPC 建立在 Unix domain socket 上（tokio 的 UnixListener/UnixStream 只在 unix
@@ -572,8 +679,57 @@ const RESPONSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(25 
 /// 在所有平台上都能正常编译。
 #[cfg(unix)]
 async fn call(kind: McpReqKind) -> Result<McpReqResult, String> {
-    let (stream, ticket) = connect_bound().await?;
-    exchange(stream, ticket, kind, RESPONSE_TIMEOUT).await
+    let retryable = is_idempotent_read(&kind);
+    let max_attempts = if retryable { 2 } else { 1 };
+    let mut pending_kind = Some(kind);
+    let mut last_err = String::new();
+    for attempt in 0..max_attempts {
+        let req_kind = if attempt + 1 < max_attempts {
+            pending_kind.as_ref().expect("kind available").clone()
+        } else {
+            pending_kind.take().expect("kind available")
+        };
+        let (stream, ticket) = match connect_bound().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                last_err = e;
+                if attempt + 1 < max_attempts {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        };
+        match exchange_inner(stream, ticket, req_kind, RESPONSE_TIMEOUT).await {
+            Ok(res) => return Ok(res),
+            Err(ExchangeErr::App(msg)) => return Err(msg),
+            Err(ExchangeErr::SilentDisconnect(msg)) => {
+                // 既定规则：不清空凭据、不重握手（见 `connect_bound` 文档）。
+                // 仅严格只读调用在短暂隧道抖动时用同一缓存凭据重试一次；有副作用调用绝不重试。
+                last_err = if retryable {
+                    "iShell 没有应答就断开了连接：连接凭据无效（通常是 iShell 重启过）或反向隧道中断；\
+                     若 iShell 已重启请在 iShell 终端里重新启动 AI。"
+                        .into()
+                } else {
+                    msg
+                };
+                if attempt + 1 < max_attempts {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+            Err(ExchangeErr::Transport(msg)) => {
+                last_err = msg;
+                if attempt + 1 < max_attempts {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// 校验一个调用方本机路径：必须绝对、不含 `.`/`..` 路径段。跟 GUI 侧
@@ -582,14 +738,26 @@ async fn call(kind: McpReqKind) -> Result<McpReqResult, String> {
 /// "/tmp/./notes.txt" 这类路径检测不到）——那一份校验的是"GUI 所在机器"的路径，
 /// 这里校验的是"ishell-mcp 代理进程所在机器"的路径，两者解析点不同、代码没法共享，
 /// 但规则本身应该保持一致。
+#[cfg_attr(not(unix), allow(dead_code))]
 fn validate_caller_path(path_str: &str, field: &str) -> Result<(), String> {
+    if path_str.contains(['\0', '\n', '\r']) {
+        return Err(format!("{field} 不能包含控制字符（NUL / 换行）"));
+    }
     let path = std::path::Path::new(path_str);
     if !path.is_absolute() {
         return Err(format!(
             "{field} 必须是运行 ishell-mcp 的调用方机器上的绝对路径"
         ));
     }
-    if path_str.split('/').any(|seg| seg == "." || seg == "..") {
+    if path_str.ends_with('/') || (cfg!(windows) && path_str.ends_with('\\')) {
+        return Err(format!("{field} 必须是文件路径，不能以路径分隔符结尾"));
+    }
+    let has_dot = if cfg!(windows) {
+        path_str.split(['/', '\\']).any(|seg| seg == "." || seg == "..")
+    } else {
+        path_str.split('/').any(|seg| seg == "." || seg == "..")
+    };
+    if has_dot {
         return Err(format!("{field} 不能包含 \".\" 或 \"..\" 路径段"));
     }
     if path.file_name().is_none() {
@@ -608,9 +776,16 @@ async fn copy_to_remote_from_caller(
     remote_path: String,
     timeout_ms: u64,
 ) -> Result<McpReqResult, String> {
+    use tokio::io::AsyncReadExt;
+
     validate_caller_path(&local_path, "local_path")?;
     let path = std::path::PathBuf::from(&local_path);
-    let metadata = tokio::fs::metadata(&path)
+    // 先打开文件再 fstat，消除 metadata → open 的 TOCTOU 窗口，并在传输时严格按 file_size 截断。
+    let source = tokio::fs::File::open(&path)
+        .await
+        .map_err(|error| format!("无法打开调用方文件 {local_path}: {error}"))?;
+    let metadata = source
+        .metadata()
         .await
         .map_err(|error| format!("无法读取调用方文件 {local_path}: {error}"))?;
     if !metadata.is_file() {
@@ -618,6 +793,7 @@ async fn copy_to_remote_from_caller(
             "调用方流式上传当前只支持单个普通文件；目录请使用 git/rsync，或逐文件上传".into(),
         );
     }
+    let file_size = metadata.len();
 
     let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
     let (stream, ticket) = connect_bound().await?;
@@ -628,7 +804,7 @@ async fn copy_to_remote_from_caller(
         McpReqKind::CopyToRemoteFromCaller {
             session_uid,
             remote_path,
-            size: metadata.len(),
+            size: file_size,
             timeout_ms,
         },
     )?;
@@ -641,71 +817,89 @@ async fn copy_to_remote_from_caller(
     .map_err(|_| "发送上传请求给 iShell 超时".to_string())?
     .map_err(|error| error.to_string())?;
 
-    let mut source = tokio::fs::File::open(&path)
-        .await
-        .map_err(|error| format!("无法打开调用方文件 {local_path}: {error}"))?;
-    // 边推文件体、边读响应。GUI 可能在我们还在写时就拒绝（会话不存在/路径非法/并发满/
-    // 用户拒绝授权）——先写完整个文件才读响应的话，超过内核缓冲的大文件拿到的是 EPIPE，
-    // 真实错误被掩盖，同一错误大小文件表现不同。并发读后，拒绝一到手立刻丢弃写入 future、
-    // 关闭连接（对端读端随之 EOF），把 GUI 给出的真实错误原样带给调用方。
-    let mut response = String::new();
-    let mut reader = BufReader::new(read_half);
+    // 边推文件体、边读响应。把读响应的 future 固定（pin）并持有所有权：无论 select 哪个分支先结束，
+    // 都继续 await 同一个 read_fut，彻底避免读半行被取消丢失前缀；使用有界行读取防止无界缓冲。
+    let read_fut = async move {
+        let mut reader = BufReader::new(read_half);
+        mcp_protocol::read_line_bounded(&mut reader, MAX_RESP_LINE_BYTES).await
+    };
+    tokio::pin!(read_fut);
+    let mut bounded_source = source.take(file_size);
+    enum BodyErr {
+        Local(String),
+        Wire(std::io::Error),
+    }
     let body = async {
-        tokio::io::copy(&mut source, &mut write_half).await?;
-        write_half.shutdown().await?;
-        Ok::<(), std::io::Error>(())
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut copied = 0u64;
+        loop {
+            let n = bounded_source
+                .read(&mut buf)
+                .await
+                .map_err(|e| BodyErr::Local(format!("读取调用方源文件失败：{e}")))?;
+            if n == 0 {
+                break;
+            }
+            write_half
+                .write_all(&buf[..n])
+                .await
+                .map_err(BodyErr::Wire)?;
+            copied += n as u64;
+        }
+        if copied != file_size {
+            return Err(BodyErr::Local(format!(
+                "源文件在传输期间被截断（声明 {file_size} 字节，仅读到 {copied} 字节）"
+            )));
+        }
+        write_half.shutdown().await.map_err(BodyErr::Wire)?;
+        Ok::<(), BodyErr>(())
     };
     tokio::pin!(body);
-    // biased + 读分支优先：GUI 拒绝请求是「先写响应、再关连接」——响应字节和对端关闭导致的
-    // EPIPE 会同时就绪，而 tokio::select! 默认**随机**挑分支：若先轮上 body，报错路径返回
-    // 「Broken pipe」，真实错误又被盖住。biased 让读确定性地优先；body 先出错时再用短超时
-    // 追读一次响应行——追到了返回 GUI 的真实错误，追不到才报 body 的错误。
     let early = tokio::select! {
         biased;
-        r = reader.read_line(&mut response) => Some(r),
-        r = &mut body => match r {
-            Ok(()) => None,
-            Err(error) => {
-                // 典型场景：GUI 已回错并关连接，我们的写撞上 EPIPE。它关连接前写下的
-                // 响应行可能还躺在 socket 缓冲里——短超时追读，追到就把真实错误带回去。
-                let mut late = String::new();
-                if let Ok(Ok(n)) = tokio::time::timeout(
+        line = &mut read_fut => Some(line),
+        r = tokio::time::timeout(RESPONSE_TIMEOUT, &mut body) => match r {
+            Ok(Ok(())) => None,
+            Ok(Err(BodyErr::Local(msg))) => {
+                // 本地源文件读错/被截断：与连接凭据无关，立刻返回清晰错误，不等 2s 也不清 GRANTED。
+                return Err(msg);
+            }
+            Ok(Err(BodyErr::Wire(error))) => {
+                // 典型场景：GUI 已回错并关连接，写撞上 EPIPE；短超时续等同一个 read_fut 取回完整错误行。
+                if let Ok(Some(late)) = tokio::time::timeout(
                     std::time::Duration::from_secs(2),
-                    reader.read_line(&mut late),
+                    &mut read_fut,
                 )
                 .await
                 {
-                    if n > 0 && !late.trim().is_empty() {
+                    if !late.trim().is_empty() {
                         return serde_json::from_str::<McpResponse>(late.trim())
                             .map_err(|e| e.to_string())?
                             .result;
                     }
                 }
-                // 追读也没读到东西：iShell 在认证阶段就把连接静默关了（凭据无效——iShell 重启过或
-                // 凭据已被淘汰），或 iShell 正在退出。别只丢一句 Broken pipe。
                 return Err(format!(
-                    "发送调用方文件流失败: {error}（iShell 没有应答就断开了连接：连接凭据可能已失效——\
-                     iShell 重启过，或凭据已被淘汰——或 iShell 正在退出；请在 iShell 终端里重新启动 AI）"
+                    "发送调用方文件流失败: {error}（iShell 没有应答就断开了连接：可能连接凭据已失效\
+                     或反向隧道中断；请先核实远端文件状态，若 iShell 已重启请在 iShell 终端里重新启动 AI）"
                 ));
+            }
+            Err(_) => {
+                return Err("发送调用方文件流超时（SSH 隧道或连接可能已卡死）".to_string());
             }
         },
     };
-    let read = match early {
-        Some(r) => r.map_err(|error| error.to_string())?,
-        None => {
-            // 文件体已推完：按既有路径等判定行。注意 tokio 的 read_line **不能安全取消**：
-            // 它开始时会 mem::take 走整个 String（已读到的部分字节在内），被取消时随
-            // future 一起丢掉、不会还原——所以这里依赖的事实是「GUI 的响应是一小行、一次
-            // write 写完」，select 里被丢弃的 read_line 不会产生需要接着读的半行。
-            tokio::time::timeout(RESPONSE_TIMEOUT, reader.read_line(&mut response))
-                .await
-                .map_err(|_| "等待 iShell 上传响应超时（可能是 GUI、SFTP 或连接异常）".to_string())?
-                .map_err(|error| error.to_string())?
-        }
+    let response = match early {
+        Some(line) => line,
+        None => tokio::time::timeout(RESPONSE_TIMEOUT, &mut read_fut)
+            .await
+            .map_err(|_| "等待 iShell 上传响应超时（可能是 GUI、SFTP 或连接异常）".to_string())?,
     };
-    if read == 0 {
-        return Err("iShell 未返回上传结果就关闭了连接".into());
-    }
+    let Some(response) = response else {
+        return Err(
+            "iShell 未返回上传结果就关闭了连接（请先核实远端文件状态，若 iShell 已重启请在终端里重新启动 AI）"
+                .into(),
+        );
+    };
     serde_json::from_str::<McpResponse>(response.trim())
         .map_err(|error| error.to_string())?
         .result
@@ -757,14 +951,15 @@ async fn copy_from_remote_to_caller(
     .map_err(|error| error.to_string())?;
 
     let mut reader = BufReader::new(read_half);
-    let mut header_line = String::new();
-    let read = tokio::time::timeout(RESPONSE_TIMEOUT, reader.read_line(&mut header_line))
-        .await
-        .map_err(|_| "等待 iShell 下载响应超时（可能是 GUI、SFTP 或连接异常）".to_string())?
-        .map_err(|error| error.to_string())?;
-    if read == 0 {
+    let header_line = tokio::time::timeout(
+        RESPONSE_TIMEOUT,
+        mcp_protocol::read_line_bounded(&mut reader, MAX_RESP_LINE_BYTES),
+    )
+    .await
+    .map_err(|_| "等待 iShell 下载响应超时（可能是 GUI、SFTP 或连接异常）".to_string())?;
+    let Some(header_line) = header_line else {
         return Err("iShell 未返回下载结果就关闭了连接".into());
-    }
+    };
     let resp: McpResponse =
         serde_json::from_str(header_line.trim()).map_err(|error| error.to_string())?;
     let size = match resp.result? {
@@ -777,35 +972,57 @@ async fn copy_from_remote_to_caller(
             .await
             .map_err(|error| format!("无法创建调用方目标目录 {}: {error}", parent.display()))?;
     }
-    // 事务写：先写同目录临时文件，字节数校验通过后再原子改名换入。下载中断 / 不完整
-    // 绝不能破坏调用方已有的同名原文件——直接 File::create(local_path) 的旧写法会先把原文件
-    // 截断为 0，随后下载失败就只剩一个空/半截文件。改名在同一文件系统内原子，临时文件与目标
-    // 同目录保证这一点。
-    let tmp_path = std::path::PathBuf::from(format!(
-        "{local_path}.ishell-part-{}-{}",
+    // 事务写：先写同目录短名临时文件（避免长文件名触发 ENAMETOOLONG），字节数校验通过后再原子改名换入。
+    // 同时挂上 Drop 守卫：即使 MCP 客户端中途取消（drop future）也会清理残留临时文件。
+    struct TempFileGuard {
+        path: Option<std::path::PathBuf>,
+    }
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            if let Some(p) = self.path.take() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let rand = mcp_protocol::random_hex(6)
+        .unwrap_or_else(|| format!("{:x}", std::process::id()));
+    let tmp_dir = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let tmp_path = tmp_dir.join(format!(
+        ".ishell-part-{}-{}-{rand}",
         std::process::id(),
         NEXT_ID.fetch_add(1, Ordering::Relaxed)
     ));
+    let mut tmp_guard = TempFileGuard {
+        path: Some(tmp_path.clone()),
+    };
     let outcome: Result<(), String> = async {
-        let mut dest = tokio::fs::File::create(&tmp_path)
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut dest = opts
+            .open(&tmp_path)
             .await
             .map_err(|error| format!("无法创建临时下载文件 {}: {error}", tmp_path.display()))?;
-        // 分块收（线格式与理由见 mcp_protocol::read_framed_stream）。有了帧，判定的位置就与
-        // 「实际收了多少字节」无关——iShell 中途失败时也能把真正的原因原样送到这里。
+        // 分块收（线格式与理由见 mcp_protocol::read_framed_stream_capped），按 header 声明的 size 硬限流。
         let received = tokio::time::timeout(
             RESPONSE_TIMEOUT,
-            mcp_protocol::read_framed_stream(&mut reader, &mut dest),
+            mcp_protocol::read_framed_stream_capped(&mut reader, &mut dest, Some(size)),
         )
         .await
         .map_err(|_| "等待 iShell 发送文件数据超时".to_string())??;
         // 判定：iShell 读完源文件后给出的最终结论，拿到它才敢换入。字节数对得上**不等于**
         // 这次传输是对的——size 取自传输开始前的 metadata，远端文件在传输期间长大的话，
         // 光看字节数是发现不了的（那正是这条判定要解决的问题）。
-        let mut verdict_line = String::new();
-        tokio::time::timeout(VERDICT_READ_TIMEOUT, reader.read_line(&mut verdict_line))
-            .await
-            .map_err(|_| "等待 iShell 的传输判定超时".to_string())?
-            .map_err(|error| format!("读取 iShell 的传输判定失败: {error}"))?;
+        let verdict_line = tokio::time::timeout(
+            VERDICT_READ_TIMEOUT,
+            mcp_protocol::read_line_bounded(&mut reader, MAX_RESP_LINE_BYTES),
+        )
+        .await
+        .map_err(|_| "等待 iShell 的传输判定超时".to_string())?
+        .ok_or_else(|| "iShell 在返回传输判定前关闭了连接".to_string())?;
         let verdict: McpResponse = serde_json::from_str(verdict_line.trim())
             .map_err(|error| format!("iShell 的传输判定无法解析（{error}）：{verdict_line}"))?;
         verdict.result?;
@@ -827,10 +1044,8 @@ async fn copy_from_remote_to_caller(
             .map_err(|error| format!("换入下载文件失败 {local_path}: {error}"))
     }
     .await;
-    if let Err(e) = outcome {
-        let _ = tokio::fs::remove_file(&tmp_path).await; // 失败：清理临时文件，原文件未动
-        return Err(e);
-    }
+    outcome?;
+    tmp_guard.path = None;
     Ok(McpReqResult::Copied { path: local_path })
 }
 
@@ -855,19 +1070,29 @@ async fn call(_kind: McpReqKind) -> Result<McpReqResult, String> {
 /// 留给真正的命令调用（会话不存在时那条报错自带可用会话列表，比这里干等更有用）。
 async fn wait_connected(session_uid: u64, max: std::time::Duration) {
     let start = std::time::Instant::now();
+    let mut consecutive_errs = 0u32;
     loop {
         match call(McpReqKind::ListSessions).await {
-            Ok(McpReqResult::Sessions(list)) => match list.iter().find(|s| s.uid == session_uid) {
-                Some(s) if s.connected => return,
-                Some(_) => {}   // 还在连接/认证中，继续等
-                None => return, // 没这个会话：留给后续调用报错
-            },
-            _ => return, // 查询本身失败（GUI 未运行等）：同样留给后续调用
+            Ok(McpReqResult::Sessions(list)) => {
+                consecutive_errs = 0;
+                match list.iter().find(|s| s.uid == session_uid) {
+                    Some(s) if s.connected => return,
+                    Some(_) => {}   // 还在连接/认证中，继续等
+                    None => return, // 没这个会话：留给后续调用报错
+                }
+            }
+            _ => {
+                // 容忍偶发瞬时查询失败（最多连续 3 次），彻底不可用时再把报错留给后续调用
+                consecutive_errs += 1;
+                if consecutive_errs >= 3 {
+                    return;
+                }
+            }
         }
         if start.elapsed() >= max {
             return;
         }
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
     }
 }
 
@@ -1063,8 +1288,12 @@ impl IshellMcp {
     ) -> Result<CallToolResult, McpError> {
         match call(McpReqKind::ListSessions).await {
             Ok(McpReqResult::Sessions(mut list)) => {
-                let had_filter = filter.as_ref().is_some_and(|f| !f.trim().is_empty());
-                if let Some(f) = filter.map(|f| f.to_lowercase()).filter(|f| !f.is_empty()) {
+                let norm_filter = filter
+                    .as_deref()
+                    .map(|f| f.trim().to_lowercase())
+                    .filter(|f| !f.is_empty());
+                let had_filter = norm_filter.is_some();
+                if let Some(f) = norm_filter {
                     list.retain(|s| {
                         s.title.to_lowercase().contains(&f) || s.host.to_lowercase().contains(&f)
                     });
@@ -1406,8 +1635,10 @@ impl IshellMcp {
             timeout_ms,
         }): Parameters<CopyBetweenSessionsArgs>,
     ) -> Result<CallToolResult, McpError> {
-        wait_connected(src_session_uid, std::time::Duration::from_secs(20)).await;
-        wait_connected(dest_session_uid, std::time::Duration::from_secs(20)).await;
+        tokio::join!(
+            wait_connected(src_session_uid, std::time::Duration::from_secs(20)),
+            wait_connected(dest_session_uid, std::time::Duration::from_secs(20)),
+        );
         text_result(
             call(McpReqKind::CopyBetweenSessions {
                 src_session_uid,
@@ -1638,6 +1869,55 @@ fn log_stderr(line: &str) {
     let _ = writeln!(std::io::stderr(), "{line}");
 }
 
+/// `initialize` 之前单行缓冲上限（1 MiB），防止客户端在握手前发超大无换行数据撑爆内存。
+const PREINIT_LINE_MAX: usize = 1024 * 1024;
+
+/// 读一行原始字节到 `out`，上限 `cap` 字节。返回 `Ok(Some(true))` 表示正常读到一行，
+/// `Ok(Some(false))` 表示该行超长并已排空到换行，`Ok(None)` 表示 EOF。
+async fn read_until_nl_capped<R>(
+    r: &mut R,
+    out: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<Option<bool>>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    out.clear();
+    let mut overflow = false;
+    loop {
+        let chunk = r.fill_buf().await?;
+        if chunk.is_empty() {
+            return if out.is_empty() && !overflow {
+                Ok(None)
+            } else {
+                Ok(Some(!overflow))
+            };
+        }
+        match chunk.iter().position(|&b| b == b'\n') {
+            Some(i) => {
+                let take = i + 1;
+                if !overflow && out.len().saturating_add(take) <= cap {
+                    out.extend_from_slice(&chunk[..take]);
+                } else {
+                    overflow = true;
+                }
+                r.consume(take);
+                return Ok(Some(!overflow));
+            }
+            None => {
+                let n = chunk.len();
+                if !overflow && out.len().saturating_add(n) <= cap {
+                    out.extend_from_slice(chunk);
+                } else {
+                    overflow = true;
+                    out.clear();
+                }
+                r.consume(n);
+            }
+        }
+    }
+}
+
 /// 读 `input`，`initialize` 之前按 [`classify_preinit`] 自己应答（写到 `out`），从 `initialize`
 /// 起把输入原样转进 `to_rmcp`（原始字节，BOM 由 rmcp 自己去掉）。`input` 结束时 `to_rmcp` 随之
 /// 关闭，rmcp 看到的就是客户端断开。只有真正的 IO 错误才结束读循环。
@@ -1650,14 +1930,25 @@ where
     let mut line = Vec::new();
     let mut dropped = 0usize;
     loop {
-        line.clear();
-        match input.read_until(b'\n', &mut line).await {
-            Ok(0) | Err(_) => return,
-            Ok(_) => {}
+        match read_until_nl_capped(&mut input, &mut line, PREINIT_LINE_MAX).await {
+            Ok(None) => return,
+            Err(e) => {
+                log_stderr(&format!("ishell-mcp: preinit 读取 stdin 失败：{e}"));
+                return;
+            }
+            Ok(Some(false)) => {
+                if let Some(note) = preinit_drop_note(dropped, "行长度超过 1 MiB 上限") {
+                    log_stderr(&note);
+                }
+                dropped = dropped.saturating_add(1);
+                continue;
+            }
+            Ok(Some(true)) => {}
         }
         match classify_preinit(&line) {
             PreInit::Forward => {
-                if to_rmcp.write_all(&line).await.is_err() {
+                if let Err(e) = to_rmcp.write_all(&line).await {
+                    log_stderr(&format!("ishell-mcp: 转发 initialize 失败：{e}"));
                     return;
                 }
                 break;
@@ -1677,8 +1968,12 @@ where
             }
         }
     }
+    // 释放预握手阶段的临时行缓冲，避免长生命周期常驻内存。
+    drop(line);
     // BufReader 里已经读进来、还没交出去的字节也在这里一并转走。
-    let _ = tokio::io::copy(&mut input, &mut to_rmcp).await;
+    if let Err(e) = tokio::io::copy(&mut input, &mut to_rmcp).await {
+        log_stderr(&format!("ishell-mcp: stdin 转发中断：{e}"));
+    }
 }
 
 #[tokio::main]
@@ -1763,14 +2058,40 @@ fn client_actor() -> Option<String> {
         let stat = std::fs::read_to_string(format!("/proc/{ppid}/stat")).ok()?;
         actor_from_parts(&boot, ppid, proc_start_time(&stat)?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let ppid = std::os::unix::process::parent_id();
+        if ppid <= 1 {
+            return None;
+        }
+        let mut boottime: libc::timeval = unsafe { std::mem::zeroed() };
+        let mut size = std::mem::size_of::<libc::timeval>();
+        let mut mib = [libc::CTL_KERN, libc::KERN_BOOTTIME];
+        let rc = unsafe {
+            libc::sysctl(
+                mib.as_mut_ptr(),
+                2,
+                &mut boottime as *mut _ as *mut libc::c_void,
+                &mut size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc != 0 || boottime.tv_sec <= 0 {
+            return None;
+        }
+        let info = mcp_protocol::proc_info(ppid)?;
+        let boot_hex = format!("{:016x}", boottime.tv_sec as u64);
+        actor_from_parts(&boot_hex, ppid, info.start)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
 }
 
 /// 拼出 actor。开机标识去掉连字符取前 16 位十六进制（64 位，足以区分不同机器/不同次开机）。
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn actor_from_parts(boot_id: &str, ppid: u32, start_ticks: u64) -> Option<String> {
     let boot: String = boot_id
         .chars()
@@ -1796,21 +2117,45 @@ fn proc_start_time(stat: &str) -> Option<u64> {
 /// AI 可用环境变量 `ISHELL_MCP_ORIGIN` 自报更好认的名字（如 `Codex CLI (e5-1)`）；
 /// 没设就用 `USER (ishell-mcp pid N)`，用户凭 user/pid 一眼判断是不是自己的 AI（`ps` 可查）。
 /// 空白与控制字符会被压平/截断（上限 80 字符），它毕竟是要显示在标签旁的一行字。
+fn sanitize_origin_text(raw: &str, max_chars: usize) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter_map(|c| {
+            if c.is_whitespace() {
+                Some(' ')
+            } else if c.is_control()
+                || matches!(
+                    c,
+                    '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+                )
+            {
+                None
+            } else {
+                Some(c)
+            }
+        })
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
 fn caller_origin() -> String {
     if let Some(custom) = std::env::var_os("ISHELL_MCP_ORIGIN") {
-        let flattened: String = custom
-            .to_string_lossy()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
-        let trimmed: String = flattened.chars().take(80).collect();
+        let trimmed = sanitize_origin_text(&custom.to_string_lossy(), 80);
         if !trimmed.is_empty() {
             return trimmed;
         }
     }
-    let user = std::env::var("USER")
+    let raw_user = std::env::var("USER")
         .or_else(|_| std::env::var("LOGNAME"))
-        .unwrap_or_else(|_| "unknown-user".into());
+        .unwrap_or_default();
+    let user = sanitize_origin_text(&raw_user, 40);
+    let user = if user.is_empty() { "unknown-user" } else { user.as_str() };
     format!("{user} (ishell-mcp pid {})", std::process::id())
 }
 
@@ -1842,10 +2187,40 @@ mod tests {
             caller_origin()
         );
 
+        // 控制字符（ESC / C0）和 BiDi 覆盖字符必须被剥离（环境变量本身不能含 NUL，NUL 用 sanitize_origin_text 直测）
+        std::env::set_var("ISHELL_MCP_ORIGIN", "Agent\x1b[31m\x07\u{202E}ok");
+        assert_eq!(caller_origin(), "Agent[31mok");
+        assert_eq!(
+            super::sanitize_origin_text("Agent\x1b[31m\x00\u{202E}ok", 80),
+            "Agent[31mok"
+        );
+
         match old {
             Some(v) => std::env::set_var("ISHELL_MCP_ORIGIN", v),
             None => std::env::remove_var("ISHELL_MCP_ORIGIN"),
         }
+    }
+
+    #[test]
+    fn launch_and_granted_debug_redact_secrets() {
+        let l = super::Launch {
+            endpoint: "/tmp/demo.sock".into(),
+            key: "super-secret-session-key".into(),
+        };
+        let l_dbg = format!("{l:?}");
+        assert!(!l_dbg.contains("super-secret-session-key"), "{l_dbg}");
+        assert!(l_dbg.contains("[REDACTED]"), "{l_dbg}");
+
+        let g = super::Granted {
+            ticket: "super-secret-ticket".into(),
+            peer: super::mcp_protocol::Peer {
+                host: "h".into(),
+                run: "r".into(),
+            },
+        };
+        let g_dbg = format!("{g:?}");
+        assert!(!g_dbg.contains("super-secret-ticket"), "{g_dbg}");
+        assert!(g_dbg.contains("[REDACTED]"), "{g_dbg}");
     }
 
     /// actor 跟着 AI 客户端（父进程）走：同一个客户端换代理进程（`/mcp` 重连）得到同一个值，

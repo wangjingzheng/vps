@@ -50,10 +50,20 @@ pub struct FilePanelState {
     pub synced_cwd: String,
     /// 当前弹出的对话框
     pub dialog: Option<Dialog>,
+    /// 上一帧已渲染对话框的种类标识：用于检测对话框「刚打开首帧」，无条件把焦点从终端/列表切到对话框。
+    pub dialog_focus_tag: Option<u8>,
+    /// App 侧存在模态弹窗（连接、主机密钥、删除/粘贴确认等），屏蔽文件列表快捷键并让出列表焦点。
+    pub modal_blocked: bool,
     /// 对话框输入框的 IME 组字范围（字节位，绕开 egui Commit 门自绘 IME 用），跨帧维护
     pub dialog_ime: Option<(usize, usize)>,
     /// 路径栏编辑框的 IME 组字范围（与 dialog_ime 同理）
     pub path_edit_ime: Option<(usize, usize)>,
+    /// 过滤框的 IME 组字范围（绕开 egui Commit 门自绘 IME 用）
+    pub filter_ime: Option<(usize, usize)>,
+    /// 本次拖拽开始时冻结的源路径列表（避免弹簧式导航改变 cwd/entries 后拖拽载荷漂移）
+    pub drag_paths: Vec<String>,
+    /// 路径栏刚发起跳转但尚未落地的目标路径（用于软链/非规范路径 canonicalize 后同步 cwd 并清旧 loading）
+    pub pending_nav_target: Option<String>,
     /// 列表排序键 + 是否降序
     pub sort_key: SortKey,
     pub sort_desc: bool,

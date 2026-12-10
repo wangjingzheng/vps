@@ -115,8 +115,18 @@ pub(super) struct Session {
 /// 传输的重发规格（断线重连/手动重试时据此重新发起，底层自动续传）。
 #[derive(Clone)]
 pub(super) enum XferSpec {
-    Download { remote: String, local: String },
-    Upload { local: String, remote_dir: String },
+    Download {
+        remote: String,
+        local: String,
+        policy: crate::proto::ConflictPolicy,
+    },
+    Upload {
+        local: String,
+        remote_dir: String,
+        /// `TransferStart` 收到冲突消解后的最终远端名时锁定，重连/重试直接续传到同一目标
+        remote_name: Option<String>,
+        policy: crate::proto::ConflictPolicy,
+    },
 }
 
 /// 把一个路径变成可以直接打进 shell 的一个词。**不需要引号时原样返回**——绝大多数远端路径
@@ -126,10 +136,16 @@ pub(super) enum XferSpec {
 /// 才成立）。那两个 shell 不认 POSIX 的单引号转义，用双引号；而 Windows 路径里不可能出现
 /// `"`（文件名非法字符），所以双引号里不需要再转义什么。
 pub(super) fn quote_shell_arg(path: &str, windows_style: bool) -> String {
+    let safe_extra = if windows_style {
+        "/._-:\\~+=,@"
+    } else {
+        "/._-:+=,@"
+    };
     let needs = path.is_empty()
+        || (!windows_style && path.starts_with('~'))
         || path
             .chars()
-            .any(|c| !(c.is_alphanumeric() || "/._-:\\~+=,@".contains(c)));
+            .any(|c| !(c.is_alphanumeric() || safe_extra.contains(c)));
     if !needs {
         return path.to_string();
     }
@@ -566,12 +582,14 @@ impl App {
         s.hostkey_tx = hostkey_tx;
         s.connected = false;
         s.initialized = false;
+        s.last_size = (0, 0); // 新 worker 尚未收到窗口尺寸：强制下一帧立即发 Resize，避免卡等 1.5s 退回 80x24
         s.terminal = Terminal::new();
         s.sysinfo = None;
         s.monitor_ok = None;
         s.mcp_bound = false; // 新 worker 会重新登记
-        s.pending_ai_run = None; // worker 已重启：旧的 AI 命令等待作废（对端 oneshot 断线会收到错误）
-        s.pending_file_ops.clear(); // 同上：旧的 write_file/read_file/copy 等待也一并作废
+        // worker 已重启：明确回复等待中的 AI 命令与文件操作，避免直接丢弃 oneshot 让对端误报「iShell 可能已关闭」
+        s.discard_pending_ai_run("会话正在重连，命令等待已中断");
+        s.cancel_pending_file_op();
                                     // M3：保留端口转发（不再 clear），标记「重连中」；Connected 事件里用新 worker 重建
         for f in &mut s.forwards {
             f.ok = true;
@@ -633,9 +651,14 @@ impl App {
             let r = tab_root_uid(&self.sessions, u);
             (r != u).then_some(r)
         };
-        let s = self.sessions.remove(idx);
+        let mut s = self.sessions.remove(idx);
         let uid = s.uid;
+        // 主动通知仍在等待的 AI 运行 / 文件操作，避免对端拿到模糊的“iShell 可能已关闭”并丢失已有输出。
+        s.cancel_pending_ai_run("会话已关闭");
+        s.cancel_pending_file_op();
         let _ = s.cmd_tx.send(UiCommand::Disconnect);
+        self.ai_notices.retain(|n| n.session_uid != uid);
+        super::frame::os_notify_close(uid);
         // 会话没了，它打开的编辑器标签也不该挂着：保存只会 30s 超时失败且提示误导。
         {
             let mut es = lock_mutex(&self.editor_state);
@@ -698,16 +721,29 @@ impl App {
         self.sessions.iter().position(|s| s.uid == uid)
     }
 
-    /// 与指定会话「同一台服务器」（host:port 相同）的所有会话下标，活动会话排在最前。
+    /// 与指定会话「同一台服务器」（同为本机，或 host:port 与跳板机均相同）的所有会话下标，活动会话排在最前。
     /// 用于把多个标签页对同一服务器的传输任务汇总到同一个传输列表里。
     pub(super) fn same_server_idxs(&self, idx: usize) -> Vec<usize> {
         let Some(base) = self.sessions.get(idx) else {
             return Vec::new();
         };
-        let (host, port) = (base.cfg.host.clone(), base.cfg.port);
+        let base_local = base.cfg.is_local();
+        let (host, port) = (base.cfg.host.as_str(), base.cfg.port);
+        let jump = base.cfg.jump.as_ref().map(|j| (j.host.as_str(), j.port));
         let mut out = vec![idx];
         for (i, s) in self.sessions.iter().enumerate() {
-            if i != idx && s.cfg.host == host && s.cfg.port == port {
+            if i == idx {
+                continue;
+            }
+            let same = if base_local {
+                s.cfg.is_local()
+            } else {
+                !s.cfg.is_local()
+                    && s.cfg.host == host
+                    && s.cfg.port == port
+                    && s.cfg.jump.as_ref().map(|j| (j.host.as_str(), j.port)) == jump
+            };
+            if same {
                 out.push(i);
             }
         }

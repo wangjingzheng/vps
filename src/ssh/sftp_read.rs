@@ -143,7 +143,7 @@ pub(in crate::ssh) async fn read_file_chunked(
             }
         }
     };
-    if total as usize > limit {
+    if total > limit as u64 {
         // 非 force 超限：列表里的旧大小可能已过时（小文件被写大），交 UI 弹确认可强制打开；
         // force 时仍超（>128MB）才真正失败。
         if !force {
@@ -190,7 +190,14 @@ pub(in crate::ssh) async fn read_file_chunked(
     .await;
     match res {
         Ok(data) => {
-            if !force && data.iter().take(8000).any(|b| *b == 0) {
+            // UTF-16LE / UTF-16BE 天然包含大量 NUL 字节，带 BOM 或用户显式指定 UTF-16 时豁免二进制检查
+            let is_utf16 = data.starts_with(&[0xFF, 0xFE])
+                || data.starts_with(&[0xFE, 0xFF])
+                || encoding.is_some_and(|e| {
+                    let u = e.to_ascii_uppercase();
+                    u.starts_with("UTF-16") || u.starts_with("UTF16")
+                });
+            if !force && !is_utf16 && data.iter().take(8000).any(|b| *b == 0) {
                 sink.send(WorkerEvent::FileLoadFailed {
                     id,
                     message: crate::i18n::tr("非文本文件，无法以文本方式打开", "Not a text file")

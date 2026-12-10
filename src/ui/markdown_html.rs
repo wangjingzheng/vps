@@ -48,6 +48,7 @@ pub(super) enum El {
 }
 
 pub(super) struct Open {
+    id: u64,
     name: String,
     el: El,
 }
@@ -235,7 +236,9 @@ fn split_at_close<'a>(rest: &'a str, name: &str) -> (&'a str, &'a str) {
 
 impl Builder {
     fn html_push(&mut self, name: &str, el: El) {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.html_open.push(Open {
+            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             name: name.to_string(),
             el,
         });
@@ -484,8 +487,23 @@ impl Builder {
     }
 
     /// 把栈收到只剩 `to` 个元素（文末以 0 调用，统一收尾所有没闭合的结构）。
+    ///
+    /// 按目标元素的唯一 `id` 判定收尾：弹出子块级元素时 `html_undo` → `flush_text` →
+    /// `html_end_of_para` 可能会删掉位于 `to` 之前的未闭合行内元素（导致 `to` 处目标左移），
+    /// 若只比 `html_open.len() > to` 会提前停下，把 `<ul>`/`<blockquote>` 永远留在栈里。
     pub(super) fn html_unwind(&mut self, to: usize) {
-        while self.html_open.len() > to {
+        if to == 0 {
+            while let Some(open) = self.html_open.pop() {
+                self.html_undo(open.el);
+            }
+            return;
+        }
+        let Some(cut_id) = self.html_open.get(to).map(|o| o.id) else {
+            return;
+        };
+        // 利用 Open::id 单调递增：即便 html_undo -> flush_text -> html_end_of_para 提前删掉了
+        // 行内目标 cut_id，栈顶所有 id >= cut_id 的块级标签仍会完整弹出，不留未闭合的 <ul>/<blockquote>。
+        while self.html_open.last().is_some_and(|o| o.id >= cut_id) {
             if let Some(open) = self.html_open.pop() {
                 self.html_undo(open.el);
             }

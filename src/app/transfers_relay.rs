@@ -1,12 +1,17 @@
 //! Relay transfer lifecycle helpers.
 
-use crate::proto::{ConflictPolicy, UiCommand};
+use crate::proto::UiCommand;
 
 use super::super::{App, RelayPhase};
 
 impl App {
-    /// 删除中转临时文件/目录及其空的任务目录。
+    /// 删除中转临时文件/目录及其专属随机任务目录（一并清理取消/失败遗留的 `.ishelldl`/`.ishellpart` 或目录软链）。
     pub(in crate::app) fn cleanup_relay_tmp(tmp: &std::path::Path, is_dir: bool) {
+        if let Some(parent) = tmp.parent() {
+            if std::fs::remove_dir_all(parent).is_ok() {
+                return;
+            }
+        }
         if is_dir {
             let _ = std::fs::remove_dir_all(tmp);
         } else {
@@ -25,6 +30,120 @@ impl App {
             .iter()
             .find(|t| t.id == id)
             .and_then(|t| t.ok)
+    }
+
+    /// 该传输是否因冲突策略 `ConflictPolicy::Skip` 被跳过（跳过时剪切绝不能删源）。
+    fn transfer_skipped(&self, uid: u64, id: u64) -> bool {
+        let Some(si) = self.session_idx_by_uid(uid) else {
+            return false;
+        };
+        self.sessions[si]
+            .transfers
+            .iter()
+            .find(|t| t.id == id)
+            .is_some_and(|t| t.skipped)
+    }
+
+    /// 检查 `spec` 目标路径是否正被其它进行中的传输（非 `(session_idx, self_id)`）占用：
+    /// 下载按本地目标路径跨全会话判重；上传按同服务器 `(local, remote_dir)` 判重。
+    pub(in crate::app) fn transfer_target_busy_elsewhere(
+        &self,
+        session_idx: usize,
+        self_id: u64,
+        spec: &crate::app::XferSpec,
+    ) -> bool {
+        match spec {
+            crate::app::XferSpec::Download { local, .. } => {
+                self.sessions.iter().enumerate().any(|(si, sess)| {
+                    sess.transfers.iter().any(|t| {
+                        if t.ok.is_some() || t.paused || (si == session_idx && t.id == self_id) {
+                            return false;
+                        }
+                        t.local.as_deref() == Some(local.as_str())
+                            || matches!(
+                                &t.spec,
+                                Some(crate::app::XferSpec::Download { local: l, .. }) if l == local
+                            )
+                    })
+                })
+            }
+            crate::app::XferSpec::Upload {
+                local, remote_dir, ..
+            } => {
+                let peers = self.same_server_idxs(session_idx);
+                peers.into_iter().any(|pi| {
+                    self.sessions.get(pi).is_some_and(|sess| {
+                        sess.transfers.iter().any(|t| {
+                            if t.ok.is_some() || t.paused || (pi == session_idx && t.id == self_id) {
+                                return false;
+                            }
+                            matches!(
+                                &t.spec,
+                                Some(crate::app::XferSpec::Upload { local: l, remote_dir: r, .. })
+                                    if l == local && r == remote_dir
+                            )
+                        })
+                    })
+                })
+            }
+        }
+    }
+
+    /// 跨会话安全续传：重连后将已暂停的传输逐条恢复，若另一会话正在写同一目标则暂缓等待。
+    pub(in crate::app) fn resume_paused_transfers(&mut self) {
+        for si in 0..self.sessions.len() {
+            if !self.sessions[si].connected {
+                continue;
+            }
+            let pending: Vec<(u64, crate::app::XferSpec)> = self.sessions[si]
+                .transfers
+                .iter()
+                .filter(|t| t.paused && t.ok.is_none())
+                .filter_map(|t| t.spec.clone().map(|spec| (t.id, spec)))
+                .collect();
+            for (id, spec) in pending {
+                if self.transfer_target_busy_elsewhere(si, id, &spec) {
+                    continue;
+                }
+                let sent = match &spec {
+                    crate::app::XferSpec::Download {
+                        remote,
+                        local,
+                        policy,
+                    } => self.sessions[si]
+                        .cmd_tx
+                        .send(UiCommand::Download {
+                            id,
+                            remote: remote.clone(),
+                            local: local.clone(),
+                            policy: *policy,
+                        })
+                        .is_ok(),
+                    crate::app::XferSpec::Upload {
+                        local,
+                        remote_dir,
+                        remote_name,
+                        policy,
+                    } => self.sessions[si]
+                        .cmd_tx
+                        .send(UiCommand::Upload {
+                            id,
+                            local: local.clone(),
+                            remote_dir: remote_dir.clone(),
+                            remote_name: remote_name.clone(),
+                            policy: *policy,
+                        })
+                        .is_ok(),
+                };
+                if sent {
+                    if let Some(t) = self.sessions[si].transfers.iter_mut().find(|t| t.id == id) {
+                        t.paused = false;
+                        t.skipped = false;
+                        t.message = crate::i18n::tr("续传中 …", "Resuming …").into();
+                    }
+                }
+            }
+        }
     }
 
     /// 取消目标解析：若 (uid,id) 命中某直传任务（源行或目标镜像行），标记该任务「已取消」
@@ -81,8 +200,8 @@ impl App {
             match (status, gone) {
                 (Some(true), _) => {
                     let x = self.xfer.local_xfers.remove(i);
-                    // 剪切：传输成功后才删源（安全——目标写成功前源分毫不动）。
-                    if x.is_cut {
+                    // 剪切：传输成功且未被 Skip 时才删源（安全——目标写成功前源分毫不动）。
+                    if x.is_cut && !self.transfer_skipped(x.xfer_uid, x.xfer_id) {
                         if let Some(di) = self.session_idx_by_uid(x.del_uid) {
                             let _ = self.sessions[di].cmd_tx.send(UiCommand::DeleteMany {
                                 paths: vec![x.del_path],
@@ -169,23 +288,70 @@ impl App {
                     let tmp = self.xfer.relays[i].tmp.to_string_lossy().into_owned();
                     let dest_dir = self.xfer.relays[i].dest_dir.clone();
                     let up_id = self.xfer.relays[i].up_id;
-                    if let Some(di) = self.session_idx_by_uid(dest_uid) {
-                        // 复用粘贴时预占的 up_id：worker 的 TransferStart 会把占位行就地转为进行中
-                        let _ = self.sessions[di].cmd_tx.send(UiCommand::Upload {
-                            id: up_id,
-                            local: tmp,
-                            remote_dir: dest_dir,
-                            remote_name: None,
-                            policy: ConflictPolicy::Overwrite,
-                        });
-                        if let Some(t) = self.sessions[di]
-                            .transfers
-                            .iter_mut()
-                            .find(|t| t.id == up_id)
+                    let policy = self.conflict_policy;
+                    let sent = if let Some(di) = self.session_idx_by_uid(dest_uid) {
+                        if self.sessions[di].connected
+                            && self.sessions[di]
+                                .cmd_tx
+                                .send(UiCommand::Upload {
+                                    id: up_id,
+                                    local: tmp,
+                                    remote_dir: dest_dir,
+                                    remote_name: None,
+                                    policy,
+                                })
+                                .is_ok()
                         {
-                            t.queued = false;
-                            t.note = String::new();
+                            // 若目标会话在源下载期间短暂断线后已重连，占位行可能被 apply_disconnected
+                            // 标成 Some(false) 或被用户清除：必须复位为进行中（或补建），否则下一帧
+                            // process_relays 会误判失败并在上传途中删掉 tmp 文件。
+                            let base_name = self.xfer.relays[i]
+                                .tmp
+                                .file_name()
+                                .map(|s| s.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            if let Some(t) = self.sessions[di]
+                                .transfers
+                                .iter_mut()
+                                .find(|t| t.id == up_id)
+                            {
+                                t.ok = None;
+                                t.paused = false;
+                                t.queued = false;
+                                t.done = 0;
+                                t.speed = 0.0;
+                                t.last_done = 0;
+                                t.last_t = None;
+                                t.note.clear();
+                                t.message.clear();
+                            } else {
+                                self.sessions[di].transfers.push(super::super::Transfer::new(
+                                    up_id,
+                                    base_name,
+                                    crate::proto::TransferDir::Upload,
+                                    0,
+                                    None,
+                                    None,
+                                ));
+                            }
+                            true
+                        } else {
+                            if let Some(t) = self.sessions[di]
+                                .transfers
+                                .iter_mut()
+                                .find(|t| t.id == up_id && t.ok.is_none())
+                            {
+                                t.ok = Some(false);
+                                t.queued = false;
+                                t.note.clear();
+                                t.message = crate::i18n::tr("目标会话已断开", "Destination disconnected").into();
+                            }
+                            false
                         }
+                    } else {
+                        false
+                    };
+                    if sent {
                         self.xfer.relays[i].phase = RelayPhase::Up(up_id);
                         i += 1;
                     } else {
@@ -195,15 +361,17 @@ impl App {
                     }
                 }
                 Step::Done => {
-                    let (t, d, is_cut, src_uid, src_path) = (
+                    let (t, d, is_cut, src_uid, src_path, dest_uid, up_id) = (
                         self.xfer.relays[i].tmp.clone(),
                         self.xfer.relays[i].is_dir,
                         self.xfer.relays[i].is_cut,
                         self.xfer.relays[i].src_uid,
                         self.xfer.relays[i].src_path.clone(),
+                        self.xfer.relays[i].dest_uid,
+                        self.xfer.relays[i].up_id,
                     );
-                    // 剪切：上传成功后才删源（安全）
-                    if is_cut {
+                    // 剪切：上传成功且未被 Skip 时才删源（安全）
+                    if is_cut && !self.transfer_skipped(dest_uid, up_id) {
                         if let Some(sidx) = self.session_idx_by_uid(src_uid) {
                             let _ = self.sessions[sidx].cmd_tx.send(UiCommand::DeleteMany {
                                 paths: vec![src_path],

@@ -462,6 +462,10 @@ impl App {
                     self.snip.name.clear();
                     self.snip.cmd.clear();
                     self.snip.run = true;
+                } else if let Some(e) = self.snip.editing.as_mut() {
+                    if i < *e {
+                        *e -= 1;
+                    }
                 }
             }
         }
@@ -488,13 +492,14 @@ impl App {
         }
         if let Some((cmd, run)) = send_cmd {
             if let Some(s) = self.active.and_then(|i| self.sessions.get_mut(i)) {
-                // ai_owned 会话是只读的（AI 专用），代码片段不能往里面插
-                if !s.ai_owned {
+                // ai_owned 会话是只读的（AI 专用），代码片段不能往里面插；未连接时也不发送
+                if !s.ai_owned && s.connected {
                     let mut bytes = cmd.into_bytes();
                     if run {
                         bytes.push(b'\r');
                     }
                     let _ = s.cmd_tx.send(UiCommand::TerminalInput(bytes));
+                    s.terminal.note_user_input();
                     s.terminal.request_focus();
                 }
             }

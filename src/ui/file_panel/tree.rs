@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use egui::Sense;
 
 use super::list::{valid_move_srcs, DragPaths};
-use super::{join_path, FileAction, FilePanelState, UP_DWELL};
+use super::{join_path, parent_of, FileAction, FilePanelState, UP_DWELL};
 use crate::theme::Palette;
 
 /// 绘制目录树（从 root 递归）。
@@ -14,6 +14,7 @@ pub(super) fn tree(ui: &mut egui::Ui, state: &mut FilePanelState, actions: &mut 
     // 行间距与默认基本持平（先 -20%，再 +15%、+10%，回到舒适的疏密度）
     ui.spacing_mut().item_spacing.y *= 1.01;
     let mut toggles: Vec<String> = Vec::new();
+    let mut need_list: Vec<String> = Vec::new(); // 已展开但缓存被刷新清空的节点，按需重新拉取
     let mut select: Option<String> = None;
     let mut drop: Option<(Vec<String>, String)> = None; // 拖入某树节点 -> (srcs, dest_dir)
     let mut spring: Option<String> = None; // 拖拽悬停中的树节点（停留展开/折叠）
@@ -27,6 +28,7 @@ pub(super) fn tree(ui: &mut egui::Ui, state: &mut FilePanelState, actions: &mut 
         &root,
         0,
         &mut toggles,
+        &mut need_list,
         &mut select,
         &mut drop,
         &mut spring,
@@ -61,28 +63,47 @@ pub(super) fn tree(ui: &mut egui::Ui, state: &mut FilePanelState, actions: &mut 
             state.expanded.remove(&p);
         } else {
             state.expanded.insert(p.clone());
-            if !state.listings.contains_key(&p) {
+            // 手动展开时清掉陈旧负缓存，并避免对已在 loading 的路径重复发起 List
+            if state.nav_error.remove(&p) {
+                state.listings.remove(&p);
+                state.touch_listings();
+            }
+            if !state.listings.contains_key(&p) && !state.loading.contains(&p) {
                 state.loading.insert(p.clone());
                 actions.push(FileAction::List(p));
             }
         }
     }
-    // 应用导航（具体的加载/展开由 sync_tree 统一处理）
+    // 补拉已展开但被 refresh_dir 清空缓存的后代节点（单帧上限 32，防止展开巨型树瞬间并发风暴）
+    for p in need_list.into_iter().take(32) {
+        if !state.listings.contains_key(&p)
+            && !state.loading.contains(&p)
+            && !state.nav_error.contains(&p)
+        {
+            state.loading.insert(p.clone());
+            actions.push(FileAction::List(p));
+        }
+    }
+    // 应用导航（具体的加载/展开由 sync_tree 统一处理），同时把键盘焦点切到文件列表方便 ↑↓/Delete
     if let Some(p) = select {
         state.cwd = p;
         state.selected.clear();
+        ui.memory_mut(|m| m.request_focus(super::list::list_focus_id()));
     }
-    // 应用拖入树节点的移动：乐观地从当前目录移除被移动项（避免整目录刷新跳动），
-    // 记录撤销，再发起远端 mv（目标目录由 worker 的 OpDone 刷新）。
+    // 应用拖入树节点的移动：按源项各自父目录乐观移除（兼容弹簧跳转后 cwd == dest_dir 的场景），
+    // 同时失效被移动目录的旧子树缓存，记录撤销，再发起远端 mv。
     if let Some((srcs, dest_dir)) = drop {
-        if dest_dir != state.cwd {
-            let cwd = state.cwd.clone();
-            if let Some(list) = state.listings.get_mut(&cwd) {
-                let moved: HashSet<String> = srcs.iter().cloned().collect();
-                list.retain(|e| !moved.contains(&join_path(&cwd, &e.name)));
+        let moved: HashSet<String> = srcs.iter().cloned().collect();
+        let src_parents: HashSet<String> = srcs.iter().map(|s| parent_of(s)).collect();
+        for sp in src_parents {
+            if let Some(list) = state.listings.get_mut(&sp) {
+                list.retain(|e| !moved.contains(&join_path(&sp, &e.name)));
             }
-            state.touch_listings();
         }
+        for s in &srcs {
+            state.evict_cache_subtree(s, true);
+        }
+        state.touch_listings();
         // 撤销栈只在「覆盖」策略下敢记。MoveRecord 的假设是「目标目录里那个同名项就是我们
         // 刚移过去的」，而在跳过/重命名下那个同名项恰恰**是目标目录原有的文件**：跳过时我们
         // 根本没移过去，重命名时我们落成了 `名 (1)`。照记的话，一次 Ctrl+Z 会把用户目标目录里
@@ -107,6 +128,20 @@ pub(super) fn sync_tree(state: &mut FilePanelState, actions: &mut Vec<FileAction
     if state.cwd.is_empty() {
         return;
     }
+    // Windows 多盘符切换（如 C:\ -> D:\）：把树根同步到当前盘符根，否则左栏目录树停在旧盘符下。
+    if super::is_win_drive(&state.cwd) {
+        let sep = if state.cwd.contains('/') && !state.cwd.contains('\\') {
+            '/'
+        } else {
+            '\\'
+        };
+        let want_root = format!("{}{sep}", &state.cwd[..2]);
+        let same_drive = super::is_win_drive(&state.root)
+            && state.root[..2].eq_ignore_ascii_case(&state.cwd[..2]);
+        if !same_drive {
+            state.root = want_root;
+        }
+    }
     for anc in ancestors(&state.cwd) {
         state.expanded.insert(anc.clone());
         // 目录被外部（另一个终端/进程）频繁改动时，这里缓存的「无效」判定会一直卡住导航——
@@ -124,8 +159,24 @@ pub(super) fn sync_tree(state: &mut FilePanelState, actions: &mut Vec<FileAction
     }
 }
 
-/// 路径的所有前缀（含自身），如 "/a/b" -> ["/", "/a", "/a/b"]。
+/// 路径的所有前缀（含自身），如 "/a/b" -> ["/", "/a", "/a/b"]；兼容 Windows 盘符路径。
 fn ancestors(path: &str) -> Vec<String> {
+    if super::is_win_drive(path) {
+        let sep = if path.contains('/') && !path.contains('\\') {
+            '/'
+        } else {
+            '\\'
+        };
+        let drive = &path[..2];
+        let mut out = vec![format!("{drive}{sep}")];
+        let mut cur = drive.to_string();
+        for seg in path[2..].split(['/', '\\']).filter(|s| !s.is_empty()) {
+            cur.push(sep);
+            cur.push_str(seg);
+            out.push(cur.clone());
+        }
+        return out;
+    }
     let mut out = vec!["/".to_string()];
     let mut cur = String::new();
     for seg in path.split('/').filter(|s| !s.is_empty()) {
@@ -144,6 +195,7 @@ fn draw_node(
     label: &str,
     depth: usize,
     toggles: &mut Vec<String>,
+    need_list: &mut Vec<String>,
     select: &mut Option<String>,
     drop: &mut Option<(Vec<String>, String)>,
     spring: &mut Option<String>,
@@ -223,12 +275,20 @@ fn draw_node(
                     &e.name,
                     depth + 1,
                     toggles,
+                    need_list,
                     select,
                     drop,
                     spring,
                 );
             }
         } else if state.loading.contains(path) {
+            ui.horizontal(|ui| {
+                ui.add_space((depth as f32 + 1.0) * 12.0);
+                ui.spinner();
+            });
+        } else if !state.nav_error.contains(path) {
+            // refresh_dir 清空子树缓存后仍保持展开的节点：登记补拉并显示 spinner
+            need_list.push(path.to_string());
             ui.horizontal(|ui| {
                 ui.add_space((depth as f32 + 1.0) * 12.0);
                 ui.spinner();

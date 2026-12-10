@@ -1,6 +1,8 @@
 use egui::RichText;
 
-use super::super::{join_path, parent_of, FileAction, FilePanelState, UP_DWELL, UP_FLASH};
+use super::super::{
+    join_path, parent_of, path_is_prefix, FileAction, FilePanelState, UP_DWELL, UP_FLASH,
+};
 use crate::proto::FileEntry;
 use crate::theme::Palette;
 
@@ -26,8 +28,10 @@ pub(super) enum Menu {
     NewDir,
     NewFile,
     CdHere(String),
-    /// 收藏该文件夹路径
-    Favorite(String),
+    /// 幂等收藏该文件夹路径
+    AddFavorite(String),
+    /// 取消收藏该文件夹路径
+    RemoveFavorite(String),
 }
 
 /// 条目右键菜单：把用户选择记录到 `menu`。
@@ -136,7 +140,11 @@ pub(super) fn entry_context(
                 format!("☆  {}", crate::i18n::tr("收藏该文件夹", "Bookmark folder"))
             };
             if ui.button(lbl).clicked() {
-                menu.push(Menu::Favorite(full.to_string()));
+                if is_fav {
+                    menu.push(Menu::RemoveFavorite(full.to_string()));
+                } else {
+                    menu.push(Menu::AddFavorite(full.to_string()));
+                }
                 ui.close();
             }
         }
@@ -217,14 +225,13 @@ pub(super) fn drag_source_paths(
 }
 
 /// 把拖拽到目标目录 dest 的源过滤为合法移动：排除目标自身、已直接位于 dest 内、
-/// 以及把祖先目录拖进其子目录的非法情况。
+/// 以及把祖先目录拖进其子目录的非法情况（兼容 Unix `/` 与 Windows `\`/`/`）。
 pub(in crate::ui::file_panel) fn valid_move_srcs(srcs: &[String], dest: &str) -> Vec<String> {
     srcs.iter()
         .filter(|s| {
             let s = s.as_str();
-            s != dest                          // 不能移动到自身
-                && parent_of(s) != dest        // 已在目标目录内，无需移动
-                && !dest.starts_with(&format!("{s}/")) // 不能把父目录拖进自己的子目录
+            !path_is_prefix(s, dest) // 排除自身与祖先目录拖入后代子目录
+                && parent_of(s) != dest // 已在目标目录内，无需移动
         })
         .cloned()
         .collect()
@@ -332,15 +339,24 @@ pub(super) fn trailing_path(p: &str, max: usize) -> String {
     }
 }
 
-/// 收藏/取消收藏切换并持久化到该服务器的收藏表。
-pub(super) fn toggle_favorite(state: &mut FilePanelState, path: String) {
+/// 幂等添加收藏并持久化到该服务器的收藏表。
+pub(super) fn add_favorite(state: &mut FilePanelState, path: String) {
     if path.is_empty() {
         return;
     }
-    // 读盘→改→写回，而不是「改本标签的 Vec 再整个覆盖磁盘」：同一台服务器可以同时开多个
-    // 标签页，各自拿着打开那一刻的旧快照，整体覆盖会把别的标签页刚加的收藏抹掉
-    // （用户看到的现象是「明明收藏了五六个，点开只剩两行」）。见 store::toggle_favorite。
-    state.favorites = crate::store::toggle_favorite(&state.server_key, &path);
+    if let Some(list) = crate::store::add_favorite(&state.server_key, &path) {
+        state.favorites = list;
+    }
+}
+
+/// 取消收藏并持久化到该服务器的收藏表。
+pub(super) fn remove_favorite(state: &mut FilePanelState, path: String) {
+    if path.is_empty() {
+        return;
+    }
+    if let Some(list) = crate::store::remove_favorite(&state.server_key, &path) {
+        state.favorites = list;
+    }
 }
 
 /// 同 `tool_btn_color`，但返回 `Response`（用于需要命中检测/拖拽目标的按钮，如「上级目录」）。

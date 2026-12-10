@@ -15,21 +15,27 @@ pub fn take_setting_write_errors() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// 写一个设置文件。失败不再静默吞掉：既 `log::warn!`，也冒泡进 `WRITE_ERRORS` 让 UI 弹提示。
+/// 推送一条配置/收藏落盘失败的提示消息（由 App 每帧转成顶部 toast）。
+pub(super) fn push_write_error(msg: String) {
+    if let Ok(mut v) = WRITE_ERRORS.lock() {
+        if v.len() < 16 {
+            // 兜底防无限堆积（磁盘持续满 + 用户反复点开关）
+            v.push(msg);
+        }
+    }
+}
+
+/// 写一个设置文件（严格原子写入，失败不降级为会截断旧文件的普通写）。失败不再静默吞掉：
+/// 既 `log::warn!`，也冒泡进 `WRITE_ERRORS` 让 UI 弹提示。
 pub(super) fn write_setting(path: impl AsRef<std::path::Path>, data: impl AsRef<[u8]>) {
     let path = path.as_ref();
-    if let Err(e) = std::fs::write(path, data) {
+    if let Err(e) = super::paths::write_atomic_bytes(path, data.as_ref()) {
         log::warn!("写入设置失败 {}：{e}", path.display());
         let msg = match crate::i18n::current() {
             crate::i18n::Lang::Zh => format!("⚠ 设置未能保存（{}）：{e}", path.display()),
             crate::i18n::Lang::En => format!("⚠ Failed to save setting ({}): {e}", path.display()),
         };
-        if let Ok(mut v) = WRITE_ERRORS.lock() {
-            if v.len() < 16 {
-                // 兜底防无限堆积（磁盘持续满 + 用户反复点开关）
-                v.push(msg);
-            }
-        }
+        push_write_error(msg);
     }
 }
 
@@ -228,6 +234,9 @@ pub fn save_ai_notify_mode(m: AiNotifyMode) {
         std::sync::atomic::Ordering::Relaxed,
     );
     if let Some(p) = ai_notify_mode_path() {
+        if let Some(d) = p.parent() {
+            let _ = std::fs::create_dir_all(d);
+        }
         write_setting(p, m.code());
     }
 }
@@ -413,11 +422,11 @@ static MCP_LISTENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 /// 「允许 AI 控制」开关要重启才开始监听，而反向转发/会话登记只看开关：本次启动时开关是关的、运行中才打开
 /// 的话，登记出去的端点后面没有人，agent 连上去只会撞静默断开。没在监听就不登记（并让用户知道要重启）。
 pub fn mcp_listening() -> bool {
-    MCP_LISTENING.load(std::sync::atomic::Ordering::Relaxed)
+    MCP_LISTENING.load(std::sync::atomic::Ordering::Acquire)
 }
 
 pub fn set_mcp_listening(on: bool) {
-    MCP_LISTENING.store(on, std::sync::atomic::Ordering::Relaxed);
+    MCP_LISTENING.store(on, std::sync::atomic::Ordering::Release);
 }
 
 static MCP_BIND_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -425,18 +434,18 @@ static MCP_BIND_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// 监听 socket 绑定失败过（本次运行没有 AI 控制）。与「开关关着/运行中才打开」区分：后者是预期内、只需重启，
 /// 前者是故障，登记时要让用户看见。
 pub fn mcp_bind_failed() -> bool {
-    MCP_BIND_FAILED.load(std::sync::atomic::Ordering::Relaxed)
+    MCP_BIND_FAILED.load(std::sync::atomic::Ordering::Acquire)
 }
 
 pub fn set_mcp_bind_failed(on: bool) {
-    MCP_BIND_FAILED.store(on, std::sync::atomic::Ordering::Relaxed);
+    MCP_BIND_FAILED.store(on, std::sync::atomic::Ordering::Release);
 }
 
 static MCP_STARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 监听任务已排上、但还没绑定成功（也没失败）。`spawn_mcp_listener` 同步置位，绑定成功/失败时清除。
 pub fn set_mcp_starting(on: bool) {
-    MCP_STARTING.store(on, std::sync::atomic::Ordering::Relaxed);
+    MCP_STARTING.store(on, std::sync::atomic::Ordering::Release);
 }
 
 /// 等本进程的 MCP 监听就绪，返回此刻是否在监听。启动时监听任务是异步的（建目录、清旧 socket 之后才
@@ -447,8 +456,9 @@ pub async fn await_mcp_listening() -> bool {
         if mcp_listening() {
             return true;
         }
-        if !MCP_STARTING.load(std::sync::atomic::Ordering::Relaxed) {
-            return false;
+        if !MCP_STARTING.load(std::sync::atomic::Ordering::Acquire) {
+            // 清除 MCP_STARTING 之前已先置位 MCP_LISTENING，这里再读一次消除竞态窗口
+            return mcp_listening();
         }
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
@@ -545,6 +555,7 @@ pub fn load_zoom() -> f32 {
     zoom_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|z| z.is_finite())
         .map(|z| z.clamp(0.7, 2.0))
         .unwrap_or(1.0)
 }
@@ -568,6 +579,7 @@ pub fn load_editor_font() -> Option<f32> {
     editor_font_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|z| z.is_finite())
         .map(|z| z.clamp(8.0, 40.0))
 }
 
@@ -590,6 +602,7 @@ pub fn load_term_font() -> Option<f32> {
     term_font_path()
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|z| z.is_finite())
         .map(|z| z.clamp(8.0, 32.0))
 }
 
@@ -615,7 +628,10 @@ pub fn load_file_cols() -> Option<[f32; 5]> {
         .filter_map(|t| t.parse().ok())
         .collect();
     let arr: [f32; 5] = v.try_into().ok()?;
-    // 夹到合理范围，防止手改文件出现 0/负数把列挤没
+    if !arr.iter().all(|w| w.is_finite()) {
+        return None;
+    }
+    // 夹到合理范围，防止手改文件出现 0/负数/NaN 把列挤没
     Some(arr.map(|w| w.clamp(40.0, 800.0)))
 }
 

@@ -75,13 +75,14 @@ pub enum ApiState {
 static API_STATE: Mutex<ApiState> = Mutex::new(ApiState::Off);
 
 pub fn api_state() -> ApiState {
-    API_STATE.lock().map(|s| s.clone()).unwrap_or(ApiState::Off)
+    API_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 pub fn set_api_state(s: ApiState) {
-    if let Ok(mut g) = API_STATE.lock() {
-        *g = s;
-    }
+    *API_STATE.lock().unwrap_or_else(|e| e.into_inner()) = s;
 }
 
 /// 写发现文件（Unix 上创建时即 0600，不存在“先宽后窄”的窗口）。
@@ -89,6 +90,11 @@ pub fn write_api_info(url: &str, token: &str) -> Result<(), String> {
     let path = api_info_path().ok_or("找不到配置目录")?;
     if let Some(d) = path.parent() {
         std::fs::create_dir_all(d).map_err(|e| format!("无法创建 {}：{e}", d.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let body = serde_json::json!({
         "url": url,
@@ -97,25 +103,10 @@ pub fn write_api_info(url: &str, token: &str) -> Result<(), String> {
         "version": env!("CARGO_PKG_VERSION"),
     })
     .to_string();
-    let tmp = path.with_extension("json.tmp");
-    let write = || -> std::io::Result<()> {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut f = opts.open(&tmp)?;
-        f.write_all(body.as_bytes())?;
-        f.sync_all()?;
-        std::fs::rename(&tmp, &path)
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        format!("无法写发现文件 {}：{e}", path.display())
-    })
+    // 复用 write_atomic：带 PID+计数器唯一临时名、create_new(true)、Unix 0600 与父目录同步，
+    // 避免固定 api.json.tmp 复用旧 0644 权限泄露 token 或并发互踩。
+    super::paths::write_atomic(&path, &body)
+        .map_err(|e| format!("无法写发现文件 {}：{e}", path.display()))
 }
 
 /// 启动时清掉**崩溃/被杀后留下的**发现文件：里面是一枚早已作废的令牌，指向一个可能已被别的程序占用的端口，
@@ -128,11 +119,14 @@ pub fn remove_stale_api_info() {
             .ok()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
             .and_then(|v| v.get("pid").and_then(|p| p.as_i64()));
-        let Some(pid) = pid.filter(|p| *p > 1 && *p != std::process::id() as i64) else {
+        let Some(pid) = pid
+            .filter(|p| *p > 1 && *p != std::process::id() as i64)
+            .and_then(|p| libc::pid_t::try_from(p).ok())
+        else {
             return;
         };
         // SAFETY：kill(pid, 0) 只探测进程是否存在，不发信号。
-        let gone = unsafe { libc::kill(pid as libc::pid_t, 0) } != 0
+        let gone = unsafe { libc::kill(pid, 0) } != 0
             && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
         if gone {
             let _ = std::fs::remove_file(path);

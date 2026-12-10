@@ -247,7 +247,7 @@ async fn read_head(stream: &mut TcpStream) -> Result<Head, HeadError> {
     let mut buf: Vec<u8> = Vec::with_capacity(1024);
     let mut chunk = [0u8; 2048];
     loop {
-        let mut headers = [httparse::EMPTY_HEADER; 48];
+        let mut headers = [httparse::EMPTY_HEADER; 128];
         let mut req = httparse::Request::new(&mut headers);
         match req.parse(&buf) {
             Ok(httparse::Status::Complete(n)) => {
@@ -352,9 +352,12 @@ async fn respond(stream: &mut TcpStream, code: u16, body: &serde_json::Value) {
         head.push_str("WWW-Authenticate: Bearer\r\n");
     }
     head.push_str("\r\n");
-    let _ = stream.write_all(head.as_bytes()).await;
-    let _ = stream.write_all(body.as_bytes()).await;
-    let _ = stream.shutdown().await;
+    let _ = tokio::time::timeout(Duration::from_secs(15), async {
+        let _ = stream.write_all(head.as_bytes()).await;
+        let _ = stream.write_all(body.as_bytes()).await;
+        let _ = stream.shutdown().await;
+    })
+    .await;
     // 提前拒绝（401/413/…）时请求体可能还没读：此刻直接关 socket，内核会因“接收队列里还有没读的数据”发 RST，
     // 把刚写出去的响应一起冲掉，调用方只看到 ECONNRESET、不知道真正的原因。所以先限量排空再关。
     let mut sink = [0u8; 8192];
@@ -507,8 +510,19 @@ async fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, preauth: OwnedSemap
     drop(preauth); // 已认证：不再占认证前名额
 
     // —— 已认证。再看请求形态。——
-    if head.header("transfer-encoding").ok().flatten().is_some() {
-        return respond(&mut stream, 501, &err_body("不支持 Transfer-Encoding（分块传输），请用 Content-Length")).await;
+    match head.header("transfer-encoding") {
+        Ok(None) => {}
+        Ok(Some(_)) => {
+            return respond(
+                &mut stream,
+                501,
+                &err_body("不支持 Transfer-Encoding（分块传输），请用 Content-Length"),
+            )
+            .await;
+        }
+        Err(()) => {
+            return respond(&mut stream, 400, &err_body("重复的 Transfer-Encoding 请求头")).await;
+        }
     }
     // curl 对较大的 POST 体会带 `Expect: 100-continue` 并等一个临时应答再发体：认证已过，回 100 即可。
     let expect_continue = match head.header("expect") {
@@ -573,7 +587,13 @@ async fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, preauth: OwnedSemap
         return respond(&mut stream, 400, &err_body("不支持流水线请求")).await;
     }
     if content_length > 0 {
-        let ct = head.header("content-type").ok().flatten().unwrap_or("");
+        let ct = match head.header("content-type") {
+            Ok(Some(v)) => v,
+            Ok(None) => "",
+            Err(()) => {
+                return respond(&mut stream, 400, &err_body("重复的 Content-Type 请求头")).await;
+            }
+        };
         if !ct.to_ascii_lowercase().starts_with("application/json") {
             return respond(&mut stream, 415, &err_body("Content-Type 须为 application/json")).await;
         }
@@ -649,6 +669,9 @@ async fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, preauth: OwnedSemap
     // 只有读到 EOF / 出错才算“走了”：对端多发的字节（流水线的下一条请求等）读掉丢弃，请求照常等结果——
     // 此刻命令已经排进队列，不该因为多余的字节就不给调用方应答。
     let mut probe = [0u8; 256];
+    let mut wake = tokio::time::interval(std::time::Duration::from_millis(150));
+    wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    wake.tick().await;
     let resp = loop {
         tokio::select! {
             biased;
@@ -663,6 +686,7 @@ async fn handle_conn(mut stream: TcpStream, sh: Arc<Shared>, preauth: OwnedSemap
                 }
                 Ok(_) => {}
             },
+            _ = wake.tick() => sh.ctx.request_repaint(),
         }
     };
     match resp.result {
@@ -723,7 +747,18 @@ async fn download_to_local(sh: &Shared, req: McpRequest, d: DownloadArgs) -> Res
     sh.ctx.request_repaint();
     // `dl_rx` 是权威结果；它被丢弃而未发送，只会发生在 App 层校验就失败（会话不存在/非本调用方的会话…），
     // 此时真正的错误在 `resp_rx` 里。
-    let source = match dl_rx.await {
+    let mut dl_rx = dl_rx;
+    let mut wake = tokio::time::interval(std::time::Duration::from_millis(150));
+    wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    wake.tick().await;
+    let dl_res = loop {
+        tokio::select! {
+            biased;
+            r = &mut dl_rx => break r,
+            _ = wake.tick() => sh.ctx.request_repaint(),
+        }
+    };
+    let source = match dl_res {
         Ok(Ok(s)) => s,
         Ok(Err(m)) => return Err(m),
         Err(_) => {
@@ -735,19 +770,29 @@ async fn download_to_local(sh: &Shared, req: McpRequest, d: DownloadArgs) -> Res
         }
     };
     let path = std::path::PathBuf::from(&d.local_path);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| format!("无法创建目标目录 {}：{e}", parent.display()))?;
-    }
-    let tmp = std::path::PathBuf::from(format!(
-        "{}.ishell-part-{}-{}",
-        d.local_path,
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("local_path 缺少父目录：{}", d.local_path))?;
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(|e| format!("无法创建目标目录 {}：{e}", parent.display()))?;
+    let rand = crate::mcp_protocol::random_hex(6)
+        .unwrap_or_else(|| format!("{:x}", std::process::id()));
+    // 使用短临时名避免目标文件名接近 NAME_MAX(255) 时拼接后缀触发 ENAMETOOLONG
+    let tmp = parent.join(format!(
+        ".ishell-part-{}-{}-{rand}",
         std::process::id(),
         sh.next_id.fetch_add(1, Ordering::Relaxed)
     ));
     let outcome: Result<(), String> = async {
-        let mut dest = tokio::fs::File::create(&tmp)
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut dest = opts
+            .open(&tmp)
             .await
             .map_err(|e| format!("无法创建临时下载文件 {}：{e}", tmp.display()))?;
         let mut reader = source.reader;

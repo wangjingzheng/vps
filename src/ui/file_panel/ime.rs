@@ -11,7 +11,7 @@ pub(super) fn ime_apply_events(
     id: egui::Id,
     buf: &mut String,
     preedit: &mut Option<(usize, usize)>,
-) {
+) -> bool {
     let focused = ui.ctx().memory(|m| m.focused() == Some(id));
     if !focused {
         // 组字状态自愈（失焦）：把没提交的组字撤掉。输入法半路没了（fcitx 崩溃/重启、
@@ -21,8 +21,9 @@ pub(super) fn ime_apply_events(
         if let Some(r) = preedit.take() {
             replace_preedit(buf, r, "");
         }
-        return;
+        return false;
     }
+    let had_preedit = preedit.is_some();
     let ime: Vec<egui::ImeEvent> = ui.input_mut(|i| {
         let evs: Vec<egui::ImeEvent> = i
             .events
@@ -40,30 +41,61 @@ pub(super) fn ime_apply_events(
     });
     if ime.is_empty() {
         // 组字状态自愈（收到裸文本却没有 Ime 事件）：XIM 组字期间按键会被输入法过滤，
-        // 能收到裸 `Text` 就说明组字已经不在了——同上，撤掉没提交的那截。
+        // 能收到裸 `Text` 就说明组字已经不在了——同上，撤掉没提交的那截并把光标退回原位。
         if preedit.is_some()
             && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_))))
         {
             if let Some(r) = preedit.take() {
-                replace_preedit(buf, r, "");
+                let (s, _) = replace_preedit(buf, r, "");
+                let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+                let cc = egui::text::CCursor::new(char_of_byte(buf, s));
+                st.cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(cc)));
+                st.store(ui.ctx(), id);
             }
         }
-        return;
+        let active = preedit.is_some();
+        if active {
+            // 组字期间禁止把 Enter 透传给 TextEdit::singleline，否则回车选词会触发单行输入框失焦。
+            ui.input_mut(|i| {
+                i.events
+                    .retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, .. }));
+            });
+        }
+        return active;
     }
     let mut st = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
-    let caret_char = st
-        .cursor
-        .char_range()
-        .map(|r| r.primary.index)
+    let sel_range = st.cursor.char_range().map(|r| {
+        let a = r.primary.index.min(r.secondary.index);
+        let b = r.primary.index.max(r.secondary.index);
+        (a, b)
+    });
+    let caret_char = sel_range
+        .map(|(a, _)| a)
         .unwrap_or_else(|| buf.chars().count());
     let mut caret = byte_of_char(buf, caret_char);
+    let mut pending_sel =
+        sel_range.and_then(|(a, b)| (a < b).then(|| (byte_of_char(buf, a), byte_of_char(buf, b))));
+    let mut ime_consumed = had_preedit;
+    let mut mutated = false;
     for ev in ime {
         match ev {
             egui::ImeEvent::Preedit(t) => {
                 if t == "\n" || t == "\r" {
                     continue;
                 }
-                let r = preedit.take().unwrap_or((caret, caret));
+                if !t.is_empty() {
+                    ime_consumed = true;
+                }
+                mutated = true;
+                let r = if let Some(r) = preedit.take() {
+                    pending_sel = None;
+                    r
+                } else if let Some(sel) = pending_sel.take() {
+                    sel
+                } else {
+                    (caret, caret)
+                };
                 let (s, end) = replace_preedit(buf, r, &t);
                 caret = end;
                 *preedit = if t.is_empty() { None } else { Some((s, end)) };
@@ -72,23 +104,43 @@ pub(super) fn ime_apply_events(
                 if t == "\n" || t == "\r" {
                     continue;
                 }
+                if !t.is_empty() {
+                    ime_consumed = true;
+                }
+                mutated = true;
                 if let Some(r) = preedit.take() {
+                    pending_sel = None;
                     caret = replace_preedit(buf, r, "").0;
+                } else if let Some(sel) = pending_sel.take() {
+                    caret = replace_preedit(buf, sel, "").0;
                 }
                 caret = insert_at(buf, caret, &t);
             }
             egui::ImeEvent::Enabled => {}
             egui::ImeEvent::Disabled => {
                 if let Some(r) = preedit.take() {
+                    mutated = true;
                     caret = replace_preedit(buf, r, "").0;
                 }
             }
         }
     }
-    let cc = egui::text::CCursor::new(char_of_byte(buf, caret));
-    st.cursor
-        .set_char_range(Some(egui::text::CCursorRange::one(cc)));
-    st.store(ui.ctx(), id);
+    if mutated {
+        let cc = egui::text::CCursor::new(char_of_byte(buf, caret));
+        st.cursor
+            .set_char_range(Some(egui::text::CCursorRange::one(cc)));
+        st.store(ui.ctx(), id);
+    }
+    let active = ime_consumed || preedit.is_some();
+    if active {
+        // IME 组字或上屏当帧消费掉同帧到达的 Enter，避免 TextEdit::singleline 收到 Enter 后立即失焦
+        // 并导致行内重命名/路径栏把选词确认误判为取消编辑。
+        ui.input_mut(|i| {
+            i.events
+                .retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, .. }));
+        });
+    }
+    active
 }
 
 /// 单行输入框 + 自绘 IME：绕开 egui 0.34 `TextEdit` 的 Commit 门——fcitx(X11) 只发
@@ -115,7 +167,7 @@ pub(crate) fn ime_line(
     hint: Option<&'static str>,
 ) -> (egui::Response, bool) {
     let id = egui::Id::new(id_src);
-    ime_apply_events(ui, id, buf, preedit);
+    let ime_active = ime_apply_events(ui, id, buf, preedit);
     let mut edit = egui::TextEdit::singleline(buf)
         .id(id)
         .desired_width(f32::INFINITY);
@@ -128,8 +180,10 @@ pub(crate) fn ime_line(
     let out = edit.show(ui);
     let resp = out.response.response; // TextEditOutput.response 是 AtomLayoutResponse，取其内层 Response
                                       // 回车提交：egui 单行不消费回车事件（`lost_focus()+key_pressed(Enter)` 官方惯用法），
-                                      // 聚焦或本帧刚失焦时读到回车即视为提交，比单看 lost_focus 更可靠。
-    let enter =
-        (resp.has_focus() || resp.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                      // 聚焦或本帧刚失焦时读到回车即视为提交，比单看 lost_focus 更可靠；
+                                      // IME 组字/上屏当帧屏蔽 Enter，避免选词确认误提交对话框/重命名。
+    let enter = !ime_active
+        && (resp.has_focus() || resp.lost_focus())
+        && ui.input(|i| i.key_pressed(egui::Key::Enter));
     (resp, enter)
 }

@@ -78,12 +78,10 @@ fn ancestor_session(start: u32, ppid_of: &dyn Fn(u32) -> Option<u32>) -> Option<
     None
 }
 
-/// 本机直连的 `ishell-mcp`：沿真实进程树找它的登录 shell。
+/// 本机直连的 `ishell-mcp`：沿真实进程树找它的登录 shell（只查 ppid，不读 `/proc/stat`）。
 #[cfg(unix)]
 pub fn parent_of_peer(start: u32) -> Option<u64> {
-    ancestor_session(start, &|pid| {
-        crate::mcp_protocol::proc_info(pid).map(|info| info.ppid)
-    })
+    ancestor_session(start, &crate::mcp_protocol::proc_ppid)
 }
 
 /// 对端进程 pid。内核对这个 fd 的报告，调用方改不了。

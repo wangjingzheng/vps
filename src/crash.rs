@@ -133,8 +133,9 @@ fn payload_str(p: &(dyn std::any::Any + Send)) -> String {
 /// 而 Rust 的 `str::slice_error_fail` 会把出错的字符串片段原样嵌进消息里——那可能是正在
 /// 编辑的远端文件内容，或远端路径/文件名。多用户机器上落一个 0644 的文件等于把它们
 /// 送给同机所有人。同 `store::crypto` 的既有约定（见 commit d0b9e3b「权限位显式掩码」）。
+pub(crate) const MAX_CRASH_LOG: u64 = 256 * 1024;
+
 fn append_crash_log(loc: &str, thread: &str, msg: &str) {
-    const MAX_CRASH_LOG: u64 = 256 * 1024;
     use std::io::Write;
 
     let Some(path) = crate::store::crash_log_path() else {
@@ -155,6 +156,12 @@ fn append_crash_log(loc: &str, thread: &str, msg: &str) {
         "\n=== ishell {} panic ===\nlocation: {loc}\nthread:   {thread}\nmessage:  {msg}\n{bt}",
         crate::version::VERSION
     );
+}
+
+/// 新一帧起点（`App::logic` 开头调用）：清空上一帧遗留的 `PANICKED_THIS_FRAME`，
+/// 避免前一帧 `ui()` 偶发 panic 的标记拖延到下一帧吞掉恢复计数。
+pub fn begin_frame() {
+    PANICKED_THIS_FRAME.store(false, Ordering::Relaxed);
 }
 
 /// 本帧绘制正常结束：清零连续计数——**但本帧另一半（`App::logic`）没崩过才算数**。

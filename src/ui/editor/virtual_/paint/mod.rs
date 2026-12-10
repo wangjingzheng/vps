@@ -552,6 +552,8 @@ pub(super) fn paint_visible_rows(
                         || resp.double_clicked()
                         || resp.triple_clicked())
                 {
+                    // 点击或拖拽移动光标前先撤掉未提交的 IME 组字文本，防止残留 preedit 破坏撤销栈
+                    super::input::v_cancel_preedit(ed);
                     if resp.clicked()
                         || resp.drag_started()
                         || resp.double_clicked()

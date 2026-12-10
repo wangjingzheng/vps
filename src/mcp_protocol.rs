@@ -13,6 +13,8 @@ use serde::{Deserialize, Serialize};
 
 /// 分块字节流的一块最多这么大。纯粹是缓冲区尺寸，读端不依赖它——每块的长度都在线上写明。
 pub const STREAM_CHUNK_BYTES: usize = 128 * 1024;
+/// 写分块时单块写超时：防止已卡死的 SSH 反向通道或对端永久钉住工作信号量。
+const STREAM_CHUNK_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 写一段**分块字节流**：每块 `<len>\n` + len 字节，最后以 `0\n` 收尾。
 ///
@@ -37,36 +39,52 @@ where
         if n == 0 {
             break;
         }
-        w.write_all(format!("{n}\n").as_bytes()).await?;
-        w.write_all(&buf[..n]).await?;
+        tokio::time::timeout(STREAM_CHUNK_WRITE_TIMEOUT, async {
+            w.write_all(format!("{n}\n").as_bytes()).await?;
+            w.write_all(&buf[..n]).await
+        })
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "写出文件分块超时"))??;
     }
-    w.write_all(b"0\n").await
+    tokio::time::timeout(STREAM_CHUNK_WRITE_TIMEOUT, w.write_all(b"0\n"))
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "写出文件流结束标记超时"))?
 }
 
 /// 读一段 `write_framed_stream` 写出来的分块字节流，写进 `dest`，返回总字节数。
-///
-/// 读到 `0\n` 就停，`r` 停在判定行的开头。只有代理侧用得到（GUI 侧是写端），但格式定义必须
-/// 和写端待在同一个文件里——两侧各自手写一遍循环、靠「都记得对方怎么写的」来保持一致，正是
-/// 这类协议出静默 bug 的地方。
+/// `max_bytes` 为可选总字节硬上限（超过即立刻中止，避免恶意或异常对端在校验前撑爆磁盘）。
 #[allow(dead_code)] // 只有 ishell-mcp 那个 crate 用；本文件被两个 crate 各编一遍
-pub async fn read_framed_stream<R, W>(r: &mut R, dest: &mut W) -> Result<u64, String>
+pub async fn read_framed_stream_capped<R, W>(
+    r: &mut R,
+    dest: &mut W,
+    max_bytes: Option<u64>,
+) -> Result<u64, String>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    use tokio::io::AsyncReadExt;
     let mut total = 0_u64;
     loop {
-        let mut len_line = String::new();
-        r.read_line(&mut len_line)
-            .await
-            .map_err(|e| format!("接收文件流失败：{e}"))?;
+        let Some(len_line) = read_line_bounded(r, 64).await else {
+            return Err("文件流在分块头处意外中断（对端已断开或分块头非法）".into());
+        };
         let n: u64 = len_line
             .trim()
             .parse()
             .map_err(|_| format!("分块长度无法解析：{len_line:?}"))?;
         if n == 0 {
             return Ok(total);
+        }
+        let next_total = total
+            .checked_add(n)
+            .ok_or_else(|| "文件流总长度溢出".to_string())?;
+        if let Some(cap) = max_bytes {
+            if next_total > cap {
+                return Err(format!(
+                    "文件流超出声明大小上限：声明 {cap} 字节，已收到至少 {next_total} 字节"
+                ));
+            }
         }
         let mut chunk = r.take(n);
         let copied = tokio::io::copy(&mut chunk, dest)
@@ -77,8 +95,18 @@ where
                 "文件流在一个分块中途断了：这块应有 {n} 字节，只收到 {copied} 字节"
             ));
         }
-        total += n;
+        total = next_total;
     }
+}
+
+/// 读一段 `write_framed_stream` 写出来的分块字节流，写进 `dest`，返回总字节数。
+#[allow(dead_code)]
+pub async fn read_framed_stream<R, W>(r: &mut R, dest: &mut W) -> Result<u64, String>
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    read_framed_stream_capped(r, dest, None).await
 }
 
 // ---------- 认证层（`ishell-mcp/auth/1`）：冻结，不随业务协议升级 ----------
@@ -119,10 +147,13 @@ pub const AUTH_VERSION: u32 = 1;
 /// 认证阶段每一行的字节上限（hello / prove / bearer）。认证前对端是谁都有可能，所以只肯为它缓冲这么点。
 #[allow(dead_code)] // 两个 crate 各编一遍；非 unix 的 GUI 侧没有使用方
 pub const AUTH_LINE_MAX: usize = 4096;
-/// 认证阶段每一行必须在多久内到齐。正常的代理在验过对端之后立刻就发，几秒绰绰有余；
-/// 沉默/慢速的占位连接最多占一个握手名额这么久。
+/// 本机认证阶段每一行必须在多久内到齐。
 #[allow(dead_code)]
 pub const AUTH_LINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 远端经 SSH 反向转发通道到达的认证行超时：跨广域网且与终端/SFTP 复用同一条 TCP 链路，
+/// 5 秒极易因短暂重传或拥塞误断；放宽到 15 秒。
+#[allow(dead_code)]
+pub const AUTH_LINE_TIMEOUT_REMOTE: std::time::Duration = std::time::Duration::from_secs(15);
 /// 代理读 iShell 应答（认证阶段）的字节上限：对端此刻还没证明过自己，同样不能让它无限灌。
 #[allow(dead_code)]
 pub const REPLY_LINE_MAX: usize = 64 * 1024;
@@ -132,8 +163,8 @@ pub const SESSION_SUBDIR: &str = "sess";
 /// 会话文件第一行的魔数 + 格式版本。
 #[allow(dead_code)]
 pub const SESSION_MAGIC: &str = "ishell-mcp-session/1";
-/// 会话文件里记的 shell 启动时间与代理自己算出来的允许差多少秒（两边各算一次，各有 ±1 秒的取整误差）。
-/// 它防的是 pid 复用：旧会话文件残留、同一个 pid 后来被别的登录会话用上时，启动时间对不上就不认。
+/// 会话文件里记的 shell 启动时间与代理自己算出来的允许差多少秒：
+/// 两边各算一次，各有 ±1 秒取整误差；3 秒是挡住 PID 复用的既定门槛。
 #[allow(dead_code)]
 pub const START_TOLERANCE_SECS: u64 = 3;
 
@@ -315,7 +346,7 @@ where
         }
         match chunk.iter().position(|&b| b == b'\n') {
             Some(i) => {
-                if buf.len() + i > cap {
+                if buf.len().saturating_add(i) > cap {
                     return None;
                 }
                 buf.extend_from_slice(&chunk[..i]);
@@ -323,7 +354,7 @@ where
                 break;
             }
             None => {
-                if buf.len() + chunk.len() > cap {
+                if buf.len().saturating_add(chunk.len()) > cap {
                     return None;
                 }
                 let n = chunk.len();
@@ -352,6 +383,22 @@ pub fn negotiate_app(a_min: u32, a_max: u32, b_min: u32, b_max: u32) -> Option<u
 pub struct ProcInfo {
     pub ppid: u32,
     pub start: u64,
+}
+
+/// Linux：仅取父进程 PID（不读 `/proc/stat`，供 GUI 侧进程树查找减轻开销）。
+#[cfg(target_os = "linux")]
+#[allow(dead_code)]
+pub fn proc_ppid(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(1)?.parse().ok()
+}
+
+/// 非 Linux Unix：复用 `proc_info` 获取父进程 PID。
+#[cfg(all(unix, not(target_os = "linux")))]
+#[allow(dead_code)]
+pub fn proc_ppid(pid: u32) -> Option<u32> {
+    proc_info(pid).map(|i| i.ppid)
 }
 
 /// Linux：读 `/proc/<pid>/stat`（父进程 = 第 4 项，启动时刻 = 第 22 项，单位是开机后的时钟节拍）
@@ -437,11 +484,14 @@ pub fn parse_etime(s: &str) -> Option<u64> {
         .map(|p| p.parse::<u64>().ok())
         .collect::<Option<_>>()?;
     let secs = match parts.as_slice() {
-        [m, sec] => m * 60 + sec,
-        [h, m, sec] => h * 3600 + m * 60 + sec,
+        [m, sec] => m.checked_mul(60)?.checked_add(*sec)?,
+        [h, m, sec] => h
+            .checked_mul(3600)?
+            .checked_add(m.checked_mul(60)?)?
+            .checked_add(*sec)?,
         _ => return None,
     };
-    Some(days * 86400 + secs)
+    days.checked_mul(86400)?.checked_add(secs)
 }
 
 /// 会话文件的内容：一个登录 shell 对应的 iShell 连接信息。
@@ -1293,7 +1343,13 @@ mod tests {
         assert_eq!(found.endpoint, "/ep/b");
         // ④ 从 C 的 shell 下面起，只会找到 C
         assert_eq!(find_session_record(21, dir, &info, &load).unwrap().endpoint, "/ep/c");
-        // ③ pid 被复用：同一个 pid 20 现在是另一个启动更晚的进程，旧记录不认
+        // ③ pid 被复用：启动时间容差严格钉在 3 秒（差 3 秒接受，差 4 秒即拒绝）
+        let edge_ok: HashMap<u32, (u32, u64)> = HashMap::from([(31, (20, 105)), (20, (10, 103)), (10, (1, 50))]);
+        let info_ok = |p: u32| edge_ok.get(&p).copied();
+        assert_eq!(find_session_record(31, dir, &info_ok, &load).unwrap().endpoint, "/ep/b");
+        let edge_bad: HashMap<u32, (u32, u64)> = HashMap::from([(31, (20, 105)), (20, (10, 104)), (10, (1, 50))]);
+        let info_bad = |p: u32| edge_bad.get(&p).copied();
+        assert!(find_session_record(31, dir, &info_bad, &load).is_err(), "差 4 秒超过 3 秒防 pid 复用门槛必须拒绝");
         let reused: HashMap<u32, (u32, u64)> = HashMap::from([(31, (20, 5000)), (20, (10, 4990)), (10, (1, 50))]);
         let info2 = |p: u32| reused.get(&p).copied();
         let chain = find_session_record(31, dir, &info2, &load).expect_err("pid 复用必须不认");
@@ -1416,5 +1472,40 @@ mod tests {
         assert_eq!(sanitize_hostname("bad;rm -rf /"), "badrm-rf");
         assert_eq!(sanitize_hostname("$(id)"), "id");
         assert_eq!(sanitize_hostname(""), "");
+    }
+
+    #[tokio::test]
+    async fn read_framed_stream_capped_enforces_size_cap_and_rejects_premature_eof() {
+        // 超过声明上限：立即拒绝
+        let mut r = tokio::io::BufReader::new(&b"6\nabcdef0\n"[..]);
+        let mut out = Vec::new();
+        let err = read_framed_stream_capped(&mut r, &mut out, Some(5))
+            .await
+            .expect_err("超过上限必须失败");
+        assert!(err.contains("超出声明大小上限"), "{err}");
+
+        // 合法流在上限内正常接收
+        let mut r = tokio::io::BufReader::new(&b"5\nhello0\n"[..]);
+        let mut out = Vec::new();
+        let n = read_framed_stream_capped(&mut r, &mut out, Some(5))
+            .await
+            .expect("上限内合法帧应通过");
+        assert_eq!(n, 5);
+        assert_eq!(out, b"hello");
+
+        // 分块头处意外 EOF：明确报错而非返回 Ok(0)
+        let mut r = tokio::io::BufReader::new(&b""[..]);
+        let mut out = Vec::new();
+        let err = read_framed_stream_capped(&mut r, &mut out, Some(10))
+            .await
+            .expect_err("意外 EOF 必须失败");
+        assert!(err.contains("意外中断"), "{err}");
+    }
+
+    #[test]
+    fn parse_etime_handles_large_values_without_overflow() {
+        assert_eq!(parse_etime("999999999999999999-00:00:00"), None);
+        assert_eq!(parse_etime("1-02:03:04"), Some(86400 + 2 * 3600 + 3 * 60 + 4));
+        assert_eq!(parse_etime("05:30"), Some(5 * 60 + 30));
     }
 }

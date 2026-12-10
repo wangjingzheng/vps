@@ -120,24 +120,28 @@ impl Session {
             let output = self.terminal.peek_ai_output().unwrap_or_default();
             let output = cap_output_for_ai(trim_leading_echo(&output, &pending.command));
             if let Some(tx) = pending.resp_tx.take() {
-                let _ = tx.send(McpResponse {
-                    id: pending.req_id,
-                    result: Ok(McpReqResult::Run(McpRunResult {
-                        run_id: pending.run_id,
-                        finished: true,
-                        output,
-                        exit_code: Some(code),
-                    })),
-                });
-                self.terminal.cancel_ai_capture();
-            } else {
-                // 与哨兵完成的缓存路径同语义：结果留待 poll_run 取走，运行继续保持挂起态。
-                // 捕获同样要撤（理由见 `end_pending_ai_run`）：退出码已经拿到，shell 也死了，
-                // 再等下去只是把注入闸门堵着。
-                self.terminal.cancel_ai_capture();
-                pending.finished_result = Some((code, output));
-                self.pending_ai_run = Some(pending);
+                if !tx.is_closed() {
+                    let resp = McpResponse {
+                        id: pending.req_id,
+                        result: Ok(McpReqResult::Run(McpRunResult {
+                            run_id: pending.run_id,
+                            finished: true,
+                            output: output.clone(),
+                            exit_code: Some(code),
+                        })),
+                    };
+                    if tx.send(resp).is_ok() {
+                        self.terminal.cancel_ai_capture();
+                        return;
+                    }
+                }
             }
+            // 无等待者或等待者已断连：结果留待 poll_run 取走，运行继续保持挂起态。
+            // 捕获同样要撤（理由见 `end_pending_ai_run`）：退出码已经拿到，shell 也死了，
+            // 再等下去只是把注入闸门堵着。
+            self.terminal.cancel_ai_capture();
+            pending.finished_result = Some((code, output));
+            self.pending_ai_run = Some(pending);
         }
     }
 
@@ -889,6 +893,9 @@ fn remote_parent(path: &str) -> String {
 /// 落在意料之外的目录（`.`/`..` 段）、要么文件名为空（`"/"`、`"////"` 这类路径）——
 /// 不校验的话这些都要等 SFTP 报错才会发现，报错还来得晚、含义也不清楚。
 fn validate_remote_path(path: &str) -> Result<(), String> {
+    if path.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
+        return Err("remote_path 不能包含 NUL 或换行字符".into());
+    }
     if !path.starts_with('/') {
         return Err(format!("remote_path 必须是绝对路径：{path}"));
     }
@@ -903,9 +910,19 @@ fn validate_remote_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 为 MCP 文件操作与 run_command 哨兵分配单调递增唯一 ID：避开 `SystemTime::now()` 在
+/// macOS/Windows 高并发同帧调用或时钟回拨时的碰撞，并从高位段起步不与 `Session::next_xfer` 冲突。
+fn next_mcp_op_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 62);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 校验一个 `copy_file` 用的本地路径：必须绝对、不含 `.`/`..` 路径段、有有效文件名
 /// （拒绝文件系统根目录等 `Path::file_name()` 返回 `None` 的路径）。
 pub(super) fn validate_local_path(path: &str) -> Result<(), String> {
+    if path.bytes().any(|b| matches!(b, 0 | b'\n' | b'\r')) {
+        return Err("local_path 不能包含 NUL 或换行字符".into());
+    }
     let p = std::path::Path::new(path);
     if !p.is_absolute() {
         return Err(format!("local_path 必须是绝对路径：{path}"));
@@ -913,7 +930,12 @@ pub(super) fn validate_local_path(path: &str) -> Result<(), String> {
     // 按原始字符串拆分校验，不用 `Path::components()`——它会把内部的 "." 直接
     // 规整掉（只有开头的 "." 才会被保留成 `Component::CurDir`），导致
     // "/tmp/./notes.txt" 这类路径检测不到，字符串层面直接拆分才可靠。
-    if path.split('/').any(|seg| seg == "." || seg == "..") {
+    let has_dot_seg = if cfg!(windows) {
+        path.split(['/', '\\']).any(|seg| seg == "." || seg == "..")
+    } else {
+        path.split('/').any(|seg| seg == "." || seg == "..")
+    };
+    if has_dot_seg {
         return Err(format!(
             "local_path 不能包含 \".\" 或 \"..\" 路径段：{path}"
         ));
@@ -984,6 +1006,9 @@ impl russh::keys::ssh_key::rand_core::TryCryptoRng for SysRandom {}
 /// 传输；`marker` 写进公钥注释，供撤销时精确匹配、也方便万一撤销失败后人工识别清理。
 fn generate_temp_keypair(marker: &str) -> Result<(Vec<u8>, String), String> {
     use russh::keys::ssh_key;
+    // 先探测系统熵源，失败时返回 Err 而不是在 GUI 主线程上 panic
+    let mut probe = [0u8; 32];
+    getrandom::getrandom(&mut probe).map_err(|e| format!("系统随机数源不可用：{e}"))?;
     let mut rng = SysRandom;
     let mut key = ssh_key::PrivateKey::random(&mut rng, ssh_key::Algorithm::Ed25519)
         .map_err(|e| e.to_string())?;
@@ -1052,6 +1077,16 @@ fn first_foreign_session<'a>(
     })
 }
 
+/// 认证阶段（全局 + 可选每远端会话）的并发名额守卫。
+struct HandshakePermit {
+    _global: tokio::sync::OwnedSemaphorePermit,
+    _session: Option<tokio::sync::OwnedSemaphorePermit>,
+}
+
+/// 单条远端 SSH 会话允许同时占用的未认证握手名额上限：防止单台远端主机在 15s 认证窗口内
+/// 占光全局 64 个握手槽位饿死本机或其它会话。
+const MAX_REMOTE_HANDSHAKES_PER_SESSION: usize = 16;
+
 /// 所有 MCP 连接共用的处理端：请求送进哪个通道、唤醒哪个 UI，以及两档并发名额。
 /// 本机 socket 监听和远端转发通道（[`serve_forwarded`]）都从这里取，名额因此是全局共享的。
 struct McpHub {
@@ -1059,6 +1094,8 @@ struct McpHub {
     ctx: egui::Context,
     /// 认证阶段（读首行 + 握手）的名额，见 [`MAX_MCP_HANDSHAKES`]。
     handshake_limit: Arc<tokio::sync::Semaphore>,
+    /// 每条远端 SSH 会话的握手限流信号量（按 `session_uid` 隔离）。
+    remote_handshakes: std::sync::Mutex<std::collections::HashMap<u64, Arc<tokio::sync::Semaphore>>>,
     /// 业务请求（上传/命令等长操作）的名额，见 [`MAX_MCP_CONNECTIONS`]。
     work_limit: Arc<tokio::sync::Semaphore>,
 }
@@ -1102,8 +1139,28 @@ fn serve_forwarded_on<S>(hub: &McpHub, stream: S, session_uid: u64) -> bool
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
-    let Ok(permit) = Arc::clone(&hub.handshake_limit).try_acquire_owned() else {
+    let session_sem = {
+        let mut g = hub
+            .remote_handshakes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if g.len() > 256 {
+            g.retain(|_, sem| sem.available_permits() < MAX_REMOTE_HANDSHAKES_PER_SESSION);
+        }
+        Arc::clone(
+            g.entry(session_uid)
+                .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(MAX_REMOTE_HANDSHAKES_PER_SESSION))),
+        )
+    };
+    let Ok(session_permit) = session_sem.try_acquire_owned() else {
         return false;
+    };
+    let Ok(global_permit) = Arc::clone(&hub.handshake_limit).try_acquire_owned() else {
+        return false;
+    };
+    let permit = HandshakePermit {
+        _global: global_permit,
+        _session: Some(session_permit),
     };
     let (r, w) = tokio::io::split(stream);
     tokio::spawn(handle_conn(
@@ -1136,12 +1193,52 @@ pub(super) fn spawn_mcp_listener(
         tx,
         ctx,
         handshake_limit: Arc::new(tokio::sync::Semaphore::new(MAX_MCP_HANDSHAKES)),
+        remote_handshakes: std::sync::Mutex::new(std::collections::HashMap::new()),
         work_limit: Arc::new(tokio::sync::Semaphore::new(MAX_MCP_CONNECTIONS)),
     });
     #[cfg(unix)]
     spawn_local_listener(runtime, hub);
     #[cfg(not(unix))]
     let _ = (runtime, hub);
+}
+
+/// 每条 SSH 会话独立的 MCP 握手密钥表：不同远端主机拿到互不相同的 256 位随机密钥，
+/// 避免单台主机泄露后凭全局密钥伪造其它会话或本机连接；会话断开时立即撤销。
+mod session_keys {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static KEYS: Mutex<Option<HashMap<u64, String>>> = Mutex::new(None);
+
+    pub(crate) fn register(session_uid: u64) -> Option<String> {
+        let key = crate::mcp_protocol::random_hex(32)?;
+        let mut g = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        g.get_or_insert_with(HashMap::new)
+            .insert(session_uid, key.clone());
+        Some(key)
+    }
+
+    pub(crate) fn unregister(session_uid: u64, expected_key: &str) {
+        let mut g = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = g.as_mut() {
+            if m.get(&session_uid).map(String::as_str) == Some(expected_key) {
+                m.remove(&session_uid);
+            }
+        }
+    }
+
+    pub(super) fn lookup(session_uid: u64) -> Option<String> {
+        let g = KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        g.as_ref()?.get(&session_uid).cloned()
+    }
+}
+
+pub(crate) fn register_session_mcp_key(session_uid: u64) -> Option<String> {
+    session_keys::register(session_uid)
+}
+
+pub(crate) fn unregister_session_mcp_key(session_uid: u64, expected_key: &str) {
+    session_keys::unregister(session_uid, expected_key);
 }
 
 /// 本机终端会话用的 Unix socket 监听（见 [`spawn_mcp_listener`]）。
@@ -1153,36 +1250,17 @@ fn spawn_local_listener(runtime: &Arc<tokio::runtime::Runtime>, hub: &'static Mc
     // 同步置位：连接任务据此知道「监听马上就绪」，而不是「没开」（见 `store::await_mcp_listening`）。
     crate::store::set_mcp_starting(true);
     runtime.spawn(async move {
-        // 配置目录可能压根还不存在：0.19 起这个开关默认是开的，全新安装的用户可能一次设置
-        // 都没存过就直接起来了，此时 ~/.config/ishell/ 还没被任何 save_* 建出来，
-        // `UnixListener::bind` 会以 ENOENT 失败——现象是「默认开着，但 AI 就是连不上」，
-        // 而且只有看日志才知道。先把目录建出来。
         if let Some(dir) = sock_path.parent() {
             if let Err(e) = std::fs::create_dir_all(dir) {
                 log::warn!("创建配置目录 {} 失败：{e}", dir.display());
+            } else {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
             }
         }
-        // sock_path 现在是带 pid 的、本进程独占的路径（见 mcp_socket_path 的注释）——不会再
-        // 有别的实例跟本进程抢同一个路径，remove_file 这里只是兜底极小概率的“同 pid 复用、
-        // 上次异常退出没清理”这种情况，不是主要的安全网了。
         let _ = std::fs::remove_file(&sock_path);
-        // 顺手清理本机其它已经死掉的旧实例留下的 socket 文件（不同 pid，早就没人监听了），
-        // 避免 ~/.config/ishell/ 下 mcp-<pid>.sock 越攒越多；探测失败或没有权限就跳过，
-        // 不影响本进程自己绑定新路径。
-        if let Some(dir) = sock_path.parent() {
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    let is_other_mcp_sock = p != sock_path
-                        && p.file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.starts_with("mcp-") && n.ends_with(".sock"));
-                    if is_other_mcp_sock && UnixStream::connect(&p).await.is_err() {
-                        let _ = std::fs::remove_file(&p);
-                    }
-                }
-            }
-        }
+        // 先绑定本进程 socket 并置位就绪，再异步清扫旧实例残留 socket——避免无超时探测
+        // 旧 socket 拖慢启动超过 `await_mcp_listening` 的 5 秒窗口。
         let listener = match UnixListener::bind(&sock_path) {
             Ok(l) => l,
             Err(e) => {
@@ -1199,18 +1277,56 @@ fn spawn_local_listener(runtime: &Arc<tokio::runtime::Runtime>, hub: &'static Mc
         }
         crate::store::set_mcp_listening(true);
         crate::store::set_mcp_starting(false);
-        // 名额与远端转发通道共用（见 `McpHub`）：远端主机上任何能摸到反向转发 socket 的人都能
-        // 往这里灌连接，不能假设连接数天然很少。握手/认证与长操作分两档：上传卡住时仍要让新的
-        // 握手进得来，否则整个 MCP 认证层会被 32 个挂死的 copy_to_remote 堵死约 24h。
+        // 后台异步清理已死亡旧实例的 socket：加 500ms 超时，且只在明确 `ConnectionRefused`/
+        // `NotFound` 时删除，避免因超时或 EAGAIN 误删另一个正在忙碌的活 iShell 实例 socket。
+        let cleanup_sock = sock_path.clone();
+        tokio::spawn(async move {
+            let Some(dir) = cleanup_sock.parent() else {
+                return;
+            };
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                return;
+            };
+            let candidates: Vec<std::path::PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    *p != cleanup_sock
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("mcp-") && n.ends_with(".sock"))
+                })
+                .collect();
+            for p in candidates {
+                match tokio::time::timeout(
+                    std::time::Duration::from_millis(500),
+                    UnixStream::connect(&p),
+                )
+                .await
+                {
+                    Ok(Err(e))
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        let _ = std::fs::remove_file(&p);
+                    }
+                    _ => {}
+                }
+            }
+        });
         loop {
             let Ok((stream, _)) = listener.accept().await else {
                 // 持续失败（如 fd 耗尽）时不退避会空转占满一个 worker
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
+            // 运行中关闭了 MCP 开关：与远端 `serve_forwarded` 一致，直接静默丢弃、不再签发新凭据。
+            if !crate::store::load_mcp_consent() {
+                continue;
+            }
             let Ok(permit) = Arc::clone(&hub.handshake_limit).try_acquire_owned() else {
-                // 半开连接已达上限：直接丢弃这个连接（不回应也不占用任务），
-                // 对端会看到连接被关闭，比无限堆积任务安全。
                 continue;
             };
             tokio::spawn(handle_unix_conn(
@@ -1284,6 +1400,9 @@ mod tickets {
 
     struct Entry {
         actor: String,
+        /// 凭据绑定的来源作用域（`Some(0)`=本机，`Some(session_uid)`=指定 SSH 会话，`None`=不限/测试）。
+        /// 防止某台远端主机拿到凭据后跨通道冒充其它会话或本机连接。
+        scope: Option<u64>,
         /// 最近一次被核对的时刻：淘汰按它走（最久没用的先走），所以一个一直在用的 agent 的凭据
         /// 永远不会因为「签发得早」而被挤掉。
         last_used: Instant,
@@ -1291,9 +1410,8 @@ mod tickets {
 
     static STORE: Mutex<Option<HashMap<String, Entry>>> = Mutex::new(None);
 
-    /// 为握手通过的一方签发凭据，绑定它声明的 actor。熵源不可用返回 `None`（宁可握手失败，
-    /// 也不签一张可预测的凭据）。
-    pub(super) fn issue(actor: String) -> Option<String> {
+    /// 为握手通过的一方签发凭据，绑定它声明的 actor 与来源作用域。
+    pub(super) fn issue_scoped(actor: String, scope: Option<u64>) -> Option<String> {
         // 两个 32 字节随机数拼起来：512 位，远超猜测可能。
         let ticket = format!(
             "{}{}",
@@ -1322,18 +1440,35 @@ mod tickets {
             ticket.clone(),
             Entry {
                 actor,
+                scope,
                 last_used: Instant::now(),
             },
         );
         Some(ticket)
     }
 
-    /// 核对凭据：有效返回它绑定的 actor，并刷新「最近使用」。
-    pub(super) fn redeem(ticket: &str) -> Option<String> {
+    /// 无作用域限制的签发入口（供单元测试直接造凭据）。
+    #[cfg(test)]
+    pub(super) fn issue(actor: String) -> Option<String> {
+        issue_scoped(actor, None)
+    }
+
+    /// 核对凭据（带来源作用域校验）：有效返回它绑定的 actor，并刷新「最近使用」。
+    pub(super) fn redeem_scoped(ticket: &str, scope: Option<u64>) -> Option<String> {
         let mut guard = STORE.lock().unwrap_or_else(|e| e.into_inner());
         let e = guard.as_mut()?.get_mut(ticket)?;
+        if let Some(expected) = e.scope {
+            if scope != Some(expected) {
+                return None;
+            }
+        }
         e.last_used = Instant::now();
         Some(e.actor.clone())
+    }
+
+    #[cfg(test)]
+    pub(super) fn redeem(ticket: &str) -> Option<String> {
+        redeem_scoped(ticket, None)
     }
 
     /// 某个 actor 当前持有的凭据数（测试用）。
@@ -1378,7 +1513,15 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for NotifyOnDrop<R> {
     }
 }
 
-/// 往连接上写一行 JSON 并 flush。失败一律忽略：对端已经走了的话，这里没有任何补救可做。
+/// 单次写出一行 JSON 的超时：防止对端挂死或 SSH 通道阻塞永久占用工作/握手信号量。
+const WRITE_LINE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 关写端超时。
+const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// 单个 iShell 实例内允许同时打开的 AI 专用会话上限，防失控循环耗尽 fd/内存。
+const MAX_AI_SESSIONS: usize = 32;
+
+/// 往连接上写一行 JSON 并 flush（按载荷长度线性放宽写超时，兼容极慢链路上较大的响应）。
+/// 失败一律忽略：对端已经走了的话，这里没有任何补救可做。
 async fn write_json_line<T, W>(w: &mut W, v: &T)
 where
     T: serde::Serialize,
@@ -1386,19 +1529,21 @@ where
 {
     if let Ok(mut json) = serde_json::to_string(v) {
         json.push('\n');
-        if w.write_all(json.as_bytes()).await.is_ok() {
-            let _ = w.flush().await;
-        }
+        let timeout = WRITE_LINE_TIMEOUT
+            + std::time::Duration::from_secs((json.len() as u64) / (64 * 1024));
+        let _ = tokio::time::timeout(timeout, async {
+            if w.write_all(json.as_bytes()).await.is_ok() {
+                let _ = w.flush().await;
+            }
+        })
+        .await;
     }
 }
 
 /// 认证握手（线格式与理由见 `mcp_protocol` 的「认证层」一节）。
-///
-/// **每一个失败分支都是 `return`，不回任何字节**：mac 不对、版本不对、第二行超时/不对、cmac
-/// 不对——对一个还没证明过自己的对端，连「你错在哪」都不能说。只有 cmac 验过之后（对方已经
-/// 证明持有本次运行密钥）才开口，用明确的文字报业务协议版本不拢这类可以帮到它的事。
 async fn handle_hello<R, W>(
     first: serde_json::Value,
+    origin: &ConnOrigin,
     w: &mut W,
     rd: &mut BufReader<tokio::io::Take<R>>,
 ) where
@@ -1406,15 +1551,27 @@ async fn handle_hello<R, W>(
     W: tokio::io::AsyncWrite + Unpin,
 {
     use crate::mcp_protocol as p;
-    // 本次运行没有密钥（熵源不可用）= 不提供 MCP 控制，谁来都不应。
-    let Some(key) = crate::store::mcp_run_key() else {
-        return;
+    // 严格按来源隔离：远端 SSH 会话**必须**命中该会话专属密钥（绝不回退本机全局密钥，防止单机
+    // 注册失败/断开窗口被全局密钥越权）；仅本机 Unix socket 连接使用全局运行密钥。
+    let session_key_owned;
+    let key: &str = match origin {
+        ConnOrigin::Ssh(uid) => {
+            let Some(k) = session_keys::lookup(*uid) else {
+                return;
+            };
+            session_key_owned = k;
+            &session_key_owned
+        }
+        #[cfg(unix)]
+        ConnOrigin::Local(_) => match crate::store::mcp_run_key() {
+            Some(k) => k,
+            None => return,
+        },
     };
+    let auth_timeout = origin.auth_timeout();
     let Ok(p::HelloFrame { hello }) = serde_json::from_value(first) else {
         return;
     };
-    // `cn` 必须恰是 64 位十六进制（代理就是这么生成的）：MAC 的输入用 NUL 分隔各字段，放任 `cn`
-    // 里出现 NUL 等任意字节，字段边界就是模糊的。形状不对一律不理，哪怕 mac 恰好对得上。
     if hello.auth != p::AUTH_VERSION || !p::is_hex64(&hello.cn) {
         return;
     }
@@ -1441,10 +1598,8 @@ async fn handle_hello<R, W>(
         },
     )
     .await;
-    // 第二行同样有界、带短超时：对端开了个头就赖着不说话的话，这条连接会一直占着握手信号量里
-    // 的名额（`handshake_permit`）；超长的话（对端还没证明过自己）就是在白白消耗内存。
     let Some(line2) = tokio::time::timeout(
-        p::AUTH_LINE_TIMEOUT,
+        auth_timeout,
         p::read_line_bounded(rd, p::AUTH_LINE_MAX),
     )
     .await
@@ -1478,7 +1633,6 @@ async fn handle_hello<R, W>(
         .await;
         return;
     }
-    // actor 是代理进程标识：要求非空且有界，免得凭据表里存进一个巨型字符串。
     if !actor_acceptable(&prove.actor) {
         write_json_line(
             w,
@@ -1490,8 +1644,8 @@ async fn handle_hello<R, W>(
         .await;
         return;
     }
-    let Some(ticket) = tickets::issue(prove.actor) else {
-        return; // 熵源不可用：宁可握手失败，也不签一张可预测的凭据
+    let Some(ticket) = tickets::issue_scoped(prove.actor, origin.scope()) else {
+        return;
     };
     write_json_line(
         w,
@@ -1505,13 +1659,31 @@ async fn handle_hello<R, W>(
     .await;
 }
 
-/// 一条 MCP 连接从哪来，决定它属于哪个会话（`McpCall::parent_uid`）。
+/// 一条 MCP 连接从哪来，决定它属于哪个会话（`McpCall::parent_uid`）及凭据作用域。
 enum ConnOrigin {
     /// 远端会话的反向转发通道，会话就是这条 SSH 连接（见 [`serve_forwarded`]）。
     Ssh(u64),
     /// 本机 Unix socket：对端进程的 pid（取不到为 `None`），沿进程祖先找它属于哪个本机终端。
     #[cfg(unix)]
     Local(Option<u32>),
+}
+
+impl ConnOrigin {
+    fn scope(&self) -> Option<u64> {
+        match self {
+            ConnOrigin::Ssh(uid) => Some(*uid),
+            #[cfg(unix)]
+            ConnOrigin::Local(_) => Some(0),
+        }
+    }
+
+    fn auth_timeout(&self) -> std::time::Duration {
+        match self {
+            ConnOrigin::Ssh(_) => crate::mcp_protocol::AUTH_LINE_TIMEOUT_REMOTE,
+            #[cfg(unix)]
+            ConnOrigin::Local(_) => crate::mcp_protocol::AUTH_LINE_TIMEOUT,
+        }
+    }
 }
 
 /// 本机 socket 上的一条连接：取到对端 pid 后交给 [`handle_conn`]。
@@ -1526,7 +1698,11 @@ async fn handle_unix_conn(
     // 对端 pid 必须在 split 之前取：两个半边是同一个 socket，但这里手里还有完整的 stream。
     let peer = crate::mcp_parent::peer_pid(stream.as_raw_fd());
     let (r, w) = stream.into_split();
-    handle_conn(r, w, ConnOrigin::Local(peer), tx, ctx, handshake_permit, work_limit).await;
+    let permit = HandshakePermit {
+        _global: handshake_permit,
+        _session: None,
+    };
+    handle_conn(r, w, ConnOrigin::Local(peer), tx, ctx, permit, work_limit).await;
 }
 
 /// 一条连接只处理一问一答：读一行 JSON 请求，转发进 mpsc，等 App 帧循环回填后写一行 JSON 响应。
@@ -1540,14 +1716,14 @@ async fn handle_conn<R, W>(
     origin: ConnOrigin,
     tx: mpsc::UnboundedSender<McpCall>,
     ctx: egui::Context,
-    handshake_permit: tokio::sync::OwnedSemaphorePermit,
+    handshake_permit: HandshakePermit,
     work_limit: Arc<tokio::sync::Semaphore>,
 ) where
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
     W: tokio::io::AsyncWrite + Unpin,
 {
     serve_conn(r, &mut w, origin, tx, ctx, handshake_permit, work_limit).await;
-    let _ = w.shutdown().await;
+    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, w.shutdown()).await;
 }
 
 /// [`handle_conn`] 的正文：每个分支直接 `return`，关写端由外层统一做。
@@ -1557,25 +1733,16 @@ async fn serve_conn<R, W>(
     origin: ConnOrigin,
     tx: mpsc::UnboundedSender<McpCall>,
     ctx: egui::Context,
-    handshake_permit: tokio::sync::OwnedSemaphorePermit,
+    handshake_permit: HandshakePermit,
     work_limit: Arc<tokio::sync::Semaphore>,
 ) where
     R: tokio::io::AsyncRead + Send + Unpin + 'static,
     W: tokio::io::AsyncWrite + Unpin,
 {
-    // `Take` 限的是整条连接的总字节数，也是后面那行真正的请求的上限（见 `MAX_MCP_LINE_BYTES`）；
-    // 认证阶段那几行另有小得多的上限（`AUTH_LINE_MAX`），由 `read_line_bounded` 自己把关。
     let mut rd = BufReader::new(r.take(MAX_MCP_LINE_BYTES));
-    // **认证先于一切，且对未认证者零应答**：第一行要么是握手（`hello`），要么是出示凭据
-    // （`bearer`）；除此之外——读不到、超时、超长、JSON 解不出、没有凭据、凭据无效——一律直接断开，
-    // 一个字节都不回。匿名连接过来的人（同账号下任何能摸到这条 socket 的进程）学不到「这里有没有
-    // iShell」之外的任何东西：没有实例 id、没有主机名、没有版本、连一条解析错误都没有。
-    //
-    // 第一行只肯缓冲 `AUTH_LINE_MAX`、只肯等 `AUTH_LINE_TIMEOUT`：认证之前对端是谁都有可能，
-    // 不能让它用一行 32MB 的垃圾把整个进程的内存吃掉（或用沉默占着握手名额）。真正的请求在
-    // 凭据核对通过之后才去读。
+    let auth_timeout = origin.auth_timeout();
     let Some(line) = tokio::time::timeout(
-        crate::mcp_protocol::AUTH_LINE_TIMEOUT,
+        auth_timeout,
         crate::mcp_protocol::read_line_bounded(&mut rd, crate::mcp_protocol::AUTH_LINE_MAX),
     )
     .await
@@ -1583,25 +1750,35 @@ async fn serve_conn<R, W>(
     .flatten() else {
         return;
     };
-    let parent_uid = match origin {
-        ConnOrigin::Ssh(uid) => Some(uid),
-        #[cfg(unix)]
-        ConnOrigin::Local(peer) => peer.and_then(crate::mcp_parent::parent_of_peer),
-    };
     let Ok(first) = serde_json::from_str::<serde_json::Value>(&line) else {
         return;
     };
     if first.get("hello").is_some() {
-        handle_hello(first, w, &mut rd).await;
+        handle_hello(first, &origin, w, &mut rd).await;
         return;
     }
     let Some(actor) = first
         .get("bearer")
         .and_then(|t| t.as_str())
-        .and_then(tickets::redeem)
+        .and_then(|t| tickets::redeem_scoped(t, origin.scope()))
     else {
         return;
     };
+    // 认证已通过：先迁入有界的「认证后读行/排空」信号量（上限 2 * MAX_MCP_CONNECTIONS），
+    // 再归还 handshake_permit——既不让慢速大请求/排空占满握手名额，又堵住「释放握手名额后
+    // 无限并发读 32 MiB / 排空 60s」的资源耗尽窗口。
+    static POST_AUTH_LIMIT: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+        std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(MAX_MCP_CONNECTIONS * 2)));
+    let Ok(post_auth_permit) = Arc::clone(&POST_AUTH_LIMIT).try_acquire_owned() else {
+        reply(
+            w,
+            0,
+            Err("iShell MCP 并发已达上限，请稍后重试".into()),
+        )
+        .await;
+        return;
+    };
+    drop(handshake_permit);
     // 凭据有效 = 对方已通过认证，从这里起才可以给出人话的错误，也才肯读大请求。
     let mut lines = rd.lines();
     let Ok(Ok(Some(line))) = tokio::time::timeout(FIRST_LINE_TIMEOUT, lines.next_line()).await
@@ -1615,14 +1792,23 @@ async fn serve_conn<R, W>(
             return;
         }
     };
-    drop(line); // 请求可能很大（write_file 的 content），解析完就别再留一份
-                // 归属判定用的 actor 是 iShell 自己按凭据记下的，不是请求里自报的（线上根本没有这个字段）。
+    drop(line);
     req.actor = Some(actor);
     let id = req.id;
-    // `CopyToRemote` 的 `local_path` 指的是**本机**（iShell 所在电脑）上的文件，只给本机 API 用
-    // （它不走这里，见 `local_api`）。代理的 `copy_to_remote` 走的是 `CopyToRemoteFromCaller`，
-    // 文件在代理自己那台机器上；协议 v8 之前代理就已经不发 `CopyToRemote` 了。远端会话的连接来自
-    // 服务器上任何读得到会话文件的人，放行它就等于让那台服务器读走本机任意文件。
+    // 仅在认证通过且为 `OpenSession` 时才查本机父进程（并在 `spawn_blocking` 中执行），
+    // 避免认证前及每次普通调用在 Tokio 异步 worker 上同步遍历 `/proc`。
+    let parent_uid = match origin {
+        ConnOrigin::Ssh(uid) => Some(uid),
+        #[cfg(unix)]
+        ConnOrigin::Local(Some(peer)) if matches!(req.kind, McpReqKind::OpenSession { .. }) => {
+            tokio::task::spawn_blocking(move || crate::mcp_parent::parent_of_peer(peer))
+                .await
+                .ok()
+                .flatten()
+        }
+        #[cfg(unix)]
+        ConnOrigin::Local(_) => None,
+    };
     if matches!(req.kind, McpReqKind::CopyToRemote { .. }) {
         reply(
             w,
@@ -1634,8 +1820,6 @@ async fn serve_conn<R, W>(
         .await;
         return;
     }
-    // 业务请求换到工作信号量：握手已在上面 return，不再占握手名额。
-    // 上传卡死时新的发现探测仍能进来。
     let Ok(_work) = work_limit.try_acquire_owned() else {
         reply(
             w,
@@ -1643,7 +1827,6 @@ async fn serve_conn<R, W>(
             Err("iShell MCP 并发已达上限，请稍后重试".into()),
         )
         .await;
-        // 与凭据拒绝同一条路：上传还在推文件体时直接关连接，错误响应会随 RST 丢掉。
         if matches!(req.kind, McpReqKind::CopyToRemoteFromCaller { .. }) {
             let mut rest = lines.into_inner().into_inner().into_inner();
             let _ = tokio::time::timeout(
@@ -1654,7 +1837,8 @@ async fn serve_conn<R, W>(
         }
         return;
     };
-    drop(handshake_permit);
+    // 已转入 work_limit 核算，释放 post_auth_permit
+    drop(post_auth_permit);
     let is_caller_upload = matches!(&req.kind, McpReqKind::CopyToRemoteFromCaller { .. });
     if is_caller_upload {
         // 这里必须把 `Take` 摘掉。`MAX_MCP_LINE_BYTES` 要限的是**请求行**，而文件字节紧跟在
@@ -1693,10 +1877,20 @@ async fn serve_conn<R, W>(
             return;
         }
         ctx.request_repaint();
-        let resp = resp_rx.await.unwrap_or(McpResponse {
-            id,
-            result: Err("iShell 未能处理该请求（可能已关闭）".into()),
-        });
+        let mut wake = tokio::time::interval(std::time::Duration::from_millis(150));
+        wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        wake.tick().await;
+        let mut resp_rx = resp_rx;
+        let resp = loop {
+            tokio::select! {
+                biased;
+                r = &mut resp_rx => break r.unwrap_or(McpResponse {
+                    id,
+                    result: Err("iShell 未能处理该请求（可能已关闭）".into()),
+                }),
+                _ = wake.tick() => ctx.request_repaint(),
+            }
+        };
         let is_err = resp.result.is_err();
         write_json_line(w, &resp).await;
         // App 校验拒绝（会话不存在/路径非法/并发满/未授权）或传输中途失败时，调用方此刻
@@ -1750,10 +1944,29 @@ async fn serve_conn<R, W>(
             return;
         }
         ctx.request_repaint();
-        // dl_rx 是这个操作的权威结果通道（worker 探测远端路径后精确回 Ok(流)/Err(消息)）；
-        // 它被 drop 且未发送，只会发生在 App 层校验就直接失败（会话不存在/路径非法等，
-        // 请求根本没送到 worker）——这种情况下真正的错误信息在 resp_rx 里，回落读它。
-        let outcome: Result<crate::proto::DownloadStreamSource, String> = match dl_rx.await {
+        // 拆掉 Take 后监听对端断开，避免下载准备期间调用方已取消却一直占着 work_limit；
+        // 等待期间每 150ms 补催一帧，避免 0 会话空闲窗口丢失单次跨线程 request_repaint。
+        let mut raw_r = lines.into_inner().into_inner().into_inner();
+        let mut probe = [0u8; 256];
+        let mut dl_rx = dl_rx;
+        let mut wake = tokio::time::interval(std::time::Duration::from_millis(150));
+        wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        wake.tick().await;
+        let dl_res = loop {
+            tokio::select! {
+                biased;
+                r = &mut dl_rx => break r,
+                n = raw_r.read(&mut probe) => match n {
+                    Ok(0) | Err(_) => {
+                        ctx.request_repaint();
+                        return;
+                    }
+                    Ok(_) => {}
+                },
+                _ = wake.tick() => ctx.request_repaint(),
+            }
+        };
+        let outcome: Result<crate::proto::DownloadStreamSource, String> = match dl_res {
             Ok(o) => o,
             Err(_) => match resp_rx.await {
                 Ok(McpResponse {
@@ -1774,7 +1987,12 @@ async fn serve_conn<R, W>(
                 };
                 if let Ok(mut json) = serde_json::to_string(&header) {
                     json.push('\n');
-                    if w.write_all(json.as_bytes()).await.is_err() {
+                    if tokio::time::timeout(WRITE_LINE_TIMEOUT, w.write_all(json.as_bytes()))
+                        .await
+                        .ok()
+                        .and_then(|r| r.ok())
+                        .is_none()
+                    {
                         return;
                     }
                 }
@@ -1828,25 +2046,29 @@ async fn serve_conn<R, W>(
         return;
     }
     ctx.request_repaint(); // 唤醒 UI 线程尽快排空这条请求
-                           // 对端（ishell-mcp）自己可能有更短的超时（比如 MCP 客户端的空闲中止），在我们等到
-                           // App 处理完之前就提前断开连接——这种情况下这一行不再读到任何东西，`next_line()`
-                           // 会返回 Ok(None)（EOF）。如果只是死等 resp_rx，那么即使对端早就走了，
-                           // 这个 resp_tx 依旧会一直挂在 PendingAiRun 上，把后续 poll_run 卡死在
-                           // "已有一个 poll_run 在等待"——release 掉 resp_rx（丢弃它，触发发送端的
-                           // is_closed()），让 App 那边能识别出这个等待者其实已经没人要结果了。
-    let resp = tokio::select! {
-        biased;
-        r = &mut resp_rx => r.unwrap_or(McpResponse {
-            id,
-            result: Err("iShell 未能处理该请求（可能已关闭）".into()),
-        }),
-        _ = lines.next_line() => {
-            // 丢弃 resp_rx（return 即可）会让 App 那侧的 resp_tx.is_closed() 变真，但**没人会
-            // 去看**：egui 按需重绘，此刻这个窗口没有任何输入事件，帧循环根本不转，清扫逻辑
-            // 就永远不执行。open_session 的确认框靠这条挂断感知自动消失（见 sweep_pending_consents），
-            // 少了这一下，落选窗口的框会一直杵到用户手动关掉——实测如此。
-            ctx.request_repaint();
-            return;
+    // 摘掉 Take 包装：若请求行恰好等于 MAX_MCP_LINE_BYTES，继续读 Take 会立刻返回合成 EOF 误杀请求；
+    // 同时忽略对端多发的字节，只在读到真实 EOF 或错误时判定调用方已断开。
+    // 仅在请求在途期间每 150ms 补催一帧（彻底替代空闲窗口常驻 150ms 重绘），既防单次唤醒丢失又零空闲功耗。
+    let mut raw_r = lines.into_inner().into_inner().into_inner();
+    let mut probe = [0u8; 256];
+    let mut wake = tokio::time::interval(std::time::Duration::from_millis(150));
+    wake.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    wake.tick().await;
+    let resp = loop {
+        tokio::select! {
+            biased;
+            r = &mut resp_rx => break r.unwrap_or(McpResponse {
+                id,
+                result: Err("iShell 未能处理该请求（可能已关闭）".into()),
+            }),
+            n = raw_r.read(&mut probe) => match n {
+                Ok(0) | Err(_) => {
+                    ctx.request_repaint();
+                    return;
+                }
+                Ok(_) => {}
+            },
+            _ = wake.tick() => ctx.request_repaint(),
         }
     };
     write_json_line(w, &resp).await;
@@ -1900,19 +2122,26 @@ impl App {
             };
             match pending.finished_result.take() {
                 Some((code, output)) => {
-                    if let Some(tx) = pending.resp_tx.take() {
-                        let _ = tx.send(McpResponse {
-                            id: pending.req_id,
-                            result: Ok(McpReqResult::Run(McpRunResult {
-                                run_id: pending.run_id,
-                                finished: true,
-                                output,
-                                exit_code: Some(code),
-                            })),
-                        });
-                        // 已投递，整条移除（哨兵命中时捕获已自清）。
+                    let delivered = if let Some(tx) = pending.resp_tx.take() {
+                        if !tx.is_closed() {
+                            tx.send(McpResponse {
+                                id: pending.req_id,
+                                result: Ok(McpReqResult::Run(McpRunResult {
+                                    run_id: pending.run_id,
+                                    finished: true,
+                                    output: output.clone(),
+                                    exit_code: Some(code),
+                                })),
+                            })
+                            .is_ok()
+                        } else {
+                            false
+                        }
                     } else {
-                        // 没有 waiter：把结果放回去缓存着，等下一次 poll_run 打进来再取走。
+                        false
+                    };
+                    if !delivered {
+                        // 没有 waiter 或原 waiter 已断连：把结果放回去缓存着，等下一次 poll_run 取走。
                         pending.finished_result = Some((code, output));
                         s.pending_ai_run = Some(pending);
                     }
@@ -1950,7 +2179,11 @@ impl App {
         // 必须回一条错，否则调用方那边就是一条永远不回的请求。
         // 写法与下面的 use consent 对齐（`as_ref` + `take`），两处收尾方式一致，便于对读。
         if let Some(pending) = self.pending_open_consent.as_ref() {
-            if Instant::now() >= pending.deadline {
+            let caller_gone = pending.resp_tx.as_ref().is_none_or(|tx| tx.is_closed());
+            if caller_gone {
+                // 调用方已断连：立刻撤掉弹窗，不卡住后续 open_session 5 分钟
+                self.pending_open_consent = None;
+            } else if Instant::now() >= pending.deadline {
                 let pending = self
                     .pending_open_consent
                     .take()
@@ -1986,23 +2219,39 @@ impl App {
     pub(super) fn arm_timeout_repaint(&self) {
         let consents = [self.pending_open_consent.as_ref().map(|p| p.deadline)];
         let sessions = self.sessions.iter().flat_map(|s| {
-            s.pending_ai_run
-                .as_ref()
-                .into_iter()
-                // 两个时刻都要排重绘：本次等待的耐心（deadline），以及自动回收的静默期
-                // （last_poll_at + RECLAIM_IDLE）——漏掉后者，卡死的闸门要等某个不相干的
-                // 事件偶然唤起一帧才解得开。
-                .flat_map(|p| [p.deadline, p.last_poll_at + RECLAIM_IDLE])
+            let ai_deadlines = s.pending_ai_run.as_ref().into_iter().flat_map(move |p| {
+                // 已完成等待取走的 run 不再有等待/回收超时（否则旧 deadline / last_poll_at + 600s
+                // 落入过去后会导致每帧 request_repaint_after(0) 100% CPU 忙等）。
+                let wait_dl = p.finished_result.is_none().then_some(p.deadline);
+                let has_live_waiter = p.resp_tx.as_ref().is_some_and(|tx| !tx.is_closed());
+                let reclaim_dl = if p.finished_result.is_none() && !has_live_waiter {
+                    s.terminal
+                        .last_output_at()
+                        .map(|t| (p.last_poll_at + RECLAIM_IDLE).max(t + RECLAIM_IDLE))
+                } else {
+                    None
+                };
+                [wait_dl, reclaim_dl].into_iter().flatten()
+            });
+            ai_deadlines
                 .chain(s.pending_file_ops.iter().map(|op| op.deadline))
                 // 「重连后恢复 cwd」的截止时刻：到点要有一帧把过期的意图清掉
                 // （`expire_cwd_restore_intents`），否则它会一直挂到某个不相干的事件
                 // 偶然唤起一帧为止。
                 .chain(s.restore_cwd_until)
         });
-        let jobs = self
-            .cross_copy_jobs
-            .iter()
-            .flat_map(|j| [j.deadline, j.phase_deadline]);
+        let jobs = self.cross_copy_jobs.iter().flat_map(|j| {
+            // 仅在真正受 phase_deadline 约束的阶段才纳入排期，避免 DirectCopying{started:true}
+            // 或 Relay 阶段携带过期的 phase_deadline 触发每帧 0ms 忙等重绘。
+            let phase_dl = matches!(
+                j.phase,
+                CrossCopyPhase::TrustingB
+                    | CrossCopyPhase::DirectCopying { started: false }
+                    | CrossCopyPhase::UntrustingAfterDirect
+            )
+            .then_some(j.phase_deadline);
+            [Some(j.deadline), phase_dl].into_iter().flatten()
+        });
         // 编辑器的保存超时：编辑器是独立窗口，主窗口可能正空闲 / 最小化着
         let saves: Vec<Instant> = super::util::lock_mutex(&self.editor_state)
             .tabs
@@ -2058,9 +2307,12 @@ impl App {
                 // 这样迟到的真实完成事件到达时能被认出来直接丢弃，不会因为这条已经从
                 // pending_file_ops 移除就被误路由进普通编辑器 UI。
                 let op_id = match op.kind {
-                    FileOpKind::Write { op_id }
-                    | FileOpKind::Read { op_id }
-                    | FileOpKind::Copy { op_id } => op_id,
+                    FileOpKind::Write { op_id } | FileOpKind::Read { op_id } => op_id,
+                    FileOpKind::Copy { op_id } => {
+                        // 拷贝/流式下载类任务支持 CancelTransfer，超时时主动取消 worker 任务释放通道与信号量
+                        let _ = s.cmd_tx.send(UiCommand::CancelTransfer(op_id));
+                        op_id
+                    }
                 };
                 s.file_op_tombstones.push_back(op_id);
                 if s.file_op_tombstones.len() > MAX_TOMBSTONES {
@@ -2084,13 +2336,34 @@ impl App {
         copy_done: Vec<(u64, u64, bool, String)>,
     ) {
         for (op_id, ok, message) in temp_key_trusted {
+            let tracked_trust = self.inflight_temp_key_trusts.remove(&op_id);
             let Some(idx) = self.cross_copy_jobs.iter().position(|j| j.op_id == op_id) else {
-                // 作业刚因总超时/失败被移除、回执才到：总超时分支已按「TrustingB 在途窗口」
-                // 补发过撤销，这里属良性迟到——但留一行日志，排查残留时才知道发生过什么。
-                log::debug!("TempKeyTrusted 迟到：op {op_id} 的作业已不存在");
+                // 作业刚因总超时/断线被移除，迟到的 TempKeyTrusted { ok: true } 说明 TrustTempKey
+                // 可能在之前的 UntrustTempKey 之后才写入公钥：立即再补发一次撤销！
+                if ok {
+                    if let Some((dest_uid, marker)) = tracked_trust.or_else(|| {
+                        self.pending_temp_key_untrusts
+                            .get(&op_id)
+                            .map(|(u, m, _)| (*u, m.clone()))
+                    }) {
+                        log::warn!("TempKeyTrusted 迟到成功（op {op_id}），二次补发撤销防公钥残留");
+                        self.best_effort_untrust(dest_uid, op_id, marker);
+                    }
+                } else {
+                    log::debug!("TempKeyTrusted 迟到失败：op {op_id} 的作业已不存在");
+                }
                 continue;
             };
             if !matches!(self.cross_copy_jobs[idx].phase, CrossCopyPhase::TrustingB) {
+                // TrustingB 超时已转入中转并提前发过一次 Untrust；若迟到的 TrustTempKey 晚于
+                // 那次 Untrust 才落盘成功，必须再补发一次撤销，否则临时公钥永久残留。
+                if ok {
+                    let dest_uid = self.cross_copy_jobs[idx].dest_uid;
+                    let marker = self.cross_copy_jobs[idx].marker.clone();
+                    self.cross_copy_jobs[idx].trust_established = true;
+                    log::warn!("TempKeyTrusted 晚于 TrustingB 超时才成功（op {op_id}），二次补发撤销");
+                    self.best_effort_untrust(dest_uid, op_id, marker);
+                }
                 continue;
             }
             if !ok {
@@ -2126,7 +2399,29 @@ impl App {
             self.finish_direct_attempt(idx, if ok { Ok(()) } else { Err(message) });
         }
         for (op_id, ok, message) in temp_key_untrusted {
+            let (tracked, remaining_untrusts) = match self.pending_temp_key_untrusts.get_mut(&op_id)
+            {
+                Some(entry) => {
+                    entry.2 = entry.2.saturating_sub(1);
+                    let rem = entry.2;
+                    let info = (entry.0, entry.1.clone());
+                    if rem == 0 {
+                        self.pending_temp_key_untrusts.remove(&op_id);
+                    }
+                    (Some(info), rem)
+                }
+                None => (None, 0),
+            };
             let Some(idx) = self.cross_copy_jobs.iter().position(|j| j.op_id == op_id) else {
+                if !ok {
+                    if let Some((dest_uid, marker)) = tracked {
+                        self.warn_temp_key_residue(
+                            dest_uid,
+                            marker,
+                            &format!("撤销失败（{message}）"),
+                        );
+                    }
+                }
                 continue;
             };
             // 撤销失败**不改变**这次拷贝的成败（`direct_result` 早就定了），但绝不能咽下去：
@@ -2137,16 +2432,17 @@ impl App {
                 let marker = self.cross_copy_jobs[idx].marker.clone();
                 self.warn_temp_key_residue(dest_uid, marker, &format!("撤销失败（{message}）"));
             }
-            // 回执确认公钥已删：把 trust_established 清回去。否则作业进入中转/后续阶段后
-            // 它仍为真，快败与总超时分支会再补发一次撤销——目标会话恰好不可达时，一条
-            // 其实早已删掉的 key 会触发「请手工删除 authorized_keys」的误报。
-            if ok {
+            // 仅当该 op 所有在途撤销都已回执确认成功时才清回 trust_established，
+            // 避免第 1 次撤销回执把第 2 次补撤还在途的标志误清掉。
+            if ok && remaining_untrusts == 0 {
                 self.cross_copy_jobs[idx].trust_established = false;
             }
-            if matches!(
-                self.cross_copy_jobs[idx].phase,
-                CrossCopyPhase::UntrustingAfterDirect
-            ) {
+            if remaining_untrusts == 0
+                && matches!(
+                    self.cross_copy_jobs[idx].phase,
+                    CrossCopyPhase::UntrustingAfterDirect
+                )
+            {
                 self.finish_after_untrust(idx, true);
             }
         }
@@ -2302,6 +2598,14 @@ impl App {
                 // - 其余阶段但 trust_established 为真：目标主机上确实还留着一把临时公钥，
                 //   必须补发一次撤销（不等待结果，job 马上就要整体移除），否则会永久残留。
                 if matches!(job.phase, CrossCopyPhase::UntrustingAfterDirect) {
+                    if job.trust_established {
+                        let (dest_uid, marker) = (job.dest_uid, job.marker.clone());
+                        self.warn_temp_key_residue(
+                            dest_uid,
+                            marker,
+                            "撤销临时公钥等待总超时，目标主机可能仍留有该条目",
+                        );
+                    }
                     self.finish_after_untrust(idx, false);
                 } else {
                     // 直连传输已在进行：先把取消标志置上——job 随即移除，否则源 worker 的
@@ -2332,6 +2636,9 @@ impl App {
                 continue;
             }
             match job.phase {
+                CrossCopyPhase::TrustingB if now >= job.phase_deadline => {
+                    self.untrust_then_relay_fallback(idx);
+                }
                 CrossCopyPhase::DirectCopying { started: false } if now >= job.phase_deadline => {
                     job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
                     self.finish_direct_attempt(
@@ -2340,6 +2647,14 @@ impl App {
                     );
                 }
                 CrossCopyPhase::UntrustingAfterDirect if now >= job.phase_deadline => {
+                    if job.trust_established {
+                        let (dest_uid, marker) = (job.dest_uid, job.marker.clone());
+                        self.warn_temp_key_residue(
+                            dest_uid,
+                            marker,
+                            "撤销临时公钥超时未收到回执，目标主机可能仍留有该条目",
+                        );
+                    }
                     // 只是撤销回执迟到，总超时还没到——时间预算还在，照常可以转中转。
                     self.finish_after_untrust(idx, true);
                 }
@@ -2509,6 +2824,22 @@ impl App {
                 marker,
                 "撤销消息发送失败（目标会话后台连接已断开）",
             );
+        } else {
+            // 有界 FIFO 淘汰最旧项，不整表 `.clear()` 误清仍在途的撤销登记
+            while self.pending_temp_key_untrusts.len() >= 512 {
+                let Some(old_id) = self.pending_temp_key_untrust_order.pop_front() else {
+                    break;
+                };
+                self.pending_temp_key_untrusts.remove(&old_id);
+            }
+            let entry = self
+                .pending_temp_key_untrusts
+                .entry(op_id)
+                .or_insert_with(|| {
+                    self.pending_temp_key_untrust_order.push_back(op_id);
+                    (dest_uid, marker, 0)
+                });
+            entry.2 = entry.2.saturating_add(1);
         }
     }
 
@@ -2689,6 +3020,9 @@ impl App {
         let Some(resp_tx) = resp_tx else {
             return;
         };
+        if resp_tx.is_closed() {
+            return;
+        }
         if allow {
             self.mcp_open_approved.insert(conn.name.clone());
             self.do_open_session(&conn, req_id, resp_tx, actor, origin, parent_uid);
@@ -2878,10 +3212,7 @@ impl App {
                 // exit 改写进子 shell（整条或命令链单独成段的一环，见 wrap_session_ender）：
                 // 退出码照拿、会话不死。logout 已在上面的校验里拒绝。
                 let sent_command = wrap_session_ender(&command);
-                let nonce = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0);
+                let nonce = next_mcp_op_id();
                 // 完成检测有两条路，**优先 shell 集成**（见 `terminal::CaptureMode`）：
                 //
                 // - 集成可用（本会话见过 OSC 133 = AI 会话的集成片段已注入生效）：只发命令
@@ -2891,14 +3222,16 @@ impl App {
                 //   一条没少（命令形态吞掉哨兵、回显吞除失配……），所以只在这一分支里还活着。
                 //
                 // 哨兵前缀分两个形态：捕获前缀以**真实** 0x1E 开头，哨兵输出因此不可能与
-                // 「标记行的打字回显」撞车（回显里是字面 `\x1e` 四个字符）；打字文本里保持字面
-                // 4 字符、交给远端 printf 转成真实控制字节——若直接嵌原始控制字节，ECHOCTL 会
-                // 把它渲染成 `^^` 导致回显吞除逐字节失配（程序输出不走按键回显路径，不受影响）。
+                // 「标记行的打字回显」撞车（回显里是字面 `\036` 四个字符）；打字文本里用 POSIX
+                // 标准八进制转义（`\036` / `\033`）交给远端 printf 转成真实控制字节——POSIX
+                // `/bin/sh`（dash/ash/BSD sh）不认 `\x1e`/`\x1b`，但全部 POSIX printf 均支持八进制。
                 let marker = (!s.terminal.shell_integration_active()).then(|| {
-                    let capture_prefix = format!("\x1eAI_DONE_{nonce}:");
-                    let typed_prefix = capture_prefix.replace('\x1e', "\\x1e");
-                    // 标记行自身回显用 expect_echo 吞掉，其打印出的哨兵再用 \r\x1b[K 自擦除。
-                    let typed = format!("printf '{typed_prefix}%d\\x1e' $?; printf '\\r\\x1b[K'");
+                    // 混入 64 位随机十六进制后缀，避免单调递增的 nonce 被不可信终端输出预测伪造完成哨兵。
+                    let rand = rand_marker_suffix();
+                    let capture_prefix = format!("\x1eAI_DONE_{nonce}_{rand}:");
+                    let typed_prefix = capture_prefix.replace('\x1e', "\\036");
+                    // 标记行自身回显用 expect_echo 吞掉，其打印出的哨兵再用 \r\033[K 自擦除。
+                    let typed = format!("printf '{typed_prefix}%d\\036' $?; printf '\\r\\033[K'");
                     (capture_prefix, typed)
                 });
                 // worker 可能刚退出（Disconnected 事件这一帧还没被处理，s.connected 仍是
@@ -3065,14 +3398,24 @@ impl App {
                 });
             }
             McpReqKind::OpenSession { name } => {
+                let ai_count = self.sessions.iter().filter(|s| s.ai_owned).count();
+                if ai_count >= MAX_AI_SESSIONS {
+                    send_err(
+                        resp_tx,
+                        format!(
+                            "已打开的 AI 会话已达上限（{MAX_AI_SESSIONS}），请先 close_session 关闭不再使用的会话"
+                        ),
+                    );
+                    return;
+                }
                 let saved = crate::store::load();
                 let Some(c) = saved.iter().find(|c| c.name == name).cloned() else {
                     send_err(resp_tx, format!("未找到名为 “{name}” 的已保存连接"));
                     return;
                 };
                 // 已批准过、或「AI 操作无需逐次确认」开着（默认）→ 直接开。
+                // 仅由手动弹窗批准写入 mcp_open_approved；自动放行时不写白名单，避免用户关闭开关后仍被绕过。
                 if self.mcp_open_approved.contains(&name) || crate::store::load_mcp_auto_approve() {
-                    self.mcp_open_approved.insert(name);
                     self.do_open_session(&c, id, resp_tx, req.actor, req.origin, parent_uid);
                     return;
                 }
@@ -3159,7 +3502,9 @@ impl App {
                     );
                     return;
                 };
-                let text = self.sessions[idx].terminal.history_text(max_lines as usize);
+                let text = cap_output_for_ai(
+                    self.sessions[idx].terminal.history_text(max_lines as usize),
+                );
                 let _ = resp_tx.send(McpResponse {
                     id,
                     result: Ok(McpReqResult::History(text)),
@@ -3247,10 +3592,7 @@ impl App {
                     send_err(resp_tx, "该会话并发文件操作已达上限，请稍候重试".into());
                     return;
                 }
-                let op_id = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
+                let op_id = next_mcp_op_id();
                 // force:true + expect_mtime:0 跳过"外部改动"冲突检测——这条通道只给 AI
                 // 自己用，默认信任调用方，直接覆盖。
                 let sent = s
@@ -3311,10 +3653,7 @@ impl App {
                     send_err(resp_tx, "该会话并发文件操作已达上限，请稍候重试".into());
                     return;
                 }
-                let op_id = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
+                let op_id = next_mcp_op_id();
                 // force 由调用方决定：默认 false（20MB 软上限 + 拒绝二进制内容），
                 // 传 true 才放宽到 128MB 硬上限、跳过二进制检测——不能替调用方悄悄决定
                 // "读到二进制就当文本硬解码"，那样只会得到一堆乱码。
@@ -3380,10 +3719,7 @@ impl App {
                 // 挂起的挂载点（网络盘、FUSE）时卡住 UI 线程（这段处理逻辑本身跑在
                 // egui 每帧的事件排空里，见 drain_mcp_calls）。源不存在时 upload()
                 // 打开文件会失败，重试用尽后经 TransferDone 正常报错。
-                let op_id = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
+                let op_id = next_mcp_op_id();
                 let remote_dir = remote_parent(&remote_path);
                 // 远端文件名总是按调用方要求的来（Upload 命令原生支持覆盖名字，见
                 // proto.rs 的 `remote_name` 字段）——不再需要借符号链接“改名”绕过
@@ -3432,6 +3768,13 @@ impl App {
                     return;
                 };
                 let s = &mut self.sessions[idx];
+                if s.cfg.is_local() {
+                    send_err(
+                        resp_tx,
+                        "该会话为本机会话，不支持 copy_to_remote；请直接操作本地文件".into(),
+                    );
+                    return;
+                }
                 if !s.connected {
                     send_err(
                         resp_tx,
@@ -3447,10 +3790,7 @@ impl App {
                     send_err(resp_tx, e);
                     return;
                 }
-                let op_id = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
+                let op_id = next_mcp_op_id();
                 let sent = s
                     .cmd_tx
                     .send(UiCommand::UploadFromMcp {
@@ -3495,6 +3835,13 @@ impl App {
                     return;
                 };
                 let s = &mut self.sessions[idx];
+                if s.cfg.is_local() {
+                    send_err(
+                        resp_tx,
+                        "该会话为本机会话，不支持 copy_from_remote；请直接操作本地文件".into(),
+                    );
+                    return;
+                }
                 if !s.connected {
                     send_err(
                         resp_tx,
@@ -3510,10 +3857,7 @@ impl App {
                     send_err(resp_tx, e);
                     return;
                 }
-                let op_id = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
+                let op_id = next_mcp_op_id();
                 let sent = s
                     .cmd_tx
                     .send(UiCommand::DownloadToMcp {
@@ -3561,6 +3905,13 @@ impl App {
                     );
                     return;
                 };
+                if self.sessions[src_idx].cfg.is_local() {
+                    send_err(
+                        resp_tx,
+                        "源会话为本机会话，copy_between_sessions 仅支持远端 SSH 会话之间拷贝；本机与远端请使用 copy_to_remote/copy_from_remote".into(),
+                    );
+                    return;
+                }
                 if !self.sessions[src_idx].connected {
                     send_err(
                         resp_tx,
@@ -3579,6 +3930,13 @@ impl App {
                     );
                     return;
                 };
+                if self.sessions[dest_idx].cfg.is_local() {
+                    send_err(
+                        resp_tx,
+                        "目标会话为本机会话，copy_between_sessions 仅支持远端 SSH 会话之间拷贝；本机与远端请使用 copy_to_remote/copy_from_remote".into(),
+                    );
+                    return;
+                }
                 if !self.sessions[dest_idx].connected {
                     send_err(
                         resp_tx,
@@ -3598,15 +3956,56 @@ impl App {
                     send_err(resp_tx, e);
                     return;
                 }
-                let op_id = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos() as u64)
-                    .unwrap_or(0);
+                let op_id = next_mcp_op_id();
                 let deadline = Instant::now() + clamp_timeout(timeout_ms);
                 let marker = format!("ishell-ai-relay-{op_id}-{}", rand_marker_suffix());
-                // 一次性 ed25519 密钥对：只用于这一次直连尝试，成功与否都会在
-                // UntrustingAfterDirect 阶段撤销公钥、源会话侧的私钥文件也会被清理，
-                // 不留长期可用的免密信任。
+                let (pipe_writer, pipe_reader) = tokio::io::duplex(128 * 1024);
+                // 保持默认优先直连；但任一端经跳板机（JumpHost）连接时，源机直连 dest.host 会绕过
+                // 跳板机（直连必然不可达或连错内网地址），直接走内存中转。
+                let needs_jump = self.sessions[src_idx].cfg.jump.is_some()
+                    || self.sessions[dest_idx].cfg.jump.is_some();
+                if needs_jump {
+                    self.sessions[src_idx]
+                        .pending_file_ops
+                        .push(PendingAiFileOp {
+                            kind: FileOpKind::Copy { op_id },
+                            path: src_remote_path.clone(),
+                            resp_tx: None,
+                            req_id: id,
+                            deadline,
+                        });
+                    self.sessions[dest_idx]
+                        .pending_file_ops
+                        .push(PendingAiFileOp {
+                            kind: FileOpKind::Copy { op_id },
+                            path: dest_remote_path.clone(),
+                            resp_tx: None,
+                            req_id: id,
+                            deadline,
+                        });
+                    self.cross_copy_jobs.push(CrossCopyJob {
+                        op_id,
+                        req_id: id,
+                        resp_tx: Some(resp_tx),
+                        src_uid: src_session_uid,
+                        dest_uid: dest_session_uid,
+                        src_remote_path,
+                        dest_remote_path,
+                        pipe_writer: Some(pipe_writer),
+                        pipe_reader: Some(pipe_reader),
+                        marker,
+                        trust_established: false,
+                        cancel: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                        direct_result: None,
+                        phase: CrossCopyPhase::TrustingB,
+                        deadline,
+                        phase_deadline: deadline,
+                        priv_key_pem: None,
+                    });
+                    let job_idx = self.cross_copy_jobs.len() - 1;
+                    self.start_relay_fallback(job_idx);
+                    return;
+                }
                 let (priv_key_pem, pub_key_line) = match generate_temp_keypair(&marker) {
                     Ok(pair) => pair,
                     Err(e) => {
@@ -3614,9 +4013,6 @@ impl App {
                         return;
                     }
                 };
-                // duplex 内存管道：直连尝试期间两端都先不发出去，只有直连失败转中转时
-                // 才真正派上用场；字节全程只经过 iShell 进程内存，不落盘任何一方。
-                let (pipe_writer, pipe_reader) = tokio::io::duplex(128 * 1024);
                 let sent = self.sessions[dest_idx]
                     .cmd_tx
                     .send(UiCommand::TrustTempKey {
@@ -3631,6 +4027,16 @@ impl App {
                     );
                     return;
                 }
+                while self.inflight_temp_key_trusts.len() >= 512 {
+                    let Some(old_id) = self.inflight_temp_key_trust_order.pop_front() else {
+                        break;
+                    };
+                    self.inflight_temp_key_trusts.remove(&old_id);
+                }
+                let dest_uid = self.sessions[dest_idx].uid;
+                self.inflight_temp_key_trust_order.push_back(op_id);
+                self.inflight_temp_key_trusts
+                    .insert(op_id, (dest_uid, marker.clone()));
                 self.sessions[src_idx]
                     .pending_file_ops
                     .push(PendingAiFileOp {
@@ -3665,10 +4071,8 @@ impl App {
                     direct_result: None,
                     phase: CrossCopyPhase::TrustingB,
                     deadline,
-                    // TrustingB 阶段没有独立的短超时——建立信任本身很快，等到真正失败/
-                    // 成功都由 TempKeyTrusted 事件驱动；这里先随便给个不会被用到的占位值
-                    // （只有进入 DirectCopying/UntrustingAfterDirect 才会被重新赋值）。
-                    phase_deadline: deadline,
+                    // TrustingB 阶段同样设短超时（20s）：若目标机写入 authorized_keys 挂起，自动撤销并回退中转。
+                    phase_deadline: Instant::now() + DIRECT_ATTEMPT_TIMEOUT,
                     priv_key_pem: Some(priv_key_pem),
                 });
             }
@@ -4768,6 +5172,7 @@ mod forwarded_conn_tests {
             tx,
             ctx: egui::Context::default(),
             handshake_limit: Arc::new(tokio::sync::Semaphore::new(handshakes)),
+            remote_handshakes: std::sync::Mutex::new(std::collections::HashMap::new()),
             work_limit: Arc::new(tokio::sync::Semaphore::new(1)),
         };
         (hub, rx)
@@ -4919,5 +5324,82 @@ mod forwarded_conn_tests {
         assert!(written.is_ok(), "调用方写到一半撞上了关闭：{written:?}");
         let resp = read_reply(r).await;
         assert!(matches!(resp.result, Err(ref e) if e == "会话不存在"), "{:?}", resp.result);
+    }
+
+    /// 每条 SSH 会话拥有独立密钥，且签发出的凭据严格绑定来源作用域：
+    /// 会话 A 的凭据不能在会话 B 或本机连接上重放，撤销后密钥立刻失效。
+    #[test]
+    fn per_session_ssh_key_isolates_sessions_and_tickets_reject_cross_scope() {
+        let uid_a = 900_001;
+        let uid_b = 900_002;
+        let key_a = register_session_mcp_key(uid_a).expect("签发会话 A 密钥");
+        let key_b = register_session_mcp_key(uid_b).expect("签发会话 B 密钥");
+        assert_ne!(key_a, key_b, "不同 SSH 会话的密钥必须互不相同");
+        assert_eq!(session_keys::lookup(uid_a).as_deref(), Some(key_a.as_str()));
+        assert_eq!(session_keys::lookup(uid_b).as_deref(), Some(key_b.as_str()));
+
+        let ticket_a = tickets::issue_scoped("actor-a".into(), Some(uid_a)).expect("签发凭据");
+        assert_eq!(
+            tickets::redeem_scoped(&ticket_a, Some(uid_a)).as_deref(),
+            Some("actor-a")
+        );
+        assert_eq!(
+            tickets::redeem_scoped(&ticket_a, Some(uid_b)),
+            None,
+            "会话 A 的凭据不得在会话 B 上兑换"
+        );
+        assert_eq!(
+            tickets::redeem_scoped(&ticket_a, Some(0)),
+            None,
+            "会话 A 的凭据不得在本机连接上兑换"
+        );
+
+        // 传入错误 key 不得误删当前有效密钥（防断线重连旧 worker 退场误清重连后新密钥）
+        unregister_session_mcp_key(uid_a, "wrong-old-key");
+        assert_eq!(session_keys::lookup(uid_a).as_deref(), Some(key_a.as_str()));
+        unregister_session_mcp_key(uid_a, &key_a);
+        unregister_session_mcp_key(uid_b, &key_b);
+        assert_eq!(session_keys::lookup(uid_a), None);
+        assert_eq!(session_keys::lookup(uid_b), None);
+    }
+
+    /// 远端与本地路径校验均必须拒绝 NUL 与换行符，防止控制字符注入。
+    #[test]
+    fn path_validators_reject_nul_and_newlines() {
+        assert!(validate_remote_path("/tmp/ok.txt").is_ok());
+        assert!(validate_remote_path("/tmp/bad\0name").is_err());
+        assert!(validate_remote_path("/tmp/bad\nname").is_err());
+        assert!(validate_remote_path("/tmp/bad\rname").is_err());
+
+        assert!(validate_local_path("/tmp/ok.txt").is_ok());
+        assert!(validate_local_path("/tmp/bad\0name").is_err());
+        assert!(validate_local_path("/tmp/bad\nname").is_err());
+        assert!(validate_local_path("/tmp/bad\rname").is_err());
+    }
+
+    /// 正常请求行之后多跟的字节（例如对端多余换行或探测字节）不得误判为断连取消请求；
+    /// 只有真正的 EOF 才会触发取消。
+    #[tokio::test]
+    async fn extra_trailing_byte_after_request_does_not_abort_valid_call() {
+        let (caller, mut rx) = serve_forwarded_one(77, 64 * 1024);
+        let (r, mut w) = tokio::io::split(caller);
+        let mut payload = request_lines("trail-test", 12, McpReqKind::ListSessions);
+        payload.push('\n'); // 紧随请求行之后多发一个字节
+        w.write_all(payload.as_bytes()).await.expect("写请求");
+
+        let call = rx.recv().await.expect("请求应当转进来");
+        // 留出时间让 handle_conn 进入 select! 读探测分支
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !call.resp_tx.is_closed(),
+            "多跟的字节不得误判为调用方断连而提前丢弃 resp_tx"
+        );
+        let _ = call.resp_tx.send(McpResponse {
+            id: 12,
+            result: Ok(McpReqResult::Sessions(Vec::new())),
+        });
+        let resp = read_reply(r).await;
+        assert_eq!(resp.id, 12);
+        assert!(matches!(resp.result, Ok(McpReqResult::Sessions(ref v)) if v.is_empty()));
     }
 }

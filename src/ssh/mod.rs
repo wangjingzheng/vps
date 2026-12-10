@@ -71,11 +71,19 @@ impl UiSink {
                 self.ctx.request_repaint();
             }
             Err(std::sync::mpsc::TrySendError::Full(ev)) => {
-                // 有界通道已满：先催 UI 排空，再阻塞等到有空位。终端字节不能丢——丢掉后
-                // 解析器看到的是断层数据，屏幕和终端状态都会错。阻塞会让 shell 读端停住，
-                // TCP 窗口自然给远端背压；内存仍被 WORKER_EVT_CAP 封顶，不会无界堆积。
+                // 有界通道已满：先催 UI 排空，再阻塞等到有空位。
+                // 在多线程 Tokio worker 线程中必须通过 `block_in_place` 让出核心池槽位，
+                // 防止 2 线程 Tokio 运行时被同步阻塞饿死（导致全部会话心跳/转发/MCP 停摆）。
                 self.ctx.request_repaint();
-                let _ = self.tx.send(ev);
+                if tokio::runtime::Handle::try_current()
+                    .is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+                {
+                    tokio::task::block_in_place(|| {
+                        let _ = self.tx.send(ev);
+                    });
+                } else {
+                    let _ = self.tx.send(ev);
+                }
             }
             Err(std::sync::mpsc::TrySendError::Disconnected(_)) => {}
         }
@@ -113,7 +121,7 @@ pub async fn run(
     // `_jump_handle` 须保持存活：目标连接的底层流跑在它的 direct-tcpip 通道上
     crate::connlog::begin(&cfg);
     let connect_started = std::time::Instant::now();
-    let (handle, _jump_handle, remote_fwds, x11, kbd_prelude) =
+    let (handle, _jump_handle, remote_fwds, x11, mcp_forward_path, kbd_prelude) =
         match connect(&cfg, &sink, hostkey_rx, &mut cmd_rx, session_uid).await {
             Ok(h) => {
                 crate::connlog::note(&format!(
@@ -153,6 +161,21 @@ pub async fn run(
     // 鉴权期间 layout 通常已把 Resize 打进通道；prelude 里其它命令主循环优先消化。
     let (pty_cols, pty_rows, mut cmd_prelude) =
         crate::pty_size::resolve_initial_pty_size(&mut cmd_rx, kbd_prelude).await;
+    // 启动期用户已主动断开：检查整个 prelude（非仅 front），不浪费远端通道、不发虚假 Connected。
+    if cmd_prelude
+        .iter()
+        .any(|c| matches!(c, UiCommand::Disconnect))
+    {
+        sink.send(WorkerEvent::Disconnected(
+            crate::i18n::tr("已断开", "Disconnected").into(),
+        ));
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+        )
+        .await;
+        return;
+    }
 
     // 1) 交互式 shell 通道
     let mut shell = match open_shell(
@@ -235,89 +258,169 @@ pub async fn run(
     // 这个闭包。同时在注册前顺手清理这个子目录里 mtime 超过 24 小时的旧 socket 文件——不做
     // 连通性探测（不依赖远端装了 nc/socat），单纯用时间兜底崩溃/异常退出导致的遗留，避免
     // 无限堆积。
-    let mcp_forward_path: Arc<std::sync::Mutex<Option<String>>> =
+    // 注册在独立任务里异步完成。收尾时要先等它把 remote_path 落进槽位再清理。
+    // 登记本会话在当前 worker 生命周期内签发的独立 MCP 密钥，退出时按 key 精确撤销，
+    // 避免断线重连后旧 worker 延迟退场把新 worker 刚注册的密钥删掉。
+    let mcp_session_key: Arc<std::sync::Mutex<Option<String>>> =
         Arc::new(std::sync::Mutex::new(None));
-    // 注册在独立任务里异步完成。收尾时要先等它把 remote_path 落进槽位再清理，否则「连接先
-    // 结束、注册后完成」会把已注册的 socket 遗留在远端（槽位被 take 时还是 None）。注册任务
-    // 成功后会转入 keepalive 心跳循环、永不自行结束，所以收尾不能死等它完成——改用一个
-    // oneshot 通知「注册尝试已结束」，收尾等这个有界的短窗口，到点后 abort 掉心跳。
     let (reg_done_tx, reg_done_rx) = tokio::sync::oneshot::channel::<()>();
-    // 远端此刻不接 MCP 就不注册（判据见 `app::mcp_remote_enabled`）：处理端不在时转发出去的
-    // 端点后面没有人；开关运行中被关掉时，新连的服务器不该再拿到运行密钥。
-    // 转发过来的连接在本进程里直接处理（`app::serve_forwarded`），不经本机 socket，所以
-    // Windows 上一样注册；本机 socket 绑没绑上只关系到「本机」终端，与这里无关。
     let mcp_forward_task: Option<tokio::task::JoinHandle<()>> = if crate::app::mcp_remote_enabled() {
         let fwd_handle = handle.clone();
         let path_slot = mcp_forward_path.clone();
+        let key_slot = mcp_session_key.clone();
         let fwd_sink = sink.clone();
         Some(tokio::spawn(async move {
             // 注册尝试的结论：成功则返回落地的 remote_path，放弃/失败则 None。
             let registered: Option<String> = async {
-                let home = match exec_capture(&fwd_handle, "echo -n $HOME").await {
-                    Ok(h) if !h.trim().is_empty() => h.trim().to_string(),
-                    _ => {
-                        // 探测不到远端 HOME：放弃转发，不影响其余功能——但要让状态栏说清为什么这个终端里 AI 用不了。
-                        fwd_sink.send(WorkerEvent::Status(
-                            crate::i18n::tr(
-                                "MCP：探测不到远端 HOME，这个终端里的 AI 无法使用 iShell",
-                                "MCP: cannot determine the remote $HOME — an AI in this terminal cannot use iShell",
-                            )
-                            .into(),
-                        ));
-                        return None;
+                // 1) 探测远端 $HOME + 规整主机名（单条命令、带 10s 超时与最多 3 次重试，
+                // 避免启动瞬间与 shell/sftp/probe 并发撞上 sshd MaxSessions 时一次失败就永久失联）。
+                let probe_cmd = "sh -c 'h=$(printf \"%s\" \"$(uname -n 2>/dev/null)\" | LC_ALL=C tr -c \"A-Za-z0-9._-\" \"_\"); case $h in \"\"|.|..) h=unknown;; esac; printf \"%s\\n%s\\n\" \"$HOME\" \"$h\"'";
+                let mut probed: Option<(String, String)> = None;
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
                     }
+                    if let Ok(Ok(out)) = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        exec_capture(&fwd_handle, probe_cmd),
+                    )
+                    .await
+                    {
+                        let lines: Vec<&str> = out
+                            .lines()
+                            .map(str::trim)
+                            .filter(|l| !l.is_empty())
+                            .collect();
+                        if lines.len() >= 2 {
+                            let h = lines[lines.len() - 2];
+                            let tag = lines[lines.len() - 1];
+                            if h.starts_with('/') {
+                                probed = Some((h.to_string(), tag.to_string()));
+                                break;
+                            }
+                        }
+                    }
+                }
+                let Some((home, host_tag)) = probed else {
+                    fwd_sink.send(WorkerEvent::Status(
+                        crate::i18n::tr(
+                            "MCP：探测不到远端 HOME，这个终端里的 AI 无法使用 iShell",
+                            "MCP: cannot determine the remote $HOME — an AI in this terminal cannot use iShell",
+                        )
+                        .into(),
+                    ));
+                    return None;
                 };
-                let dir = format!("{home}/.ishell-mcp");
-                let _ = exec_status(
-                    &fwd_handle,
-                    &format!(
-                        "mkdir -p -m 700 {} && find {} -maxdepth 1 -name 'mcp-*.sock' -mmin +1440 -delete",
-                        sh_quote(&dir),
-                        sh_quote(&dir)
+                // 按主机名短哈希分目录存放 socket（~/.ishell-mcp/s/<12hex>/m-<16hex>.sock）：
+                // 既在 NFS 共享 $HOME 的多机集群中按主机隔离 24h 清扫，又把固定后缀压在 48 字节内，
+                // 避免云主机长 FQDN 撞破 Linux(107)/macOS(103) `sun_path` 上限导致绑定失败。
+                let host_hash = {
+                    let mut h: u64 = 0xcbf29ce484222325;
+                    for b in host_tag.as_bytes() {
+                        h ^= *b as u64;
+                        h = h.wrapping_mul(0x100000001b3);
+                    }
+                    format!("{:012x}", h & 0x0000_ffff_ffff_ffff)
+                };
+                let home = home.trim_end_matches('/');
+                let base_dir = format!("{home}/.ishell-mcp");
+                let sock_root = format!("{base_dir}/s");
+                let sock_dir = format!("{sock_root}/{host_hash}");
+                let legacy_sock_dir = format!("{base_dir}/sock/{host_tag}");
+                let _ = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    exec_status(
+                        &fwd_handle,
+                        &format!(
+                            "mkdir -p -m 700 {sd} && chmod 700 {bd} {sr} {sd} 2>/dev/null; find {sd} -maxdepth 1 -name 'm-*.sock' -mmin +1440 -delete 2>/dev/null; find {lsd} -maxdepth 1 -name 'mcp-*.sock' -mmin +1440 -delete 2>/dev/null; find {bd} -maxdepth 1 -name 'mcp-*.sock' -mmin +1440 -delete 2>/dev/null",
+                            bd = sh_quote(&base_dir),
+                            sr = sh_quote(&sock_root),
+                            sd = sh_quote(&sock_dir),
+                            lsd = sh_quote(&legacy_sock_dir),
+                        ),
                     ),
                 )
                 .await;
-                // 真随机后缀（熵源失败才退回纳秒时间戳——路径不是秘密，认证靠密钥，这里只求不撞名、
-                // 不好猜；`ls ~/.ishell-mcp/` 本来就能看到文件，隐藏不了，也不指望隐藏）。
-                let nonce = crate::mcp_protocol::random_hex(12).unwrap_or_else(|| {
-                    std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_nanos().to_string())
-                        .unwrap_or_default()
-                });
-                let remote_path = format!("{dir}/mcp-{nonce}.sock");
-                match fwd_handle.streamlocal_forward(remote_path.clone()).await {
-                    Ok(()) => {
-                        *path_slot.lock().unwrap() = Some(remote_path.clone());
-                        // 登记「这个登录 shell 属于这台 iShell」：在服务器上写一个会话文件（端点 +
-                        // 本次运行的密钥 + shell 的 pid/启动时间），在这个 shell 里启动的 AI 的代理
-                        // 沿进程祖先找到它。失败必须让用户看见（⚠ 前缀会弹 toast）——登记不上，
-                        // 在这个终端里启动的 AI 就连不上 iShell。
-                        match crate::store::mcp_run_key() {
-                            None => fwd_sink.send(WorkerEvent::Status(
-                                crate::i18n::tr(
-                                    "⚠ MCP：本机熵源不可用，本次运行不提供 AI 控制",
-                                    "⚠ MCP: no entropy source — AI control is unavailable this run",
-                                )
-                                .into(),
-                            )),
-                            Some(key) => match mcp_session::register(&fwd_handle, &remote_path, key).await {
-                                Ok(_) => {
-                                    fwd_sink.send(WorkerEvent::McpBound(true));
-                                }
-                                Err(e) => {
-                                    log::warn!("MCP 会话登记失败：{e}");
-                                    fwd_sink.send(WorkerEvent::McpBound(false));
-                                    fwd_sink.send(WorkerEvent::Status(crate::i18n::mcp_register_failed(&e)));
-                                }
-                            },
+                let mut remote_path = String::new();
+                let mut fwd_res = Err("未尝试".to_string());
+                for attempt in 0..3 {
+                    if attempt > 0 {
+                        // 上次超时后 sshd 可能已经绑定了旧路径：换新随机路径避免 StreamLocalBindUnlink=no 撞 EADDRINUSE。
+                        let _ = tokio::time::timeout(
+                            Duration::from_secs(2),
+                            fwd_handle.cancel_streamlocal_forward(remote_path.clone()),
+                        )
+                        .await;
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                    }
+                    let nonce = crate::mcp_protocol::random_hex(8).unwrap_or_else(|| {
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| format!("{:016x}_{attempt}", d.as_nanos() as u64))
+                            .unwrap_or_else(|_| format!("{attempt}"))
+                    });
+                    remote_path = format!("{sock_dir}/m-{nonce}.sock");
+                    match tokio::time::timeout(
+                        Duration::from_secs(10),
+                        fwd_handle.streamlocal_forward(remote_path.clone()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {
+                            fwd_res = Ok(());
+                            break;
                         }
-                        Some(remote_path)
+                        Ok(Err(e)) => fwd_res = Err(e.to_string()),
+                        Err(_) => fwd_res = Err("反向转发请求超时".to_string()),
+                    }
+                }
+                match fwd_res {
+                    Ok(()) => {
+                        // 先为本条 SSH 会话签发独立密钥再开放 mcp_forward_path，任一步失败立刻回滚清理，
+                        // 杜绝「路径已开放但会话密钥为空」的越权认证窗口。
+                        match crate::app::register_session_mcp_key(session_uid) {
+                            None => {
+                                fwd_sink.send(WorkerEvent::Status(
+                                    crate::i18n::tr(
+                                        "⚠ MCP：本机熵源不可用，本次运行不提供 AI 控制",
+                                        "⚠ MCP: no entropy source — AI control is unavailable this run",
+                                    )
+                                    .into(),
+                                ));
+                                let _ = mcp_session::unregister(&fwd_handle, &remote_path).await;
+                                None
+                            }
+                            Some(key) => {
+                                *key_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(key.clone());
+                                *path_slot.lock().unwrap_or_else(|e| e.into_inner()) =
+                                    Some(remote_path.clone());
+                                match mcp_session::register(&fwd_handle, &remote_path, &key).await {
+                                    Ok(_) => {
+                                        fwd_sink.send(WorkerEvent::McpBound(true));
+                                        Some(remote_path)
+                                    }
+                                    Err(e) => {
+                                        log::warn!("MCP 会话登记失败：{e}");
+                                        *path_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                                        if let Some(k) =
+                                            key_slot.lock().unwrap_or_else(|e| e.into_inner()).take()
+                                        {
+                                            crate::app::unregister_session_mcp_key(session_uid, &k);
+                                        }
+                                        let _ = mcp_session::unregister(&fwd_handle, &remote_path).await;
+                                        fwd_sink.send(WorkerEvent::McpBound(false));
+                                        fwd_sink.send(WorkerEvent::Status(
+                                            crate::i18n::mcp_register_failed(&e),
+                                        ));
+                                        None
+                                    }
+                                }
+                            }
+                        }
                     }
                     Err(e) => {
                         log::debug!("AI/MCP 反向转发注册失败：{e}");
-                        // 常见原因：服务器 sshd 禁止 Unix socket 转发（AllowStreamLocalForwarding no）。
-                        // 非 ⚠（不弹 toast：有些服务器本来就禁，不该每次连接都吵），只在状态栏说明。
                         fwd_sink.send(WorkerEvent::Status(match crate::i18n::current() {
                             crate::i18n::Lang::Zh => format!(
                                 "MCP：服务器拒绝了反向转发（可能是 sshd 禁止 Unix socket 转发），这个终端里的 AI 无法使用 iShell：{e}"
@@ -331,24 +434,32 @@ pub async fn run(
                 }
             }
             .await;
-            // 注册尝试有结论了（路径已落槽位或已放弃）：让收尾停止空等。
             let _ = reg_done_tx.send(());
-            // keepalive：socket 文件的 mtime 是创建时刻、不随流量刷新（已实测），若连接存活
-            // 超过 24h，其 socket 就满足上面兜底清扫的 `-mmin +1440` 条件，会被后来任一条新连接
-            // 误删，导致这个仍存活的实例在 MCP 里静默失联。定期 touch 自己的 socket，把 mtime
-            // 变成「最后存活时间」心跳：活着的持续刷新、永不被误删；崩溃的停止刷新、超 24h
-            // 自然被回收。单次 touch 失败**不代表连接已断**（可能只是通道打开撞上服务端
-            // MaxSessions 等瞬时情况），容错继续下一拍即可；连接真断时由 run() 收尾主动
-            // abort 本任务，无需自行检测——若在此 break，一次瞬时失败就会永久停掉心跳，
-            // 长连接的 socket 反而会被 24h 兜底清扫误删，正是本机制要防的事。
+            // keepalive：每 15 分钟检查一次挂钟（SystemTime）距上次刷新是否已达 4 小时——
+            // 笔记本合盖休眠会暂停 CLOCK_MONOTONIC（旧的 6h interval 因此漏拍，唤醒后远端 mtime
+            // 超过 24h 被清扫误删），挂钟检查可在唤醒后 15 分钟内及时刷新 mtime；且单次 touch
+            // 带 15 秒超时，防止通道挂死永久卡住心跳循环。
             if let Some(remote_path) = registered {
-                let mut tick = tokio::time::interval(Duration::from_secs(6 * 3600));
-                tick.tick().await; // 首个 tick 立即返回，消费掉（注册刚完成，mtime 尚新）
+                let mut tick = tokio::time::interval(Duration::from_secs(15 * 60));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                tick.tick().await;
+                let mut last_touch = std::time::SystemTime::now();
+                let touch_cmd = format!("touch -c {}", sh_quote(&remote_path));
                 loop {
                     tick.tick().await;
-                    let _ =
-                        exec_status(&fwd_handle, &format!("touch -c {}", sh_quote(&remote_path)))
-                            .await;
+                    let due = last_touch
+                        .elapsed()
+                        .map_or(true, |d| d >= Duration::from_secs(4 * 3600));
+                    if due {
+                        if let Ok(Ok((0, _))) = tokio::time::timeout(
+                            Duration::from_secs(15),
+                            exec_status(&fwd_handle, &touch_cmd),
+                        )
+                        .await
+                        {
+                            last_touch = std::time::SystemTime::now();
+                        }
+                    }
                 }
             }
         }))
@@ -383,14 +494,22 @@ pub async fn run(
         // 补齐，于是连着几次背靠背地探测；而进程 CPU% 是按两次采样的墙钟间隔做差分的，
         // 间隔被压到接近 0 会把百分比放大成离谱的数字。改成 Delay：慢了就顺延，不补课。
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut consec_err = 0u32;
         loop {
             ticker.tick().await;
             match exec_capture(&probe_handle, PROBE_CMD).await {
                 Ok(out) => {
+                    consec_err = 0;
                     let info = sampler.parse(&out);
                     probe_sink.send_sysinfo(info);
                 }
-                Err(_) => break, // 连接已断
+                Err(_) => {
+                    // 仅在底层连接已关闭或连续多次失败时退出；并发文件传输偶发撞 MaxSessions 不应杀死监控
+                    consec_err += 1;
+                    if probe_handle.is_closed() || consec_err >= 5 {
+                        break;
+                    }
+                }
             }
         }
     });
@@ -408,7 +527,13 @@ pub async fn run(
     let mut active_xfer = 0usize;
     let mut pending_xfer: VecDeque<PendingXfer> = VecDeque::new();
     let mut xfer_cancels: HashMap<u64, XferCancel> = HashMap::new();
+    let mut direct_relay_cancels: Vec<(Arc<AtomicBool>, tokio::sync::oneshot::Sender<()>)> =
+        Vec::new();
+    let key_tracker = xfer::KeyCleanupTracker::new();
     let (xfer_done_tx, mut xfer_done_rx) = tokio::sync::mpsc::unbounded_channel::<u64>();
+    // 按路径严格 FIFO 串联 WriteFile：在 select 循环里同步登记 oneshot 链尾再 spawn，
+    // 保证同一路径连续保存 v1→v2 既互斥又严格按到达顺序执行，v1 绝不会反超覆写 v2。
+    let mut write_tails: HashMap<String, tokio::sync::oneshot::Receiver<()>> = HashMap::new();
 
     // 4) 主循环：转发终端数据、处理 UI 指令
     loop {
@@ -419,7 +544,7 @@ pub async fn run(
                 active_xfer = active_xfer.saturating_sub(1);
                 while active_xfer < MAX_CONCURRENT_XFER {
                     if let Some(p) = pending_xfer.pop_front() {
-                        start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, p);
+                        start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, &key_tracker, p);
                         active_xfer += 1;
                     } else {
                         break;
@@ -483,7 +608,9 @@ pub async fn run(
                         }
                     }
                     Some(UiCommand::Resize { cols, rows }) => {
-                        let _ = shell.window_change(cols as u32, rows as u32, 0, 0).await;
+                        let _ = shell
+                            .window_change(cols.max(1) as u32, rows.max(1) as u32, 0, 0)
+                            .await;
                     }
                     Some(UiCommand::ListDir { path, gen: list_gen }) => {
                         // 独立任务执行，避免慢/挂起的目录卡死整个 worker
@@ -500,7 +627,12 @@ pub async fn run(
                                 // 只回失败；会话级错误（超时/通道关闭/IO）判为假死，上报代号触发 SFTP 重连。
                                 match list_dir(&sftp, &path).await {
                                     Ok((canon, entries)) => {
-                                        s.send(WorkerEvent::DirListing { path: canon, entries, gen: list_gen });
+                                        s.send(WorkerEvent::DirListing {
+                                            req_path: Some(path),
+                                            path: canon,
+                                            entries,
+                                            gen: list_gen,
+                                        });
                                     }
                                     Err(e) => {
                                         use russh_sftp::client::error::Error as SftpErr;
@@ -537,7 +669,7 @@ pub async fn run(
                     Some(UiCommand::Download { id, remote, local, policy }) => {
                         let p = PendingXfer::Download { id, remote, local, policy };
                         if active_xfer < MAX_CONCURRENT_XFER {
-                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, p);
+                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, &key_tracker, p);
                             active_xfer += 1;
                         } else {
                             pending_xfer.push_back(p);
@@ -546,7 +678,7 @@ pub async fn run(
                     Some(UiCommand::Upload { id, local, remote_dir, remote_name, policy }) => {
                         let p = PendingXfer::Upload { id, local, remote_dir, remote_name, policy };
                         if active_xfer < MAX_CONCURRENT_XFER {
-                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, p);
+                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, &key_tracker, p);
                             active_xfer += 1;
                         } else {
                             pending_xfer.push_back(p);
@@ -555,7 +687,7 @@ pub async fn run(
                     Some(UiCommand::UploadFromMcp { id, source, size, remote_path }) => {
                         let p = PendingXfer::UploadFromMcp { id, source, size, remote_path };
                         if active_xfer < MAX_CONCURRENT_XFER {
-                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, p);
+                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, &key_tracker, p);
                             active_xfer += 1;
                         } else {
                             pending_xfer.push_back(p);
@@ -564,7 +696,7 @@ pub async fn run(
                     Some(UiCommand::DownloadToMcp { id, remote_path, download_sink }) => {
                         let p = PendingXfer::DownloadToMcp { id, remote_path, download_sink };
                         if active_xfer < MAX_CONCURRENT_XFER {
-                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, p);
+                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, &key_tracker, p);
                             active_xfer += 1;
                         } else {
                             pending_xfer.push_back(p);
@@ -573,7 +705,7 @@ pub async fn run(
                     Some(UiCommand::RelayReadFile { id, remote_path, writer }) => {
                         let p = PendingXfer::RelayReadFile { id, remote_path, writer };
                         if active_xfer < MAX_CONCURRENT_XFER {
-                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, p);
+                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, &key_tracker, p);
                             active_xfer += 1;
                         } else {
                             pending_xfer.push_back(p);
@@ -582,7 +714,7 @@ pub async fn run(
                     Some(UiCommand::RelayWriteFile { id, remote_path, size, reader }) => {
                         let p = PendingXfer::RelayWriteFile { id, remote_path, size, reader };
                         if active_xfer < MAX_CONCURRENT_XFER {
-                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, p);
+                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, &key_tracker, p);
                             active_xfer += 1;
                         } else {
                             pending_xfer.push_back(p);
@@ -627,15 +759,23 @@ pub async fn run(
                         cancel,
                     }) => {
                         if let Some(sftp) = &sftp {
+                            direct_relay_cancels.retain(|(c, tx)| !c.load(Ordering::Relaxed) && !tx.is_closed());
+                            let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+                            direct_relay_cancels.push((cancel.clone(), stop_tx));
                             let h = handle.clone();
                             let sftp = sftp.clone();
                             let s = sink.clone();
+                            let kt = key_tracker.clone();
                             tokio::spawn(async move {
-                                direct_relay_copy(
+                                let work = direct_relay_copy(
                                     h, sftp, op_id, src_path, dest_user, dest_host, dest_port,
-                                    dest_path, priv_key_pem, cancel, &s,
-                                )
-                                .await;
+                                    dest_path, priv_key_pem, cancel, kt, &s,
+                                );
+                                tokio::select! {
+                                    biased;
+                                    _ = work => {}
+                                    _ = stop_rx => {}
+                                }
                             });
                         } else {
                             sink.send(WorkerEvent::DirectRelayDone {
@@ -657,7 +797,7 @@ pub async fn run(
                             // 仍在排队：直接移除并上报已取消
                             pending_xfer.remove(pos);
                             sink.send(WorkerEvent::TransferDone {
-                                id, ok: false, message: crate::i18n::tr("已取消", "Canceled").into(), refresh_dir: None,
+                                id, ok: false, skipped: false, message: crate::i18n::tr("已取消", "Canceled").into(), refresh_dir: None,
                             });
                         }
                     }
@@ -787,7 +927,8 @@ pub async fn run(
                                 joined.push(' ');
                             }
                             let cmd = format!("rm -rf -- {joined}");
-                            match exec_status(&h, &cmd).await {
+                            let sh_cmd = format!("sh -c {}", sh_quote(&cmd));
+                            match exec_status(&h, &sh_cmd).await {
                                 Ok((0, _)) => s.send(WorkerEvent::OpDone {
                                     message: match crate::i18n::current() { crate::i18n::Lang::Zh => format!("已删除 {n} 项"), crate::i18n::Lang::En => format!("Deleted {n} item(s)") },
                                     refresh_dir: Some(parent),
@@ -814,8 +955,22 @@ pub async fn run(
                         if let Some(sftp) = &sftp {
                             let sftp = sftp.clone();
                             let s = sink.clone();
+                            let (prev_done, next_tx) = if let UiCommand::WriteFile { path, .. } = &cmd {
+                                if write_tails.len() > 256 {
+                                    write_tails.retain(|_, rx| rx.try_recv().is_err());
+                                }
+                                let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+                                let prev = write_tails.insert(path.clone(), rx);
+                                (prev, Some(tx))
+                            } else {
+                                (None, None)
+                            };
                             tokio::spawn(async move {
+                                if let Some(prev) = prev_done {
+                                    let _ = prev.await;
+                                }
                                 handle_fs_op(&sftp, cmd, &s).await;
+                                drop(next_tx);
                             });
                         } else {
                             // SFTP 未就绪：WriteFile 必须回专用失败事件，否则编辑器永久停在 saving=true。
@@ -852,12 +1007,19 @@ pub async fn run(
                         });
                     }
                     Some(UiCommand::KillProc(pid)) => {
+                        if pid == 0 {
+                            sink.send(WorkerEvent::Status(
+                                crate::i18n::tr("无效的进程 PID", "Invalid process PID").into(),
+                            ));
+                            continue;
+                        }
                         let h = handle.clone();
                         let s = sink.clone();
                         tokio::spawn(async move {
-                            // 先 SIGTERM 再短等，仍存活则 SIGKILL；检查退出码如实反馈
+                            // 先 SIGTERM（失败如 EPERM/ESRCH 立即返回非 0，不再被 `kill -0 || exit 0` 误判成功）；
+                            // 短等后仍存活再 SIGKILL。
                             let msg = match exec_status(&h, &format!(
-                                "kill -15 {pid} 2>/dev/null; sleep 0.3; kill -0 {pid} 2>/dev/null && kill -9 {pid}; kill -0 {pid} 2>/dev/null && exit 1 || exit 0"
+                                "sh -c 'kill -15 {pid} 2>/dev/null || exit 1; sleep 0.3; if kill -0 {pid} 2>/dev/null; then kill -9 {pid} 2>/dev/null || ! kill -0 {pid} 2>/dev/null || exit 1; fi'"
                             )).await {
                                 Ok((0, _)) => match crate::i18n::current() { crate::i18n::Lang::Zh => format!("已结束进程 {pid}"), crate::i18n::Lang::En => format!("Killed {pid}") },
                                 Ok((_, err)) => {
@@ -942,7 +1104,8 @@ pub async fn run(
                                 });
                                 return;
                             };
-                            match exec_status(&h, &cmd).await {
+                            let sh_cmd = format!("sh -c {}", sh_quote(&cmd));
+                            match exec_status(&h, &sh_cmd).await {
                                 Ok((0, _)) => {
                                     let message = match crate::i18n::current() {
                                         crate::i18n::Lang::Zh => format!("{}完成（{n} 项）{}", if do_move { "移动" } else { "复制" }, skipped_note(true)),
@@ -986,7 +1149,7 @@ pub async fn run(
                     Some(UiCommand::DirectTransfer(spec)) => {
                         let p = PendingXfer::Direct(spec);
                         if active_xfer < MAX_CONCURRENT_XFER {
-                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, p);
+                            start_xfer(&handle, &sink, &xfer_done_tx, &mut xfer_cancels, &key_tracker, p);
                             active_xfer += 1;
                         } else {
                             pending_xfer.push_back(p);
@@ -1067,15 +1230,41 @@ pub async fn run(
         let _ = tokio::time::timeout(std::time::Duration::from_secs(3), reg_done_rx).await;
         task.abort();
     }
-    // 清理本次登记（会话文件按端点认、再删 socket 文件）：一条命令。锁先放掉再 await。
-    let forward_cleanup = mcp_forward_path.lock().unwrap().take();
-    if let Some(remote_path) = forward_cleanup {
-        mcp_session::unregister(&handle, &remote_path).await;
+    // 先关闭 mcp_forward_path 拒绝新连入，再按当前 worker 的密钥精确撤销（不误伤重连后新 worker 密钥）。
+    let forward_cleanup = mcp_forward_path.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(k) = mcp_session_key.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        crate::app::unregister_session_mcp_key(session_uid, &k);
     }
+    if let Some(remote_path) = forward_cleanup {
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            mcp_session::unregister(&handle, &remote_path),
+        )
+        .await;
+    }
+    for (_, mut c) in xfer_cancels {
+        c.flag.store(true, Ordering::Relaxed);
+        if let Some(stop) = c.stop.take() {
+            let _ = stop.send(());
+        }
+    }
+    for (c, stop) in direct_relay_cancels {
+        c.store(true, Ordering::Relaxed);
+        let _ = stop.send(());
+    }
+    // 给被取消的传输任务一个让出调度片触发 TmpKeyGuard 清理，再仅等待本会话的临时私钥清理归零。
+    tokio::task::yield_now().await;
+    key_tracker.wait_zero(std::time::Duration::from_secs(6)).await;
     for (_, task) in forwards {
         task.abort();
     }
     probe_task.abort();
+    // 显式断开底层 SSH 连接：避免已建立的 -L/-D 转发连接任务长期持住 Arc<Handle> 令连接与隧道残留。
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        handle.disconnect(russh::Disconnect::ByApplication, "", "en"),
+    )
+    .await;
 }
 async fn remote_usage(
     handle: &russh::client::Handle<ClientHandler>,
@@ -1089,7 +1278,7 @@ async fn remote_usage(
     // 且取消旗标随读随查，关掉窗口远端的 du 马上就停，不会白跑。
     if let UsageKind::Level { path } = &kind {
         crate::usage::path_ok(path)?;
-        let cmd = crate::usage::remote_level_cmd(path);
+        let cmd = format!("sh -c {}", sh_quote(&crate::usage::remote_level_cmd(path)));
         let mut parser = crate::usage::LevelParser::new(path);
         let end = exec_stream(
             handle,
@@ -1111,7 +1300,7 @@ async fn remote_usage(
         let rep = parser.finish(end.err_lines, end.capped)?;
         return Ok(UsageBody::Level(rep));
     }
-    let cmd = match &kind {
+    let raw_cmd = match &kind {
         UsageKind::Mounts => crate::usage::remote_mounts_cmd().to_string(),
         UsageKind::Level { .. } => unreachable!(),
         UsageKind::Names { path } => {
@@ -1124,9 +1313,26 @@ async fn remote_usage(
             crate::usage::remote_search_cmd(path, &needle)
         }
     };
-    let text = exec_capture(handle, &cmd)
-        .await
-        .map_err(|e| e.to_string())?;
+    let cmd = format!("sh -c {}", sh_quote(&raw_cmd));
+    // 用可取消的 exec_stream 执行 Search/Names/Mounts，关窗/清搜索/切目录时立刻停掉远端 find。
+    let mut text = String::new();
+    let end = exec_stream(
+        handle,
+        &cmd,
+        8 * 1024 * 1024,
+        Some(cancel),
+        None,
+        |line| {
+            progress.fetch_add(1, Ordering::Relaxed);
+            text.push_str(line);
+            text.push('\n');
+        },
+    )
+    .await
+    .map_err(|e| e.to_string())?;
+    if end.cancelled {
+        return Err(String::new());
+    }
     match kind {
         UsageKind::Mounts => Ok(UsageBody::Mounts(crate::usage::parse_df(&text))),
         UsageKind::Level { .. } => unreachable!(),
@@ -1166,7 +1372,19 @@ async fn remote_usage(
             }
             Ok(UsageBody::Names(crate::usage::parse_names(&path, &text)))
         }
-        UsageKind::Search { path, needle } => Ok(crate::usage::parse_search(&path, &needle, &text)),
+        UsageKind::Search { path, needle } => {
+            if text
+                .lines()
+                .any(|l| l.trim() == crate::usage::NAMES_UNSUPPORTED_MARK)
+            {
+                return Err(crate::i18n::tr(
+                    "无法搜索这个目录（远端需要 GNU find）",
+                    "Could not search this directory (remote needs GNU find)",
+                )
+                .into());
+            }
+            Ok(crate::usage::parse_search(&path, &needle, &text))
+        }
     }
 }
 

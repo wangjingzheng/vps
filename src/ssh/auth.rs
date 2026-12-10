@@ -32,13 +32,23 @@ pub(crate) struct ClientHandler {
     /// 是否接受这台远端主机经反向转发连进来的 AI/MCP 连接
     /// （远端能连到转发出来的 socket，等于能控制本机 iShell）
     mcp_forward: bool,
+    /// 本连接已向远端登记的唯一 MCP socket 路径：收到 `forwarded-streamlocal` 时精确比对，
+    /// 拒绝服务端伪造的任意路径通道。
+    mcp_forward_path: Arc<Mutex<Option<String>>>,
     /// 这条 SSH 连接对应的 GUI 会话。把转发通道交给 MCP 处理端时带上，用来把
     /// 远端 agent 开的窗口折进这个标签。不参与认证。
     session_uid: u64,
     /// 用户级 `-R`：远端 (listen_addr, port) → 本机 (host, port)。
     /// 远端有人连上监听口时，经 `server_channel_open_forwarded_tcpip` 查表桥接。
     remote_fwds: RemoteFwdTable,
+    /// 服务端发起的 `-R`/`-A`/X11 转发并发上限，防止恶意或洪泛连接耗尽任务与 fd。
+    fwd_limit: Arc<tokio::sync::Semaphore>,
+    /// 正在等待用户确认主机密钥（ask_trust）：此时暂停 20s 网络握手超时，不把 120s 人工核对误杀。
+    prompting: Arc<std::sync::atomic::AtomicBool>,
 }
+
+/// 本连接允许的 MCP 反向转发 socket 路径共享槽。
+pub(super) type McpForwardPathSlot = Arc<Mutex<Option<String>>>;
 
 /// 用户 `-R` 转发路由表（与 `ClientHandler` / `run_forward` 共享）。
 pub(super) type RemoteFwdTable = Arc<Mutex<HashMap<(String, u32), (String, u16)>>>;
@@ -55,14 +65,16 @@ pub(super) type X11Slot = Arc<Mutex<Option<X11Auth>>>;
 
 /// 用户主目录下的 known_hosts 路径（与 russh 内部一致）。
 fn known_hosts_file() -> anyhow::Result<std::path::PathBuf> {
-    let home = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "{}",
-                crate::i18n::tr("找不到用户主目录", "Home directory not found")
-            )
-        })?;
+    #[cfg(windows)]
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"));
+    #[cfg(not(windows))]
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    let home = home.ok_or_else(|| {
+        anyhow::anyhow!(
+            "{}",
+            crate::i18n::tr("找不到用户主目录", "Home directory not found")
+        )
+    })?;
     Ok(std::path::PathBuf::from(home)
         .join(".ssh")
         .join("known_hosts"))
@@ -81,13 +93,13 @@ static KNOWN_HOSTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 用户特意收紧到 0600 的 `~/.ssh/known_hosts` 会在一次「接受变更的主机密钥」之后被
 /// 静默放宽成 umask 默认（通常 0644）——文件本身不是密钥材料，但它记录了这台机器连过
 /// 哪些主机。原文件不存在时（首次写入）保持 0600。
-fn atomic_write_text(path: &std::path::Path, contents: &str) -> anyhow::Result<()> {
+fn atomic_write_bytes(path: &std::path::Path, contents: &[u8]) -> anyhow::Result<()> {
     use std::io::Write;
     let tmp = path.with_extension(format!("ishell-tmp.{}", std::process::id()));
     let _ = std::fs::remove_file(&tmp); // 清理崩溃残留，确保 create_new 能成功
     {
         let mut f = create_private(&tmp)?;
-        f.write_all(contents.as_bytes())?;
+        f.write_all(contents)?;
         f.sync_all()?;
     }
     inherit_perms(path, &tmp);
@@ -146,26 +158,35 @@ fn replace_known_host(host: &str, port: u16, new_key: &ssh_key::PublicKey) -> an
             .map(|(line, _)| line)
             .collect();
     let path = known_hosts_file()?;
-    // known_host_keys 的行号从 1 计；过滤掉这些行，保留其余内容
-    let mut kept: String = std::fs::read_to_string(&path)
-        .unwrap_or_default()
-        .lines()
-        .enumerate()
-        .filter(|(i, _)| !remove.contains(&(i + 1)))
-        .map(|(_, l)| format!("{l}\n"))
-        .collect();
+    // 按原始字节读取：仅 NotFound 视为空文件，其它读错（权限不足等）必须报错返回，
+    // 绝不用 unwrap_or_default() 静默清空整份 known_hosts；按字节切行也避免非 UTF-8 注释触发读取失败。
+    let raw = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let mut kept: Vec<u8> = Vec::with_capacity(raw.len() + 128);
+    if !raw.is_empty() {
+        let trimmed = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        for (i, line) in trimmed.split(|&b| b == b'\n').enumerate() {
+            if !remove.contains(&(i + 1)) {
+                kept.extend_from_slice(line);
+                kept.push(b'\n');
+            }
+        }
+    }
     // 追加新键这一行，格式与 russh 的 learn_known_hosts_path 保持一致
     if port != 22 {
-        kept.push_str(&format!("[{host}]:{port} "));
+        kept.extend_from_slice(format!("[{host}]:{port} ").as_bytes());
     } else {
-        kept.push_str(&format!("{host} "));
+        kept.extend_from_slice(format!("{host} ").as_bytes());
     }
-    kept.push_str(&new_key.to_openssh()?);
-    kept.push('\n');
+    kept.extend_from_slice(new_key.to_openssh()?.as_bytes());
+    kept.push(b'\n');
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    atomic_write_text(&path, &kept)?;
+    atomic_write_bytes(&path, &kept)?;
     Ok(())
 }
 
@@ -180,18 +201,42 @@ const HOSTKEY_DECISION_TIMEOUT: Duration = Duration::from_secs(120);
 /// 报错，交回既有的指数退避重连循环（session_events.rs）去重试。
 const NET_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
+struct PromptGuard(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for PromptGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// 带暂停能力的连接超时：只在未弹出主机密钥确认框（`!prompting`）时消耗 20s 网络预算，
+/// 避免用户核对 SHA-256 指纹超过 20s 时被 `NET_CONNECT_TIMEOUT` 提前杀断。
 async fn with_connect_timeout<T>(
     fut: impl std::future::Future<Output = anyhow::Result<T>>,
+    prompting: &Arc<std::sync::atomic::AtomicBool>,
 ) -> anyhow::Result<T> {
-    match tokio::time::timeout(NET_CONNECT_TIMEOUT, fut).await {
-        Ok(r) => r,
-        Err(_) => anyhow::bail!(
-            "{}",
-            crate::i18n::tr(
-                "连接超时（网络较弱或目标不可达）",
-                "Connect timed out (weak network or host unreachable)"
-            )
-        ),
+    tokio::pin!(fut);
+    let mut spent = Duration::ZERO;
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await; // 跳过立即触发的首个 tick
+    loop {
+        tokio::select! {
+            r = &mut fut => return r,
+            _ = tick.tick() => {
+                if !prompting.load(std::sync::atomic::Ordering::Relaxed) {
+                    spent += Duration::from_millis(250);
+                    if spent >= NET_CONNECT_TIMEOUT {
+                        anyhow::bail!(
+                            "{}",
+                            crate::i18n::tr(
+                                "连接超时（网络较弱或目标不可达）",
+                                "Connect timed out (weak network or host unreachable)"
+                            )
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -199,6 +244,8 @@ impl ClientHandler {
     /// 未知或变更的主机密钥：弹窗请用户确认（changed=true 表示密钥已变更）。
     /// 超时或通道关闭视为拒绝。
     async fn ask_trust(&mut self, fp: String, changed: bool) -> bool {
+        self.prompting.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _guard = PromptGuard(self.prompting.clone());
         self.sink.send(WorkerEvent::HostKeyPrompt {
             host: format!("{}:{}", self.host, self.port),
             fingerprint: fp,
@@ -233,11 +280,14 @@ impl Handler for ClientHandler {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         if self.agent_forward {
-            tokio::spawn(async move {
-                if let Err(e) = bridge_local_agent(channel).await {
-                    log::debug!("agent 转发桥接结束：{e}");
-                }
-            });
+            if let Ok(permit) = Arc::clone(&self.fwd_limit).try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(e) = bridge_local_agent(channel).await {
+                        log::debug!("agent 转发桥接结束：{e}");
+                    }
+                });
+            }
         }
         Ok(())
     }
@@ -251,25 +301,37 @@ impl Handler for ClientHandler {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         if let Some(auth) = self.x11.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-            tokio::spawn(async move {
-                if let Err(e) = bridge_local_x11(channel, auth).await {
-                    log::debug!("X11 转发桥接结束：{e}");
-                }
-            });
+            if let Ok(permit) = Arc::clone(&self.fwd_limit).try_acquire_owned() {
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    if let Err(e) = bridge_local_x11(channel, auth).await {
+                        log::debug!("X11 转发桥接结束：{e}");
+                    }
+                });
+            }
         }
         Ok(())
     }
 
     // 远端连接我们此前用 streamlocal_forward 反向登记的 socket 路径时，服务器经此回调开一个
-    // 通道；交给本进程的 MCP 处理端，即实现「远端能连到转发出来的 socket 就能控制本机」。
+    // 通道；先核对 `socket_path` 确为本连接登记的唯一路径，再交给本进程 MCP 处理端。
     async fn server_channel_open_forwarded_streamlocal(
         &mut self,
         channel: Channel<client::Msg>,
-        _socket_path: &str,
+        socket_path: &str,
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
-        if self.mcp_forward {
+        let allowed = self.mcp_forward
+            && self
+                .mcp_forward_path
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_deref()
+                == Some(socket_path);
+        if allowed {
             bridge_local_mcp(channel, self.session_uid);
+        } else {
+            log::debug!("忽略未匹配已登记 MCP 路径的 forwarded-streamlocal：{socket_path}");
         }
         Ok(())
     }
@@ -289,7 +351,12 @@ impl Handler for ClientHandler {
             log::debug!("收到未登记的 forwarded-tcpip {connected_address}:{connected_port}，忽略");
             return Ok(());
         };
+        let Ok(permit) = Arc::clone(&self.fwd_limit).try_acquire_owned() else {
+            log::debug!("-R 转发并发已达上限，拒绝 {host}:{port}");
+            return Ok(());
+        };
         tokio::spawn(async move {
+            let _permit = permit;
             if let Err(e) = bridge_local_tcp(channel, &host, port).await {
                 log::debug!("-R 桥接结束 {host}:{port}：{e}");
             }
@@ -345,10 +412,13 @@ pub(super) struct JumpHandler {
     sink: UiSink,
     /// 与目标主机共享的确认通道（跳板机先于目标询问，不并发）
     decision_rx: HostKeyDecision,
+    prompting: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl JumpHandler {
     async fn ask_trust(&mut self, fp: String, changed: bool) -> bool {
+        self.prompting.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _guard = PromptGuard(self.prompting.clone());
         self.sink.send(WorkerEvent::HostKeyPrompt {
             host: format!("{}:{} (jump)", self.host, self.port),
             fingerprint: fp,
@@ -571,12 +641,13 @@ where
         .await
         .map_err(auth_transport_error)?;
     let mut already_filled = false;
+    let mut empty_rounds = 0u32;
     loop {
         match resp {
             Resp::Success => return Ok(true),
             Resp::Failure { .. } => {
                 if handle.is_closed() {
-                    anyhow::bail!("disconnected");
+                    return Err(auth_transport_error(russh::Error::Disconnect));
                 }
                 return Ok(false);
             }
@@ -586,12 +657,23 @@ where
                 prompts,
             } => {
                 if prompts.is_empty() {
+                    empty_rounds += 1;
+                    if empty_rounds > 16 {
+                        anyhow::bail!(
+                            "{}",
+                            crate::i18n::tr(
+                                "服务端返回过多空认证请求，已中止",
+                                "Server sent too many empty auth prompts; aborted"
+                            )
+                        );
+                    }
                     resp = handle
                         .authenticate_keyboard_interactive_respond(Vec::new())
                         .await
                         .map_err(auth_transport_error)?;
                     continue;
                 }
+                empty_rounds = 0;
                 let echoes: Vec<bool> = prompts.iter().map(|p| p.echo).collect();
                 let answers = if auto_fill && should_autofill_kbd_password(already_filled, &echoes)
                 {
@@ -702,12 +784,19 @@ where
         } else {
             None
         };
-        if handle
+        match handle
             .authenticate_publickey_with(username, key, hash_alg, &mut agent)
-            .await?
-            .success()
+            .await
         {
-            return Ok(true);
+            Ok(res) if res.success() => return Ok(true),
+            Ok(_) => {}
+            Err(e) => {
+                if handle.is_closed() {
+                    return Err(e.into());
+                }
+                // 单把私钥签名失败（如未解锁的硬件令牌/旧 agent 不支持 SHA-512）不中止遍历，继续试后续密钥
+                log::debug!("ssh-agent 单把密钥认证失败，继续尝试下一把：{e}");
+            }
         }
     }
     Ok(false)
@@ -756,17 +845,39 @@ fn resolve_local_x11_blocking() -> Option<(u32, std::path::PathBuf, [u8; 16])> {
     #[cfg(unix)]
     {
         let display = std::env::var("DISPLAY").ok()?;
-        let (disp_n, screen) = parse_x11_display(&display)?;
-        let sock = std::path::PathBuf::from(format!("/tmp/.X11-unix/X{disp_n}"));
-        if !sock.exists() {
-            return None;
-        }
+        let (sock, screen) = if display.starts_with('/') {
+            // macOS XQuartz launchd Unix socket（如 /private/tmp/com.apple.launchd.xxx/org.xquartz:0）
+            let p = std::path::PathBuf::from(&display);
+            if p.exists() {
+                let screen = display
+                    .rsplit_once(':')
+                    .and_then(|(_, r)| r.split('.').nth(1))
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(0);
+                (p, screen)
+            } else {
+                return None;
+            }
+        } else {
+            let host = display.rsplit_once(':').map(|(h, _)| h)?;
+            if !host.is_empty() && host != "unix" {
+                // 远端 TCP DISPLAY 不得误连本机 /tmp/.X11-unix
+                return None;
+            }
+            let (disp_n, screen) = parse_x11_display(&display)?;
+            let sock = std::path::PathBuf::from(format!("/tmp/.X11-unix/X{disp_n}"));
+            if !sock.exists() {
+                return None;
+            }
+            (sock, screen)
+        };
         let real = x11_mit_cookie(&display)?;
         Some((screen, sock, real))
     }
 }
 
 /// `DISPLAY` 形如 `:0` / `:0.1` / `host:10.0` → `(display_number, screen)`。
+#[cfg(any(unix, test))]
 fn parse_x11_display(display: &str) -> Option<(u32, u32)> {
     let rest = display.rsplit_once(':').map(|(_, r)| r)?;
     if rest.is_empty() {
@@ -778,8 +889,9 @@ fn parse_x11_display(display: &str) -> Option<(u32, u32)> {
     Some((n, screen))
 }
 
+#[cfg(unix)]
 fn decode_hex_cookie(s: &str) -> Option<[u8; 16]> {
-    if s.len() != 32 {
+    if s.len() != 32 || !s.is_ascii() {
         return None;
     }
     let mut out = [0u8; 16];
@@ -795,6 +907,9 @@ fn cookie_hex(c: &[u8; 16]) -> String {
 
 fn random_x11_cookie() -> [u8; 16] {
     let mut b = [0u8; 16];
+    if getrandom::getrandom(&mut b).is_ok() {
+        return b;
+    }
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
         use std::io::Read;
         if f.read_exact(&mut b).is_ok() {
@@ -812,6 +927,7 @@ fn random_x11_cookie() -> [u8; 16] {
 }
 
 /// 从 `xauth list $DISPLAY` 取 16 字节 MIT-MAGIC-COOKIE-1。
+#[cfg(unix)]
 fn x11_mit_cookie(display: &str) -> Option<[u8; 16]> {
     let out = std::process::Command::new("xauth")
         .args(["list", display])
@@ -982,14 +1098,19 @@ fn lookup_remote_fwd(table: &RemoteFwdTable, addr: &str, port: u32) -> Option<(S
     None
 }
 
-/// 把 forwarded-tcpip 通道桥到本机 TCP 目标。
+/// 把 forwarded-tcpip 通道桥到本机 TCP 目标（带 10s 连接超时，避免半开目标长期占满任务）。
 async fn bridge_local_tcp(
     channel: Channel<client::Msg>,
     host: &str,
     port: u16,
 ) -> anyhow::Result<()> {
     let mut remote = channel.into_stream();
-    let mut local = tokio::net::TcpStream::connect((host, port)).await?;
+    let mut local = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::TcpStream::connect((host, port)),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("连接本机目标 {host}:{port} 超时"))??;
     tokio::io::copy_bidirectional(&mut remote, &mut local).await?;
     Ok(())
 }
@@ -1011,22 +1132,39 @@ where
     let mut resp = handle
         .authenticate_keyboard_interactive_start(username.to_string(), None)
         .await?;
+    let mut empty_rounds = 0u32;
     loop {
         match resp {
             Resp::Success => return Ok(true),
-            Resp::Failure { .. } => return Ok(false),
+            Resp::Failure { .. } => {
+                if handle.is_closed() {
+                    return Err(auth_transport_error(russh::Error::Disconnect));
+                }
+                return Ok(false);
+            }
             Resp::InfoRequest {
                 name,
                 instructions,
                 prompts,
             } => {
-                // 空提示组（部分服务器仅发指示信息）：直接回空响应推进
+                // 空提示组（部分服务器仅发指示信息）：直接回空响应推进（设上限防死循环）
                 if prompts.is_empty() {
+                    empty_rounds += 1;
+                    if empty_rounds > 16 {
+                        anyhow::bail!(
+                            "{}",
+                            crate::i18n::tr(
+                                "服务端返回过多空认证请求，已中止",
+                                "Server sent too many empty auth prompts; aborted"
+                            )
+                        );
+                    }
                     resp = handle
                         .authenticate_keyboard_interactive_respond(Vec::new())
                         .await?;
                     continue;
                 }
+                empty_rounds = 0;
                 sink.send(WorkerEvent::KbdPrompt {
                     name,
                     instructions,
@@ -1058,18 +1196,25 @@ pub(super) async fn connect(
     Option<Handle<JumpHandler>>,
     RemoteFwdTable,
     X11Slot,
+    McpForwardPathSlot,
     VecDeque<UiCommand>,
 )> {
     let config = Arc::new(client::Config {
-        inactivity_timeout: Some(Duration::from_secs(120)), // keepalive 30s × ~4；原 3600 时 TCP 黑洞最坏近 1h 才感知
+        // 放宽到 180s / 5×30s keepalive，容忍短时网络抖动；同时启用 TCP_NODELAY，
+        // 消除 MCP 握手/小包 JSON-RPC 在 Nagle + delayed-ACK 下的额外延迟。
+        inactivity_timeout: Some(Duration::from_secs(180)),
         keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 5,
+        nodelay: true,
         ..Default::default()
     });
 
     // 主机密钥确认通道：跳板机与目标主机共享（顺序询问，不并发）
     let decision_rx: HostKeyDecision = Arc::new(tokio::sync::Mutex::new(hostkey_rx));
+    let prompting = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let remote_fwds: RemoteFwdTable = Arc::new(Mutex::new(HashMap::new()));
     let x11: X11Slot = Arc::new(Mutex::new(None));
+    let mcp_forward_path: McpForwardPathSlot = Arc::new(Mutex::new(None));
     // 键盘交互等待期间到达的 Resize 等命令。认证函数只往这里追加。
     let mut cmd_prelude = VecDeque::new();
 
@@ -1083,8 +1228,11 @@ pub(super) async fn connect(
         // 与 ssh/mod.rs 里那个反向转发任务同一条件（见 `app::mcp_remote_enabled`）。通道进来时
         // `serve_forwarded` 还会再看一次开关，运行中关掉后已建立的连接也不再接。
         mcp_forward: crate::app::mcp_remote_enabled(),
+        mcp_forward_path: mcp_forward_path.clone(),
         session_uid,
         remote_fwds: remote_fwds.clone(),
+        fwd_limit: Arc::new(tokio::sync::Semaphore::new(128)),
+        prompting: prompting.clone(),
     };
 
     let (mut handle, jump_keep) = if let Some(jump) = &cfg.jump {
@@ -1098,10 +1246,14 @@ pub(super) async fn connect(
             port: jump.port,
             sink: sink.clone(),
             decision_rx: decision_rx.clone(),
+            prompting: prompting.clone(),
         };
-        let mut jhandle = with_connect_timeout(async {
-            Ok(client::connect(config.clone(), (jump.host.as_str(), jump.port), jhandler).await?)
-        })
+        let mut jhandle = with_connect_timeout(
+            async {
+                Ok(client::connect(config.clone(), (jump.host.as_str(), jump.port), jhandler).await?)
+            },
+            &prompting,
+        )
         .await?;
         if !authenticate(
             &mut jhandle,
@@ -1123,18 +1275,24 @@ pub(super) async fn connect(
             crate::i18n::Lang::Zh => format!("经跳板机连接 {}:{} …", cfg.host, cfg.port),
             crate::i18n::Lang::En => format!("Via jump to {}:{} …", cfg.host, cfg.port),
         }));
-        let handle = with_connect_timeout(async {
-            let ch = jhandle
-                .channel_open_direct_tcpip(cfg.host.clone(), cfg.port as u32, "127.0.0.1", 0)
-                .await?;
-            Ok(client::connect_stream(config, ch.into_stream(), target_handler).await?)
-        })
+        let handle = with_connect_timeout(
+            async {
+                let ch = jhandle
+                    .channel_open_direct_tcpip(cfg.host.clone(), cfg.port as u32, "127.0.0.1", 0)
+                    .await?;
+                Ok(client::connect_stream(config, ch.into_stream(), target_handler).await?)
+            },
+            &prompting,
+        )
         .await?;
         (handle, Some(jhandle))
     } else {
-        let handle = with_connect_timeout(async {
-            Ok(client::connect(config, (cfg.host.as_str(), cfg.port), target_handler).await?)
-        })
+        let handle = with_connect_timeout(
+            async {
+                Ok(client::connect(config, (cfg.host.as_str(), cfg.port), target_handler).await?)
+            },
+            &prompting,
+        )
         .await?;
         (handle, None)
     };
@@ -1160,7 +1318,7 @@ pub(super) async fn connect(
             )
         );
     }
-    Ok((handle, jump_keep, remote_fwds, x11, cmd_prelude))
+    Ok((handle, jump_keep, remote_fwds, x11, mcp_forward_path, cmd_prelude))
 }
 
 /// 打开带 PTY 的交互式 shell 通道。`forward_agent` 为真时请求 agent 转发；
@@ -1424,17 +1582,18 @@ pub(super) async fn exec_stream(
             }
             ChannelMsg::ExtendedData { data, ext: 1 } => {
                 if let Some(pre) = err_prefix {
-                    err_buf.extend_from_slice(&data);
-                    let mut start = 0;
-                    for (i, b) in err_buf.iter().enumerate() {
-                        if *b == b'\n' {
-                            if err_buf[start..i].starts_with(pre.as_bytes()) {
+                    // 每行只需保留至多 `pre.len()` 字节做前缀判定：内存严格有界，且单块多行不漏计。
+                    let want = pre.as_bytes();
+                    for &b in data.iter() {
+                        if b == b'\n' {
+                            if err_buf.starts_with(want) {
                                 end.err_lines += 1;
                             }
-                            start = i + 1;
+                            err_buf.clear();
+                        } else if err_buf.len() < want.len() {
+                            err_buf.push(b);
                         }
                     }
-                    err_buf.drain(..start);
                 }
             }
             ChannelMsg::Eof | ChannelMsg::Close => break,
@@ -1443,6 +1602,11 @@ pub(super) async fn exec_stream(
     }
     if !end.capped && !end.cancelled && !buf.is_empty() {
         on_line(&String::from_utf8_lossy(&buf));
+    }
+    if let Some(pre) = err_prefix {
+        if !err_buf.is_empty() && err_buf.starts_with(pre.as_bytes()) {
+            end.err_lines += 1;
+        }
     }
     Ok(end)
 }

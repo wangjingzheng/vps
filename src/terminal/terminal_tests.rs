@@ -1355,6 +1355,15 @@ const SPLIT_CORPUS: &[&[u8]] = &[
     b"\x1b[?2026lstray sync-off\r\n",
     // 真实 codex 同步帧（PTY 抓包，空闲转圈时的一整帧重绘）：整屏擦除 + 逐行清空 + 逐行重建
     b"\x1b[?2026h\x1b[1;1H\x1b[J\x1b[1;42H\x1b[0m\x1b[m\x1b[K\x1b[2;42H\x1b[0m\x1b[m\x1b[K\x1b[3;42H\x1b[0m\x1b[m\x1b[K\x1b[4;42H\x1b[0m\x1b[m\x1b[K\x1b[5;42H\x1b[0m\x1b[m\x1b[K\x1b[6;42H\x1b[0m\x1b[m\x1b[K\x1b[7;2H\x1b[0m\x1b[m\x1b[K\x1b[8;2H\x1b[0m\x1b[m\x1b[K\x1b[9;27H\x1b[0m\x1b[m\x1b[K\x1b[10;2H\x1b[0m\x1b[m\x1b[K\x1b[11;18H\x1b[0m\x1b[m\x1b[K\x1b[1;1H\x1b[2m\xe2\x95\xad\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x95\xae\x1b[2;1H\xe2\x94\x82 >_ \x1b[22m\x1b[1mOpenAI Codex\x1b[22m\x1b[2m\x1b[2m (v0.154.0)            \xe2\x94\x82\x1b[3;1H\xe2\x94\x82                                       \xe2\x94\x82\x1b[4;1H\xe2\x94\x82 model:     \x1b[3mloading\x1b[23m   \x1b[22m\x1b[;m/model\x1b[2m\x1b[;m to change \xe2\x94\x82\x1b[5;1H\xe2\x94\x82 directory: \x1b[22mloading\x1b[2m                    \xe2\x94\x82\x1b[6;1H\xe2\x95\xb0\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x94\x80\xe2\x95\xaf\x1b[7;1H\x1b[22m \x1b[8;1H \x1b[9;1H\x1b[1m\xe2\x80\xba\x1b[22m \x1b[2mAsk Codex to do anything\x1b[10;1H\x1b[22m \x1b[11;1H  \x1b[2m? for shortcuts\x1b[m\x1b[m\x1b[0m\x1b[1;1H\x1b[0 q\x1b[1;1H\x1b[2m\xe2\x95\xad\x1b[m\x1b[m\x1b[0m\x1b[9;3H\x1b[?25h\x1b[?2026l",
+    // 新增 TUI 序列拆包对拍覆盖：DECRQM / DECXCPR / DA2 / XTVERSION / XTWINOPS 18t / 复合 2026 /
+    // 链式 OSC 10/11/12 / tmux ST 透传 / APC / 未收尾 DCS+CSI / DECSCUSR / DECSTR / REP / SGR 4:3+58;2
+    b"\x1b[?2026$p\x1b[?1004$p\x1b[?2027$p\x1b[?6n\x1b[>c\x1b[>q\x1b[18t",
+    b"\x1b[?2026;25hcombined sync\r\n\x1b[?25;2026l",
+    b"\x1b]10;?;?;?\x1b\\\x1b]11;?\x07",
+    b"\x1bPtmux;\x1b\x1b]9;tmux st\x1b\x1b\\\x1b\\after tmux\r\n",
+    b"\x1b_Ga=q,i=1;AAAA\x1b\\after apc\r\n",
+    b"\x1bPstray\x1b[32mrecovered\x1b[0m\r\n",
+    b"\x1b[6 q\x1b[!pA\x1b[3b\x1b[4:3;58;2;255;0;0mcurly\x1b[0m\r\n",
 ];
 
 /// 只取**能真正弹给用户**的通知。
@@ -2660,14 +2669,22 @@ fn clear_split_between_2j_and_3j_still_clears_scrollback() {
     let history = t.history_text(100);
     assert!(!history.contains("line 0"), "分包后的 clear 没清掉回滚：{history:?}");
     assert!(history.contains("prompt$"));
-    // 单独一个 [3J（前面没有 [2J）不触发重建
+    // 单独一个 [3J（ED 3）：按 xterm 标准只清回滚缓冲，不抹可见屏内容、也不丢失终端模式
     let mut t = Terminal::new();
+    t.feed(b"\x1b[?1000h");
     for i in 0..30 {
         t.feed(format!("line {i}\r\n").as_bytes());
     }
-    t.feed(b"text");
+    t.feed(b"visible-text");
     t.feed(b"\x1b[3J");
-    assert!(t.history_text(100).contains("line 0"));
+    let history = t.history_text(100);
+    assert!(!history.contains("line 0"), "ED 3 应清空回滚历史：{history:?}");
+    assert!(history.contains("visible-text"), "ED 3 不应抹掉可见屏：{history:?}");
+    assert_eq!(
+        t.parser.screen().mouse_protocol_mode(),
+        vt100::MouseProtocolMode::PressRelease,
+        "ED 3 不应重建解析器或丢模式"
+    );
 }
 
 /// `clear` 重建解析器时要把旧模式带过去（鼠标上报、光标隐藏……），但那是「重建之前」的
@@ -3374,4 +3391,255 @@ fn legacy_mouse_release_keeps_modifier_bits() {
     let release = ui_frame(&mut t, &ctx, vec![ev(false)]);
     assert_eq!(press[3], 32 + 8, "按下：左键 + Alt");
     assert_eq!(release[3], 32 + 3 + 8, "释放：3 + Alt");
+}
+
+// -----------------------------------------------------------------------------
+// TUI 专项缺陷回归测试（VT100 仿真 / 查询 / 同步帧 / tmux OSC / 渲染配色）
+// -----------------------------------------------------------------------------
+
+#[test]
+fn vt100_rep_sgr_subparams_and_underline_color_do_not_corrupt_state() {
+    let mut t = Terminal::new();
+    // REP (CSI b) 重复上一字符
+    t.feed(b"=\x1b[4b");
+    assert!(t.screen_text().starts_with("====="), "REP 应重复 4 次等号");
+
+    // SGR 58（下划线色）及其参数绝不能把后续属性错当成普通 SGR（如 2=dim、5=blink）
+    let mut t = Terminal::new();
+    t.feed(b"\x1b[4:3;58;2;255;0;0;38:2::10:20:30;53;8mX");
+    let c = t.parser.screen().cell(0, 0).unwrap();
+    assert!(c.curly_underline(), "4:3 应开启波浪下划线");
+    assert!(!c.dim(), "58;2;... 的参数 2 不能误触发 dim");
+    assert!(!c.blink(), "58;5;... 不能误触发 blink");
+    assert_eq!(c.fgcolor(), vt100::Color::Rgb(10, 20, 30), "38:2::r:g:b 应解析为 TrueColor");
+    assert!(c.overline(), "SGR 53 应开启上划线");
+    assert!(c.hidden(), "SGR 8 应开启隐藏属性");
+
+    // Bold 与 Dim 相互独立，互不覆盖
+    let mut t = Terminal::new();
+    t.feed(b"\x1b[1;2mB\x1b[22mN");
+    let b = t.parser.screen().cell(0, 0).unwrap();
+    let n = t.parser.screen().cell(0, 1).unwrap();
+    assert!(b.bold() && b.dim(), "Bold 与 Dim 应可共存");
+    assert!(!n.bold() && !n.dim(), "SGR 22 应同时清除 Bold 与 Dim");
+}
+
+#[test]
+fn vt100_decstbm_il_dl_ri_ich_bce_and_alt_screen_isolation() {
+    let mut t = Terminal::new();
+    assert!(t.resize(20, 6));
+    // DECSTBM 应将光标归位到 (0,0)，并在区域外忽略 IL/DL/RI
+    t.feed(b"TOP\r\nR1\r\nR2\r\nR3\r\nR4\r\nBOT");
+    t.feed(b"\x1b[2;5r");
+    assert_eq!(t.parser.screen().cursor_position(), (0, 0), "DECSTBM 应归位光标");
+    // 光标在滚动区外（第 0 行）：IL 不应破坏滚动区或顶行
+    t.feed(b"\x1b[1L");
+    assert_eq!(t.parser.screen().cell(0, 0).unwrap().contents(), "T");
+    // ICH 超大参数不应 OOM / 卡死，且遵循 BCE 背景色
+    t.feed(b"\x1b[44m\x1b[65535@");
+    assert_eq!(t.parser.screen().cell(0, 0).unwrap().bgcolor(), vt100::Color::Idx(4));
+
+    // ?1049h/?1049l：主屏与备用屏的 saved_attrs 严格隔离，且重复 ?1049h 幂等
+    let mut t = Terminal::new();
+    t.feed(b"\x1b[32mMAIN\x1b[?1049h\x1b[31mALT\x1b7\x1b[?1049h\x1b[?1049lZ");
+    let z_pos = t.parser.screen().cursor_position();
+    let z = t.parser.screen().cell(z_pos.0, z_pos.1.saturating_sub(1)).unwrap();
+    assert_eq!(z.fgcolor(), vt100::Color::Idx(2), "退出备用屏后应恢复主屏绿色而非泄漏备用屏红色");
+}
+
+#[test]
+fn vt100_dec_special_graphics_decscusr_and_decstr() {
+    let mut t = Terminal::new();
+    // DEC Special Graphics：ESC ( 0 映射 q -> ─，x -> │，l -> ┌
+    t.feed(b"\x1b(0lqx\x1b(BA");
+    assert_eq!(t.parser.screen().cell(0, 0).unwrap().contents(), "┌");
+    assert_eq!(t.parser.screen().cell(0, 1).unwrap().contents(), "─");
+    assert_eq!(t.parser.screen().cell(0, 2).unwrap().contents(), "│");
+    assert_eq!(t.parser.screen().cell(0, 3).unwrap().contents(), "A");
+
+    // DECSCUSR 光标形状 + DECSTR 软复位
+    t.feed(b"\x1b[6 q");
+    assert_eq!(t.parser.screen().cursor_shape(), vt100::CursorShape::SteadyBar);
+    t.feed(b"\x1b[!p");
+    assert_eq!(t.parser.screen().cursor_shape(), vt100::CursorShape::Default);
+}
+
+#[test]
+fn queries_decrqm_da2_xtversion_cpr_decom_and_osc_st_replies() {
+    let mut t = Terminal::new();
+    assert!(t.resize(100, 30));
+    // DA2 / XTVERSION / CSI 18 t
+    assert_eq!(t.feed(b"\x1b[>c"), b"\x1b[>1;10;0c");
+    let xtv = String::from_utf8_lossy(&t.feed(b"\x1b[>q")).into_owned();
+    assert!(xtv.starts_with("\x1bP>|iShell ") && xtv.ends_with("\x1b\\"), "{xtv:?}");
+    assert_eq!(t.feed(b"\x1b[18t"), b"\x1b[8;30;100t");
+
+    // DECRQM（含 2026、1004、2004、未知模式）
+    t.feed(b"\x1b[?1004h\x1b[?2004h");
+    assert_eq!(t.feed(b"\x1b[?1004$p"), b"\x1b[?1004;1$y");
+    assert_eq!(t.feed(b"\x1b[?2004$p"), b"\x1b[?2004;1$y");
+    assert_eq!(t.feed(b"\x1b[?2026$p"), b"\x1b[?2026;2$y");
+    assert_eq!(t.feed(b"\x1b[?9999$p"), b"\x1b[?9999;0$y");
+
+    // DECOM 原点模式下的 CPR 与 DECXCPR
+    t.feed(b"\x1b[5;10r\x1b[?6h\x1b[2;3H");
+    assert_eq!(t.feed(b"\x1b[6n"), b"\x1b[2;3R");
+    assert_eq!(t.feed(b"\x1b[?6n"), b"\x1b[?2;3R");
+
+    // 链式 OSC 10;?;?;? 并沿用原查询终止符（ST vs BEL）
+    let st_reply = t.feed(b"\x1b]10;?;?;?\x1b\\");
+    let st_s = String::from_utf8_lossy(&st_reply);
+    assert!(st_s.contains("]10;rgb:") && st_s.contains("]11;rgb:") && st_s.contains("]12;rgb:"));
+    assert!(st_s.ends_with("\x1b\\") && !st_s.contains('\x07'), "ST 查询应回 ST：{st_s:?}");
+}
+
+#[test]
+fn combined_sync_2026_and_tmux_st_osc52_work_across_splits() {
+    // 复合参数 ESC[?2026;1004h（开启同步帧+焦点上报）与 ESC[?2026;25l（结束同步帧+隐藏光标）跨字节切分
+    let mut t = Terminal::new();
+    let seq = b"\x1b[?2026;1004hFRAME\x1b[?2026;25l";
+    for b in seq {
+        t.feed(&[*b]);
+    }
+    assert!(t.screen_text().contains("FRAME"));
+    assert!(t.parser.screen().focus_reporting(), "复合序列里的 1004h 应生效");
+    assert!(t.parser.screen().hide_cursor(), "复合序列里的 25l 应在帧末生效");
+
+    // tmux 透传内含 ST 终止的 OSC 52（双 ESC 转义 `\x1b\x1b\\`）+ 无 padding base64 + 空选择器
+    let tmux_osc52 = b"\x1bPtmux;\x1b\x1b]52;;aGVsbG8\x1b\x1b\\\x1b\\";
+    assert_eq!(osc::parse_osc52(tmux_osc52, 0), vec!["hello".to_string()]);
+}
+
+#[test]
+fn dim_reduces_contrast_on_light_theme_and_history_nav_falls_back() {
+    use super::paint::cell_format;
+    use super::theme::TermColors;
+
+    // 浅色主题（Paper = 2）下 SGR 2 (dim) 应向浅背景混合（亮度升高、对比度降低），而不是变更黑
+    let light = TermColors::by_index(2);
+    let mut p = vt100::Parser::new(4, 20, 0);
+    p.process(b"N\x1b[2mD");
+    let font = egui::FontId::monospace(14.0);
+    let normal_fg = cell_format(p.screen().cell(0, 0).unwrap(), &font, &light).color;
+    let dim_fg = cell_format(p.screen().cell(0, 1).unwrap(), &font, &light).color;
+    assert!(
+        dim_fg.r() > normal_fg.r() && dim_fg.r() < light.bg.r(),
+        "浅色主题下 dim 应介于默认字色与浅底色之间：normal={normal_fg:?} dim={dim_fg:?} bg={:?}",
+        light.bg
+    );
+
+    // 本地前缀历史无匹配时，Up 应回退透传 `\x1b[A` 并放弃影子跟踪，防止后续回写错位
+    let mut t = Terminal::new();
+    t.input_line = "no-such-prefix".into();
+    t.hist = None;
+    assert_eq!(t.history_nav(true), b"\x1b[A");
+    assert!(t.input_untracked, "透传远端方向键后必须 untrack_input_line");
+}
+
+/// H6 回归：长 Emoji ZWJ 序列（≥17 字节，如 `👩🏽‍🤝‍👩🏽`）及非 Emoji ZWJ 文本不得吞掉整行后续字符。
+#[test]
+fn long_zwj_emoji_and_non_emoji_zwj_never_swallow_following_text() {
+    let mut p = vt100::Parser::new(4, 40, 0);
+    p.process("👩🏽‍🤝‍👩🏽 hello\r\nfoo\u{200D} bar".as_bytes());
+    let row0 = p.screen().rows(0, 40).next().unwrap();
+    let row1 = p.screen().rows(0, 40).nth(1).unwrap();
+    assert!(row0.contains("hello"), "长 ZWJ Emoji 吞掉了后续文本：{row0:?}");
+    assert!(row1.contains("bar"), "非 Emoji ZWJ 吞掉了后续文本：{row1:?}");
+}
+
+/// M1 & L2 回归：scrollback 为 0 时 clear 也必须清空陈旧 OSC 8 与选区；超长链式 OSC 10 查询不得截断回绕。
+#[test]
+fn clear_on_zero_scrollback_clears_osc8_and_chained_osc10_never_wraps() {
+    let mut t = Terminal::new();
+    t.feed(b"\x1b]8;;https://example.com\x07link\x1b]8;;\x07");
+    t.sel_anchor = Some((0, 0));
+    t.sel_cursor = Some((0, 3));
+    assert!(!t.osc8_spans.is_empty());
+    t.feed(b"\x1b[H\x1b[2J\x1b[3J");
+    assert!(t.osc8_spans.is_empty(), "scrollback=0 时 clear 未清理 OSC 8 链接");
+    assert!(t.sel_anchor.is_none(), "scrollback=0 时 clear 未清理选区");
+
+    let mut payload = b"\x1b]10;?".to_vec();
+    for _ in 0..300 {
+        payload.extend_from_slice(b";?");
+    }
+    payload.push(0x07);
+    let replies = t.feed(&payload);
+    let count = replies.windows(3).filter(|w| *w == b"\x1b]1").count();
+    assert_eq!(count, 3, "链式 OSC 10 查询最多应回答 10/11/12 三项：{count}");
+}
+
+/// 回归：未收尾的 DCS/APC 后紧跟彩色提示符或 ESC c 必须立即恢复可见；超 1 MiB 的 sixel 不得泄露乱码；
+/// 独立 ED 2（Ctrl-L）保留回滚选区与链接；默认关闭 ?2027 与 wcwidth 一致。
+#[test]
+fn unterminated_dcs_recovers_large_sixel_no_garbage_and_ed2_preserves_scrollback() {
+    // 1) 未收尾 ESC P 后，下一包彩色提示符 / ESC c 均可见
+    let mut t = Terminal::new();
+    t.feed(b"\x1bP");
+    t.feed(b"\x1b[32mhello\x1b[0m");
+    assert!(
+        t.parser.screen().contents().contains("hello"),
+        "未收尾 ESC P 后彩色提示符不可见"
+    );
+
+    let mut t2 = Terminal::new();
+    t2.feed(b"\x1bP");
+    t2.feed(b"\x1bchello");
+    assert!(
+        t2.parser.screen().contents().contains("hello"),
+        "未收尾 ESC P 后 ESC c 重置不可见"
+    );
+
+    let mut t3 = Terminal::new();
+    t3.feed(b"\x1b_Gpartial");
+    t3.feed(b"\x1b[0mvisible");
+    assert!(
+        t3.parser.screen().contents().contains("visible"),
+        "未收尾 APC 后 CSI 输出不可见"
+    );
+
+    // 2) >1 MiB sixel 越过 1 MiB 缓冲上限后剩余负载也不得泄露乱码到屏幕
+    let mut t4 = Terminal::new();
+    t4.feed(b"\x1bPq");
+    let chunk = vec![b'#'; 64 * 1024];
+    for _ in 0..20 {
+        t4.feed(&chunk); // 1.28 MiB
+    }
+    t4.feed(b"\x1b\\clean_ok");
+    let screen_text = t4.parser.screen().contents();
+    assert!(screen_text.contains("clean_ok"));
+    assert!(
+        !screen_text.contains("###"),
+        "超 1 MiB sixel 剩余负载泄露为屏幕乱码"
+    );
+
+    // 3) 独立 ED 2 保留回滚历史里的选区与 OSC 8 链接，但清除可见视口里的
+    let mut t5 = Terminal::new();
+    t5.resize(40, 4);
+    t5.feed(b"\x1b]8;;https://old.example\x07oldlink\x1b]8;;\x07\r\n");
+    for _ in 0..8 {
+        t5.feed(b"filler\r\n");
+    }
+    assert_eq!(t5.osc8_spans.len(), 1);
+    t5.sel_anchor = Some((0, 0));
+    t5.sel_cursor = Some((0, 5));
+    t5.feed(b"\x1b[2J");
+    assert_eq!(
+        t5.osc8_spans.len(),
+        1,
+        "独立 ED 2 不应清掉回滚历史中的 OSC 8 链接"
+    );
+    assert!(
+        t5.sel_anchor.is_some(),
+        "独立 ED 2 不应清掉回滚历史中的选区"
+    );
+
+    // 4) 默认关闭 ?2027（与 POSIX wcwidth 一致）；显式开启 ?2027h 后才合并 Emoji ZWJ，且不合并天城文 ZWJ
+    let mut p = vt100::Parser::new(4, 40, 0);
+    p.process("👍🏽".as_bytes());
+    assert_eq!(p.screen().cursor_position(), (0, 4));
+    let mut p2 = vt100::Parser::new(4, 40, 0);
+    p2.process(b"\x1b[?2027h");
+    p2.process("👍🏽".as_bytes());
+    assert_eq!(p2.screen().cursor_position(), (0, 2));
 }

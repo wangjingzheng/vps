@@ -48,27 +48,41 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             11 => self.screen.vt(),
             12 => self.screen.ff(),
             13 => self.screen.cr(),
-            // we don't implement shift in/out alternate character sets, but
-            // it shouldn't count as an "error"
-            14 | 15 => {}
+            14 => self.screen.shift_out(),
+            15 => self.screen.shift_in(),
             _ => self.callbacks.unhandled_control(&mut self.screen, b),
         }
     }
 
     fn esc_dispatch(&mut self, intermediates: &[u8], _ignore: bool, b: u8) {
-        if let Some(i) = intermediates.first() {
-            self.callbacks.unhandled_escape(
-                &mut self.screen,
-                Some(*i),
-                intermediates.get(1).copied(),
-                b,
-            );
-        } else {
-            match b {
+        match intermediates {
+            [b'('] => match b {
+                b'0' => self.screen.set_g0_acs(true),
+                b'B' | b'A' => self.screen.set_g0_acs(false),
+                _ => self.callbacks.unhandled_escape(
+                    &mut self.screen,
+                    Some(b'('),
+                    None,
+                    b,
+                ),
+            },
+            [b')'] => match b {
+                b'0' => self.screen.set_g1_acs(true),
+                b'B' | b'A' => self.screen.set_g1_acs(false),
+                _ => self.callbacks.unhandled_escape(
+                    &mut self.screen,
+                    Some(b')'),
+                    None,
+                    b,
+                ),
+            },
+            [] => match b {
                 b'7' => self.screen.decsc(),
                 b'8' => self.screen.decrc(),
                 b'=' => self.screen.deckpam(),
                 b'>' => self.screen.deckpnm(),
+                b'D' => self.screen.ind(),
+                b'E' => self.screen.nel(),
                 b'M' => self.screen.ri(),
                 b'c' => self.screen.ris(),
                 b'g' => self.callbacks.visual_bell(&mut self.screen),
@@ -80,6 +94,14 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                         b,
                     );
                 }
+            },
+            _ => {
+                self.callbacks.unhandled_escape(
+                    &mut self.screen,
+                    intermediates.first().copied(),
+                    intermediates.get(1).copied(),
+                    b,
+                );
             }
         }
     }
@@ -104,13 +126,22 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
             None => match c {
                 '@' => self.screen.ich(canonicalize_params_1(params, 1)),
                 'A' => self.screen.cuu(canonicalize_params_1(params, 1)),
-                'B' => self.screen.cud(canonicalize_params_1(params, 1)),
-                'C' => self.screen.cuf(canonicalize_params_1(params, 1)),
+                'B' | 'e' => {
+                    self.screen.cud(canonicalize_params_1(params, 1));
+                }
+                'C' | 'a' => {
+                    self.screen.cuf(canonicalize_params_1(params, 1));
+                }
                 'D' => self.screen.cub(canonicalize_params_1(params, 1)),
                 'E' => self.screen.cnl(canonicalize_params_1(params, 1)),
                 'F' => self.screen.cpl(canonicalize_params_1(params, 1)),
-                'G' => self.screen.cha(canonicalize_params_1(params, 1)),
-                'H' => self.screen.cup(canonicalize_params_2(params, 1, 1)),
+                'G' | '`' => {
+                    self.screen.cha(canonicalize_params_1(params, 1));
+                }
+                'H' | 'f' => {
+                    self.screen.cup(canonicalize_params_2(params, 1, 1));
+                }
+                'I' => self.screen.cht(canonicalize_params_1(params, 1)),
                 'J' => self
                     .screen
                     .ed(canonicalize_params_1(params, 0), unhandled),
@@ -123,12 +154,19 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                 'S' => self.screen.su(canonicalize_params_1(params, 1)),
                 'T' => self.screen.sd(canonicalize_params_1(params, 1)),
                 'X' => self.screen.ech(canonicalize_params_1(params, 1)),
+                'Z' => self.screen.cbt(canonicalize_params_1(params, 1)),
+                'b' => self.screen.rep(canonicalize_params_1(params, 1)),
                 'd' => self.screen.vpa(canonicalize_params_1(params, 1)),
                 'm' => self.screen.sgr(params, unhandled),
-                'r' => self.screen.decstbm(canonicalize_params_decstbm(
-                    params,
-                    self.screen.grid().size(),
-                )),
+                'r' => {
+                    let (top, bottom, explicit) = canonicalize_params_decstbm(
+                        params,
+                        self.screen.grid().size(),
+                    );
+                    self.screen.decstbm((top, bottom), explicit);
+                }
+                's' if params.is_empty() => self.screen.decsc(),
+                'u' if params.is_empty() => self.screen.decrc(),
                 't' => {
                     let mut params_iter = params.iter();
                     let op =
@@ -183,6 +221,12 @@ impl<CB: crate::callbacks::Callbacks> vte::Perform for WrappedScreen<CB> {
                     );
                 }
             },
+            Some(b' ') if c == 'q' => {
+                self.screen.decscusr(canonicalize_params_1(params, 0));
+            }
+            Some(b'!') if c == 'p' => {
+                self.screen.decstr();
+            }
             Some(i) => {
                 self.callbacks.unhandled_csi(
                     &mut self.screen,
@@ -265,13 +309,17 @@ fn canonicalize_params_2(
 fn canonicalize_params_decstbm(
     params: &vte::Params,
     size: crate::grid::Size,
-) -> (u16, u16) {
+) -> (u16, u16, bool) {
     let mut iter = params.iter();
-    let top = iter.next().map_or(0, |x| *x.first().unwrap_or(&0));
-    let top = if top == 0 { 1 } else { top };
+    let raw_top = iter.next().and_then(|x| x.first().copied()).unwrap_or(0);
+    let raw_bottom = iter.next().and_then(|x| x.first().copied()).unwrap_or(0);
+    let explicit = raw_top != 0 || raw_bottom != 0;
+    let top = if raw_top == 0 { 1 } else { raw_top };
+    let bottom = if raw_bottom == 0 {
+        size.rows
+    } else {
+        raw_bottom
+    };
 
-    let bottom = iter.next().map_or(0, |x| *x.first().unwrap_or(&0));
-    let bottom = if bottom == 0 { size.rows } else { bottom };
-
-    (top, bottom)
+    (top, bottom, explicit)
 }

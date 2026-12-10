@@ -49,12 +49,15 @@ impl ConnectForm {
                             .clicked()
                         {
                             if i < self.saved.len() {
-                                self.saved.remove(i);
+                                let removed = self.saved.remove(i);
                                 if let Err(e) = store::save(&self.saved) {
+                                    self.saved.insert(i, removed);
                                     self.error = Some(e);
+                                } else {
+                                    self.error = None;
+                                    self.sel = None;
                                 }
                             }
-                            self.sel = None;
                             close = true;
                         }
                         if ui

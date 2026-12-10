@@ -164,6 +164,7 @@ impl App {
                         zoom: 0.0,
                         cache: Vec::new(),
                         pending: std::collections::HashSet::new(),
+                        failed: std::collections::HashSet::new(),
                         flip_at: 0.0,
                         search: String::new(),
                         search_open: false,
@@ -260,12 +261,20 @@ impl App {
                     .iter_mut()
                     .find(|t| t.uid == uid && t.editor.path == path)
                 {
-                    if let Some(DocKind::Pdf { cache, pending, .. }) = &mut t.doc {
+                    if let Some(DocKind::Pdf {
+                        cache,
+                        pending,
+                        failed,
+                        ..
+                    }) = &mut t.doc
+                    {
                         pending.remove(&page);
                         if data.is_empty() {
+                            failed.insert(page);
                             continue;
                         }
                         if let Ok(img) = image::load_from_memory(&data) {
+                            failed.remove(&page);
                             let rgba = img.to_rgba8();
                             let size = [rgba.width() as usize, rgba.height() as usize];
                             let color =
@@ -281,6 +290,8 @@ impl App {
                             while cache.len() > 6 {
                                 let _ = cache.remove(0);
                             }
+                        } else {
+                            failed.insert(page);
                         }
                     }
                 }

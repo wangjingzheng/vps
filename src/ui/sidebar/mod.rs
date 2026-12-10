@@ -18,7 +18,7 @@ use widgets::{disk_row, gpu_meter, kv, kv_copy, meter_row, pct, rate_chip, secti
 pub fn show(
     ui: &mut egui::Ui,
     info: Option<&SysInfo>,
-    hist: &NetHistory,
+    hist: &mut NetHistory,
     selected_nic: &mut String,
     sort_mem: &mut bool,
     proc_click: &mut Option<(u32, egui::Pos2)>,
@@ -116,16 +116,11 @@ pub fn show(
 
             // —— 网络（可选网卡，显示实时上下行） ——
             section(ui, icon::WIFI_HIGH, tr("网络", "Network"));
-            // 选中网卡的速率（空=全部之和）
-            let (rx, tx) = if selected_nic.is_empty() {
-                (info.net_rx_bps, info.net_tx_bps)
-            } else {
-                info.nets
-                    .iter()
-                    .find(|n| &n.name == selected_nic)
-                    .map(|n| (n.rx_bps, n.tx_bps))
-                    .unwrap_or((info.net_rx_bps, info.net_tx_bps))
-            };
+            let prev_nic = selected_nic.clone();
+            // 若曾选中的网卡已从远端消失（如容器/VPN 网卡下线），自动回退到「全部」
+            if !selected_nic.is_empty() && !info.nets.iter().any(|n| &n.name == selected_nic) {
+                selected_nic.clear();
+            }
             // 网卡选择（单独一行，右对齐；压缩内边距，视觉更轻盈）
             ui.horizontal(|ui| {
                 ui.label(
@@ -151,6 +146,19 @@ pub fn show(
                         });
                 });
             });
+            if *selected_nic != prev_nic {
+                hist.clear();
+            }
+            // 选中网卡的速率（空=全部之和）
+            let (rx, tx) = if selected_nic.is_empty() {
+                (info.net_rx_bps, info.net_tx_bps)
+            } else {
+                info.nets
+                    .iter()
+                    .find(|n| &n.name == selected_nic)
+                    .map(|n| (n.rx_bps, n.tx_bps))
+                    .unwrap_or((info.net_rx_bps, info.net_tx_bps))
+            };
             // 上下行速率：左右两枚等宽小卡，与折线图同风格；图标色即曲线颜色（兼作图例）
             {
                 let (row, _) = ui.allocate_exact_size(

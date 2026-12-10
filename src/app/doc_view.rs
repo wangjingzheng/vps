@@ -10,6 +10,10 @@ use crate::theme::Palette;
 /// PDF：底部工具栏（与编辑器状态栏同款）+ 单页视图；滚动到页底继续滚自动翻下页。
 /// Word：重排阅读视图，块高度缓存 + 视口裁剪（长文档只渲染可见部分）。
 pub(crate) fn doc_view(ui: &mut egui::Ui, tab: &mut EditorTab) {
+    ui.push_id(tab.text_id, |ui| doc_view_inner(ui, tab));
+}
+
+fn doc_view_inner(ui: &mut egui::Ui, tab: &mut EditorTab) {
     use egui_phosphor::regular as icon;
     let path = tab.editor.path.clone();
     let fname = tab.editor.filename();
@@ -22,6 +26,7 @@ pub(crate) fn doc_view(ui: &mut egui::Ui, tab: &mut EditorTab) {
             zoom,
             cache,
             pending,
+            failed,
             flip_at,
             search,
             search_open,
@@ -209,22 +214,26 @@ pub(crate) fn doc_view(ui: &mut egui::Ui, tab: &mut EditorTab) {
                         });
                     });
                 });
-            // 键盘翻页
-            if ui.input(|i| i.key_pressed(egui::Key::PageUp) || i.key_pressed(egui::Key::ArrowLeft))
-            {
-                *cur = cur.saturating_sub(1).max(1);
+            // 键盘翻页（搜索输入框聚焦时让位给光标移动）
+            if !ui.ctx().egui_wants_keyboard_input() {
+                if ui.input(|i| {
+                    i.key_pressed(egui::Key::PageUp) || i.key_pressed(egui::Key::ArrowLeft)
+                }) {
+                    *cur = cur.saturating_sub(1).max(1);
+                }
+                if ui.input(|i| {
+                    i.key_pressed(egui::Key::PageDown) || i.key_pressed(egui::Key::ArrowRight)
+                }) {
+                    *cur = (*cur + 1).min(*pages);
+                }
             }
-            if ui.input(|i| {
-                i.key_pressed(egui::Key::PageDown) || i.key_pressed(egui::Key::ArrowRight)
-            }) {
-                *cur = (*cur + 1).min(*pages);
-            }
-            // 请求当前页 ± 1（缺页且不在途才发）
+            // 请求当前页 ± 1（缺页、不在途且未标记失败才发）
             for p in [*cur, cur.saturating_sub(1), *cur + 1] {
                 if p >= 1
                     && p <= *pages
                     && !cache.iter().any(|(cp, _, _)| *cp == p)
                     && !pending.contains(&p)
+                    && !failed.contains(&p)
                 {
                     pending.insert(p);
                     let _ = tab.cmd_tx.send(UiCommand::PdfPage {
@@ -234,9 +243,9 @@ pub(crate) fn doc_view(ui: &mut egui::Ui, tab: &mut EditorTab) {
                     });
                 }
             }
-            // 页面内容：每页独立滚动状态（id_salt 页码 → 翻页自动回顶）
+            // 页面内容：每页按 (tab.text_id, 页码) 独立滚动状态（避免多 PDF 标签串台）
             let out = egui::ScrollArea::both()
-                .id_salt(*cur)
+                .id_salt((tab.text_id, *cur))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if let Some((_, tex, size)) = cache.iter().find(|(p, _, _)| *p == *cur) {
@@ -251,6 +260,22 @@ pub(crate) fn doc_view(ui: &mut egui::Ui, tab: &mut EditorTab) {
                             ui.add_space(8.0);
                             ui.add(egui::Image::new((tex.id(), egui::vec2(w, h))));
                             ui.add_space(8.0);
+                        });
+                    } else if failed.contains(cur) {
+                        ui.add_space(40.0);
+                        ui.vertical_centered(|ui| {
+                            ui.label(
+                                RichText::new(crate::i18n::tr(
+                                    "该页渲染失败（远端 pdftoppm 出错或图像损坏）",
+                                    "Failed to render page (remote pdftoppm error or corrupt image)",
+                                ))
+                                .color(Palette::DANGER)
+                                .size(12.0),
+                            );
+                            ui.add_space(8.0);
+                            if ui.button(crate::i18n::tr("重试", "Retry")).clicked() {
+                                failed.remove(cur);
+                            }
                         });
                     } else {
                         ui.add_space(40.0);
@@ -439,6 +464,7 @@ pub(crate) fn doc_view(ui: &mut egui::Ui, tab: &mut EditorTab) {
                     });
                 });
             egui::ScrollArea::vertical()
+                .id_salt(tab.text_id)
                 .auto_shrink([false, false])
                 .show_viewport(ui, |ui, vp| {
                     // 左对齐内容列 + 两侧留白居中（不能用 vertical_centered——它会把每个

@@ -389,10 +389,8 @@ pub(super) fn editor_window_frame(vctx: &egui::Context, ed: &mut EditorState) {
                 }
             });
 
-        if let Some(i) = activate {
-            ed.active = i;
-        }
-        // 状态栏「跟随」/「只读→可编辑」按钮请求（editor.rs 置位，这里消费）
+        // 状态栏「跟随」/「只读→可编辑」按钮请求与 Ctrl+S 均作用于本帧实际渲染的 active 标签，
+        // 必须在切换 `activate` 之前消费，避免同帧点另一标签时误保存到新标签上。
         {
             let active = ed.active;
             if let Some(t) = ed.tabs.get_mut(active) {
@@ -459,6 +457,9 @@ pub(super) fn editor_window_frame(vctx: &egui::Context, ed: &mut EditorState) {
                 }
             }
         }
+        if let Some(i) = activate {
+            ed.active = i;
+        }
         if let Some(i) = close_tab {
             // 脏标签：先弹确认（保存并关闭 / 不保存 / 取消）；干净标签直接关
             if ed.tabs.get(i).map(|t| t.editor.dirty()).unwrap_or(false) {
@@ -467,13 +468,20 @@ pub(super) fn editor_window_frame(vctx: &egui::Context, ed: &mut EditorState) {
                 ed.remove_tab_at(vctx, i);
             }
         }
-        // 脏标签关闭确认
+        // 脏标签关闭确认：若在途保存刚完成导致该标签已干净，直接兑现关闭意图，避免残留陈旧「有未保存修改」弹框。
+        if let Some(ti) = ed.confirm_tab_index() {
+            if !ed.tabs.get(ti).is_some_and(|t| t.editor.dirty()) {
+                ed.close_tab_confirm = None;
+                ed.remove_tab_at(vctx, ti);
+            }
+        }
         if let Some(ti) = ed.confirm_tab_index() {
             let name = ed
                 .tabs
                 .get(ti)
                 .map(|t| t.editor.filename())
                 .unwrap_or_default();
+            let readonly = ed.tabs.get(ti).is_some_and(|t| t.editor.is_readonly());
             let mut decision = 0u8; // 1=保存并关闭 2=不保存关闭 3=取消
             egui::Modal::new(egui::Id::new("editor_tab_close_modal")).show(vctx, |ui| {
                 ui.set_width(330.0);
@@ -495,7 +503,8 @@ pub(super) fn editor_window_frame(vctx: &egui::Context, ed: &mut EditorState) {
                 ui.horizontal(|ui| {
                     ui.add_space(((ui.available_width() - total) / 2.0).max(0.0));
                     if ui
-                        .add(
+                        .add_enabled(
+                            !readonly,
                             egui::Button::new(
                                 RichText::new(crate::i18n::tr("保存并关闭", "Save & close"))
                                     .color(egui::Color32::WHITE),
@@ -503,6 +512,10 @@ pub(super) fn editor_window_frame(vctx: &egui::Context, ed: &mut EditorState) {
                             .fill(Palette::ACCENT)
                             .min_size(egui::vec2(bw, 0.0)),
                         )
+                        .on_disabled_hover_text(crate::i18n::tr(
+                            "只读模式（或有损解码）禁止保存，请先解锁或选择「不保存」",
+                            "Read-only (or lossy-decoded) file cannot be saved; unlock first or discard",
+                        ))
                         .clicked()
                     {
                         decision = 1;
@@ -533,25 +546,27 @@ pub(super) fn editor_window_frame(vctx: &egui::Context, ed: &mut EditorState) {
             if decision != 0 {
                 if decision == 1 {
                     // 保存并关闭：发出保存后**不立即关闭**——等 FileSaved 确认才移除标签；
-                    // 失败/冲突则保留标签（否则本地修改的唯一副本会随标签一起消失）
+                    // 只读/有损解码/Follow 标签绝不能绕过只读门控写回远端。
                     if let Some(t) = ed.tabs.get_mut(ti) {
-                        if !t.is_saving() {
-                            t.begin_save(true); // 保存中，且完成后关闭（先分配 save_op / 超时截止）
-                            let _ = t.cmd_tx.send(UiCommand::WriteFile {
-                                id: t.save_op,
-                                path: t.editor.path.clone(),
-                                content: t.editor.content.clone(),
-                                encoding: t.editor.encoding().to_string(),
-                                eol: t.editor.eol(),
-                                expect_mtime: t.editor.mtime(),
-                                force: false,
-                            });
-                            t.save_at = Some(vctx.input(|i| i.time));
-                            t.save_done_at = None;
-                            t.save_done = 0;
-                            t.save_total = 0;
-                        } else {
-                            t.request_close_on_saved(); // 已在保存中：标记完成后关闭（当前在途保存确认时处理）
+                        if !t.editor.is_readonly() {
+                            if !t.is_saving() {
+                                t.begin_save(true); // 保存中，且完成后关闭（先分配 save_op / 超时截止）
+                                let _ = t.cmd_tx.send(UiCommand::WriteFile {
+                                    id: t.save_op,
+                                    path: t.editor.path.clone(),
+                                    content: t.editor.content.clone(),
+                                    encoding: t.editor.encoding().to_string(),
+                                    eol: t.editor.eol(),
+                                    expect_mtime: t.editor.mtime(),
+                                    force: false,
+                                });
+                                t.save_at = Some(vctx.input(|i| i.time));
+                                t.save_done_at = None;
+                                t.save_done = 0;
+                                t.save_total = 0;
+                            } else {
+                                t.request_close_on_saved(); // 已在保存中：标记完成后关闭（当前在途保存确认时处理）
+                            }
                         }
                     }
                 }

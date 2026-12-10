@@ -79,8 +79,43 @@ pub(crate) fn encode_for_save(
 ///
 /// 只看「末尾」：块中间真正的坏字节照常按替换字符输出，不然会永远留着不放。
 pub(crate) fn tail_carry_len(enc: &'static encoding_rs::Encoding, bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    // UTF-16BE / UTF-16LE 按 2 字节码元切分：不能按单字节 `b'\r'` 判断（UTF-16BE 中「不」= 4E 0D
+    // 尾字节恰好是 0x0D，劈开 1 字节会让后续整条流错位永久乱码）；同时留住奇数尾字节、孤立高代理项与 16-bit \r。
+    if enc == encoding_rs::UTF_16BE || enc == encoding_rs::UTF_16LE {
+        let odd = bytes.len() % 2;
+        let even = bytes.len() - odd;
+        if even >= 2 {
+            let unit = if enc == encoding_rs::UTF_16BE {
+                u16::from_be_bytes([bytes[even - 2], bytes[even - 1]])
+            } else {
+                u16::from_le_bytes([bytes[even - 2], bytes[even - 1]])
+            };
+            if unit == 0x000D || (0xD800..=0xDBFF).contains(&unit) {
+                return odd + 2;
+            }
+        }
+        return odd;
+    }
     if bytes.last() == Some(&b'\r') {
         return 1;
+    }
+    // UTF-8 直接看尾部最后一个前导字节：O(1)，且不受块前部已有坏字节或合法字面 U+FFFD 干扰。
+    if enc == encoding_rs::UTF_8 {
+        let mut i = bytes.len();
+        let min_i = bytes.len().saturating_sub(3);
+        while i > min_i {
+            i -= 1;
+            if bytes[i] & 0xC0 != 0x80 {
+                return match std::str::from_utf8(&bytes[i..]) {
+                    Err(e) if e.error_len().is_none() => bytes.len() - i,
+                    _ => 0,
+                };
+            }
+        }
+        return 0;
     }
     let ends_broken = |b: &[u8]| {
         let (text, had_errors) = enc.decode_without_bom_handling(b);

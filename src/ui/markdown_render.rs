@@ -228,7 +228,8 @@ fn render_block(ui: &mut egui::Ui, bi: usize, block: &Block, code_cache: &mut Op
         ui.add_space(if heading <= 2 { 10.0 } else { 5.0 });
     }
     let left = ui.cursor().left();
-    let pad = block.quote as f32 * QUOTE_PAD + block.indent as f32 * INDENT;
+    let pad = (block.quote as f32 * QUOTE_PAD + block.indent as f32 * INDENT)
+        .min((ui.available_width() - 60.0).max(0.0));
     let row = ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(pad);
@@ -271,7 +272,7 @@ fn render_block(ui: &mut egui::Ui, bi: usize, block: &Block, code_cache: &mut Op
                 if matches!(*heading, 1 | 2) {
                     ui.add_space(1.0);
                     let (r, _) = ui.allocate_exact_size(
-                        egui::vec2(ui.available_width().floor(), 1.0),
+                        egui::vec2(ui.available_width().floor().max(40.0), 1.0),
                         Sense::hover(),
                     );
                     ui.painter()
@@ -287,7 +288,7 @@ fn render_block(ui: &mut egui::Ui, bi: usize, block: &Block, code_cache: &mut Op
                     .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         // 代码不折行：超宽时块内横向滚动
-                        ui.set_width(ui.available_width().floor());
+                        ui.set_width(ui.available_width().floor().max(40.0));
                         egui::ScrollArea::horizontal()
                             .id_salt(("md_code_scroll", bi))
                             .show(ui, |ui| {
@@ -298,7 +299,7 @@ fn render_block(ui: &mut egui::Ui, bi: usize, block: &Block, code_cache: &mut Op
             Kind::Table { head, rows } => table(ui, bi, head, rows),
             Kind::Rule => {
                 let (r, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width().floor(), 9.0),
+                    egui::vec2(ui.available_width().floor().max(40.0), 9.0),
                     Sense::hover(),
                 );
                 ui.painter()

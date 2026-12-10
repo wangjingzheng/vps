@@ -7,6 +7,7 @@ mod table;
 mod toolbar;
 
 pub(super) use helpers::{valid_move_srcs, DragPaths};
+pub(super) use table::list_focus_id;
 #[cfg(test)]
 pub(super) use table::sort_entries;
 
@@ -14,9 +15,10 @@ pub(super) fn file_list(
     ui: &mut egui::Ui,
     state: &mut FilePanelState,
     has_clip: bool,
+    panel_rect: egui::Rect,
     actions: &mut Vec<FileAction>,
 ) {
     toolbar::toolbar(ui, state, actions);
     ui.separator();
-    table::file_table(ui, state, has_clip, actions);
+    table::file_table(ui, state, has_clip, panel_rect, actions);
 }

@@ -2,13 +2,22 @@ use std::path::PathBuf;
 
 pub(super) fn config_dir() -> Option<PathBuf> {
     // Windows: %APPDATA%\ishell；类 Unix：$HOME/.config/ishell
+    // 过滤空环境变量并要求绝对路径，避免 `HOME=""` 退化为当前工作目录下的相对路径 `./.config/ishell`
     #[cfg(windows)]
     {
-        std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("ishell"))
+        std::env::var_os("APPDATA")
+            .filter(|a| !a.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|a| a.join("ishell"))
     }
     #[cfg(not(windows))]
     {
-        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config").join("ishell"))
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .map(|h| h.join(".config").join("ishell"))
     }
 }
 
@@ -26,11 +35,17 @@ pub(super) fn config_path() -> Option<PathBuf> {
 pub(super) fn home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
     {
-        std::env::var_os("USERPROFILE").map(PathBuf::from)
+        std::env::var_os("USERPROFILE")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
     }
     #[cfg(not(windows))]
     {
-        std::env::var_os("HOME").map(PathBuf::from)
+        std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
     }
 }
 
@@ -134,18 +149,31 @@ pub(super) fn write_atomic_bytes(path: &std::path::Path, contents: &[u8]) -> std
     let _ = std::fs::remove_file(&tmp);
     {
         let mut f = create_private_tmp(&tmp)?;
-        f.write_all(contents)?;
-        if let Err(e) = f.sync_all() {
+        if let Err(e) = f.write_all(contents).and_then(|()| f.sync_all()) {
+            drop(f);
             let _ = std::fs::remove_file(&tmp);
             return Err(e);
         }
     }
-    replace_file(&tmp, path)?;
+    if let Err(e) = replace_file(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
     // 目录项持久化：rename 后 fsync 父目录，断电时新名不至于丢失（Unix；其它平台 no-op）。
+    // 部分 FUSE / 虚拟文件系统不支持对目录执行 fsync（返回 EINVAL/EBADF/EROFS），
+    // 文件已原子 rename 就位，此类不支持错误不应向上报错导致调用方误判失败并遗留孤立文件。
     #[cfg(unix)]
     if let Some(dir) = path.parent() {
         if let Ok(d) = std::fs::File::open(dir) {
-            d.sync_all()?;
+            if let Err(e) = d.sync_all() {
+                let unsupported = matches!(
+                    e.raw_os_error(),
+                    Some(libc::EINVAL | libc::EBADF | libc::EROFS)
+                );
+                if !unsupported {
+                    return Err(e);
+                }
+            }
         }
     }
     Ok(())

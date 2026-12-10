@@ -243,11 +243,13 @@ impl<T: WinitApp> WinitAppWrapper<T> {
         // Wayland: arm compositor redraw + a fallback deadline (not a direct paint yet).
         let mut wayland_arm_fallback: Vec<WindowId> = Vec::new();
 
-        // Wayland: `is_minimized` / `Occluded` are unsupported, and `request_redraw`
-        // waits for a compositor frame callback that is never delivered for a hidden
-        // surface. Prefer `request_redraw` while shown; if the callback never comes,
-        // fall back to direct paint. See emilk/egui#5136 and ISHELL_PATCHES.md.
-        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+        // Wayland / XWayland (`force_x11` unsets WAYLAND_DISPLAY while XDG_SESSION_TYPE=wayland)
+        // and macOS (occluded windows / other Spaces): `request_redraw` can wait on a frame
+        // callback that is never delivered while hidden. Prefer `request_redraw` while shown;
+        // if the callback never arrives, fall back to direct paint.
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var_os("XDG_SESSION_TYPE").is_some_and(|v| v == "wayland")
+            || cfg!(target_os = "macos");
 
         self.windows_next_repaint_times
             .retain(|window_id, repaint_time| {

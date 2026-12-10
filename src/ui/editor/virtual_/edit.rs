@@ -257,6 +257,9 @@ pub(super) fn v_newline_indent(ed: &mut Editor) {
 /// 多行块缩进 / 反缩进（Tab / Shift+Tab）：对选区覆盖的每一行增删一个缩进单位，
 /// 单次可撤销；完成后选中受影响的整块，便于连续调整。
 pub(super) fn v_block_indent(ed: &mut Editor, add: bool) {
+    if ed.is_readonly() {
+        return;
+    }
     let (a, b) = v_sel_range(ed).unwrap_or((ed.vcaret, ed.vcaret));
     let la = v_line_of(ed, a);
     // 选区末端恰在行首时不包含该行（主流编辑器惯例）
@@ -611,8 +614,11 @@ pub(super) fn v_multi_replace(ed: &mut Editor, text: &str) {
     ranges.sort_by_key(|r| r.0);
     let mut clean: Vec<(usize, usize)> = Vec::new();
     for (s, e) in ranges {
-        if clean.last().is_some_and(|l| s < l.1) {
-            continue; // 跳过重叠
+        if clean
+            .last()
+            .is_some_and(|l| s < l.1 || (s == l.0 && e == l.1))
+        {
+            continue; // 跳过重叠及重复空光标
         }
         clean.push((s, e));
     }
@@ -630,7 +636,12 @@ pub(super) fn v_multi_replace(ed: &mut Editor, text: &str) {
         carets.push(lo + seg.len());
         cursor = e;
     }
-    v_apply(ed, lo, hi - lo, &seg);
+    if seg != ed.content[lo..hi] {
+        v_apply(ed, lo, hi - lo, &seg);
+    }
+    // 退格/删除将多个光标折叠到同一偏移后必须去重，否则后续打字会在同位置双倍插入文本
+    carets.sort_unstable();
+    carets.dedup();
     ed.msel = carets.into_iter().map(|p| (p, p)).collect();
     ed.vcaret = ed.msel.last().map(|r| r.1).unwrap_or(ed.vcaret);
     ed.vsel = None;

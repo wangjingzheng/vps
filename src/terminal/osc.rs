@@ -78,48 +78,7 @@ pub(super) fn parse_osc7(data: &[u8]) -> Option<String> {
 /// - base64 容错：先剥空白（tmux 透传常把负载折行）再解，单条解不开就跳过不波及其它。
 #[cfg(test)]
 pub(super) fn parse_osc52(data: &[u8], carried: usize) -> Vec<String> {
-    use base64::Engine as _;
-    let mut out = Vec::new();
-    for (seq_start, body_start, end) in osc_sequences(data) {
-        // 终止符在已扫过的前缀里 = 上一轮已经处理过这一条
-        if seen_last_round(data, end, carried) {
-            continue;
-        }
-        let payload = &data[body_start..end];
-        let _ = seq_start;
-        let Some(rest) = payload.strip_prefix(b"52;") else {
-            continue;
-        };
-        // [u8]::split_once 至今未稳定（slice_split_once），手动切：第一段是选择器。
-        let Some(idx) = rest.iter().position(|&b| b == b';') else {
-            continue;
-        };
-        let (sel, data_b64) = (&rest[..idx], &rest[idx + 1..]);
-        if sel != b"c" {
-            continue;
-        }
-        if data_b64 == b"?" {
-            continue; // 查询：不回读剪贴板，见函数注释
-        }
-        let text = if data_b64.is_empty() {
-            String::new() // 清剪贴板
-        } else {
-            let cleaned: Vec<u8> = data_b64
-                .iter()
-                .copied()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect();
-            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(cleaned) else {
-                continue;
-            };
-            let Ok(s) = String::from_utf8(bytes) else {
-                continue;
-            };
-            s
-        };
-        out.push(text);
-    }
-    out
+    scan_osc_effects(data, carried, None).clipboards
 }
 
 /// shell 集成（OSC 133）事件：命令开始执行 / 命令结束并带退出码。
@@ -193,63 +152,41 @@ fn is_conemu_progress(payload: &str) -> bool {
 }
 
 /// 枚举数据块里的完整 OSC 序列：(序列起始, 负载起始(ESC]x; 的 `x` 处), 负载结束(BEL/ST 前))。
-/// 不完整序列（无终止符）跳过——与 parse_osc7 的既有行为一致。
-/// 这条序列上一轮是否已经处理过：整条（**含终止符**）都落在上一轮带过来的字节里才算。
-/// 终止符是 BEL 占 1 字节、是 ST（`ESC \`）占 2 字节——只看负载结束位置的话，ST 被切在
-/// ESC 与 `\` 之间时，这条**刚刚才完整**的序列会被当成处理过的而整条丢掉。
-fn seen_last_round(data: &[u8], end: usize, carried: usize) -> bool {
-    seq_end(data, end) <= carried
+/// 跳过从 `start`（`ESC P`/`X`/`^`/`_` 之后）开始的 DCS / SOS / PM / APC 负载，返回终止符
+/// 之后的下标；尚未终止返回 `None`。
+///
+/// 对 `tmux;` 透传块特别识别成对的 `ESC ESC`（内层转义的 ESC），避免内层 ST（`ESC ESC \`）
+/// 被误判成外层 DCS 的结束符导致提前截断。
+pub(super) fn skip_dcs_payload(data: &[u8], start: usize) -> Option<usize> {
+    let is_tmux = data[start..].starts_with(b"tmux;");
+    let mut i = start;
+    while i < data.len() {
+        match data[i] {
+            0x18 | 0x1a => return Some(i + 1),
+            0x1b => match data.get(i + 1) {
+                Some(&0x1b) if is_tmux => i += 2,
+                Some(&b'\\') => return Some(i + 2),
+                Some(_) => i += 1,
+                None => return None,
+            },
+            _ => i += 1,
+        }
+    }
+    None
 }
 
-/// 序列结束位置（终止符之后）：`end` 是负载结束处，终止符 BEL 占 1 字节、ST 占 2 字节。
-fn seq_end(data: &[u8], end: usize) -> usize {
-    end + if data.get(end) == Some(&0x07) { 1 } else { 2 }
-}
-
-fn osc_sequences(data: &[u8]) -> Vec<(usize, usize, usize)> {
-    let mut out = Vec::new();
+/// 剥掉 tmux 透传（`ESC P tmux; ... ESC \`）中的双 ESC 转义：`ESC ESC` -> `ESC`。
+fn unescape_tmux_dcs(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(payload.len());
     let mut i = 0;
-    while i + 2 <= data.len() {
-        let Some(rel) = data[i..].windows(2).position(|w| w == b"\x1b]") else {
-            break;
-        };
-        let start = i + rel;
-        let body = start + 2;
-        let mut end = body;
-        let mut aborted = false;
-        while end < data.len() {
-            match data[end] {
-                0x07 => break,
-                // CAN / SUB 在解析器里无条件打断当前序列：这条 OSC 作废，后面的是普通输出
-                0x18 | 0x1a => {
-                    aborted = true;
-                    end += 1;
-                    break;
-                }
-                0x1b => match data.get(end + 1) {
-                    Some(b'\\') => break,
-                    // OSC 里出现别的转义序列 = 这条 OSC 被打断了（vte 也是这么处理的）。
-                    // 从这个 ESC 重新扫，否则一条没收尾的 OSC 会把后面真正的序列吞成自己
-                    // 的负载——通知正文里混进一大段垃圾，或者干脆整条认不出来。
-                    Some(_) => {
-                        aborted = true;
-                        break;
-                    }
-                    // ST 的后半个字节可能还没到：当作不完整
-                    None => end = data.len(),
-                },
-                _ => end += 1,
-            }
+    while i < payload.len() {
+        if payload[i] == 0x1b && payload.get(i + 1) == Some(&0x1b) {
+            out.push(0x1b);
+            i += 2;
+        } else {
+            out.push(payload[i]);
+            i += 1;
         }
-        if aborted {
-            i = end; // ESC 打断：从那个 ESC 重新扫；CAN/SUB 打断：从它后面继续
-            continue;
-        }
-        if end >= data.len() {
-            break; // 不完整：等下一块（与 osc7 处理一致，直接放弃本次）
-        }
-        out.push((start, body, end));
-        i = end + 1;
     }
     out
 }
@@ -279,7 +216,7 @@ pub(super) fn count_bel(data: &[u8]) -> usize {
                             if data[i] == 0x1b {
                                 if data.get(i + 1) == Some(&b'\\') {
                                     i += 2;
-                                } // 否则 OSC 被这个 ESC 打断（同 osc_sequences），从它重新扫
+                                } // 否则 OSC 被这个 ESC 打断，从它重新扫
                                 break;
                             }
                             i += 1;
@@ -288,7 +225,11 @@ pub(super) fn count_bel(data: &[u8]) -> usize {
                     Some(b'[') => {
                         i += 2;
                         while i < data.len() {
-                            let done = (0x40..=0x7e).contains(&data[i]);
+                            if data[i] == 0x1b {
+                                break;
+                            }
+                            let done = (0x40..=0x7e).contains(&data[i])
+                                || matches!(data[i], 0x18 | 0x1a);
                             i += 1;
                             if done {
                                 break;
@@ -296,24 +237,11 @@ pub(super) fn count_bel(data: &[u8]) -> usize {
                         }
                     }
                     // DCS / SOS / PM / APC：同属「字符串类」转义序列，一律以 ST(`ESC \`) 收尾，
-                    // 内容可以是任意字节——**包括 BEL**。少了这一支，tmux 的透传形式
-                    // （`ESC P tmux ; ESC ESC ] 9 ; <msg> BEL ESC \`，codex 在 tmux 里就这么发
-                    // 通知）会被当成「ESC+1 字节」跳过，里面那个 OSC 终止用的 BEL 就被算成真
-                    // 响铃，于是同一条通知既走 OSC 又走 BEL，弹两遍。
-                    Some(b'P') | Some(b'X') | Some(b'^') | Some(b'_') => {
-                        i += 2;
-                        while i < data.len() {
-                            if data[i] == 0x1b && data.get(i + 1) == Some(&b'\\') {
-                                i += 2;
-                                break;
-                            }
-                            if matches!(data[i], 0x18 | 0x1a) {
-                                i += 1;
-                                break;
-                            }
-                            i += 1;
-                        }
-                    }
+                    // 内容可以是任意字节——**包括 BEL**。tmux 透传内层成对 ESC 由 `skip_dcs_payload` 处理。
+                    Some(b'P' | b'X' | b'^' | b'_') => match skip_dcs_payload(data, i + 2) {
+                        Some(next) => i = next,
+                        None => break,
+                    },
                     // `ESC ESC`：第二个 ESC 才是下一个序列的开头
                     Some(0x1b) => i += 1,
                     _ => i += 2,
@@ -349,18 +277,11 @@ pub(super) fn unterminated_string_tail(data: &[u8]) -> Option<usize> {
         let start = i;
         match data.get(i + 1) {
             None => return Some(start), // 结尾的裸 ESC
-            Some(&kind @ (b']' | b'P' | b'X' | b'^' | b'_')) => {
-                let bel_terminates = kind == b']'; // 只有 OSC 认 BEL 作终止符
+            Some(b']') => {
                 i += 2;
                 let mut terminated = false;
                 while i < data.len() {
-                    if bel_terminates && data[i] == 0x07 {
-                        i += 1;
-                        terminated = true;
-                        break;
-                    }
-                    // CAN / SUB 打断任何字符串类序列（与解析器一致）
-                    if matches!(data[i], 0x18 | 0x1a) {
+                    if matches!(data[i], 0x07 | 0x18 | 0x1a) {
                         i += 1;
                         terminated = true;
                         break;
@@ -371,16 +292,8 @@ pub(super) fn unterminated_string_tail(data: &[u8]) -> Option<usize> {
                                 i += 2;
                                 terminated = true;
                             }
-                            // ST 的后半个字节还没到：整段留到下一块再判
-                            None => {}
-                            // OSC 被别的转义序列打断：到此为止，从这个 ESC 重新判
-                            //（与 `osc_sequences` 一致）。DCS 等不这么算——tmux 透传在
-                            // 负载里就是靠成对的 ESC 转义的。
-                            Some(_) if bel_terminates => terminated = true,
-                            Some(_) => {
-                                i += 1;
-                                continue;
-                            }
+                            None => {} // ST 的后半个字节还没到
+                            Some(_) => terminated = true, // OSC 被别的转义序列打断，从这个 ESC 重判
                         }
                         break;
                     }
@@ -390,17 +303,26 @@ pub(super) fn unterminated_string_tail(data: &[u8]) -> Option<usize> {
                     return Some(start);
                 }
             }
+            Some(b'P' | b'X' | b'^' | b'_') => match skip_dcs_payload(data, i + 2) {
+                Some(next) => i = next,
+                None => return Some(start),
+            },
             // CSI 与 ESC+单字节：不可能藏 BEL，跳过即可（见上文）
             Some(b'[') => {
                 i += 2;
                 while i < data.len() {
-                    let fin = (0x40..=0x7e).contains(&data[i]);
+                    if data[i] == 0x1b {
+                        break;
+                    }
+                    let fin = (0x40..=0x7e).contains(&data[i])
+                        || matches!(data[i], 0x18 | 0x1a);
                     i += 1;
                     if fin {
                         break;
                     }
                 }
             }
+            Some(0x1b) => i += 1,
             _ => i += 2,
         }
     }
@@ -468,30 +390,24 @@ pub(super) fn find_sub_outside_string_escapes(hay: &[u8], needle: &[u8]) -> Opti
                     if hay[i] == 0x1b {
                         if hay.get(i + 1) == Some(&b'\\') {
                             i += 2;
-                        } // 否则 OSC 被这个 ESC 打断（同 osc_sequences），从它重新扫
+                        } // 否则 OSC 被这个 ESC 打断，从它重新扫
                         break;
                     }
                     i += 1;
                 }
             }
-            Some(b'P') | Some(b'X') | Some(b'^') | Some(b'_') => {
-                i += 2;
-                while i < hay.len() {
-                    if matches!(hay[i], 0x18 | 0x1a) {
-                        i += 1;
-                        break;
-                    }
-                    if hay[i] == 0x1b && hay.get(i + 1) == Some(&b'\\') {
-                        i += 2;
-                        break;
-                    }
-                    i += 1;
-                }
-            }
+            Some(b'P' | b'X' | b'^' | b'_') => match skip_dcs_payload(hay, i + 2) {
+                Some(next) => i = next,
+                None => break,
+            },
             Some(b'[') => {
                 i += 2;
                 while i < hay.len() {
-                    let done = (0x40..=0x7e).contains(&hay[i]);
+                    if hay[i] == 0x1b {
+                        break;
+                    }
+                    let done = (0x40..=0x7e).contains(&hay[i])
+                        || matches!(hay[i], 0x18 | 0x1a);
                     i += 1;
                     if done {
                         break;
@@ -507,141 +423,267 @@ pub(super) fn find_sub_outside_string_escapes(hay: &[u8], needle: &[u8]) -> Opti
     None
 }
 
-/// 上一包结束时还开着一条 DCS / SOS / PM / APC（负载没收尾）：这一包开头有多少字节仍是
-/// 它的负载（含终止符）。`prev_ended_with_esc`：上一包最后一个字节是 ESC（ST 的前一半）。
-/// 整包都没收尾则返回整包长度。
-pub(super) fn string_payload_prefix(bytes: &[u8], prev_ended_with_esc: bool) -> usize {
-    if prev_ended_with_esc && bytes.first() == Some(&b'\\') {
-        return 1;
+/// 上一包结束时还开着一条 DCS / SOS / PM / APC（保留在 `scan[..carried]` 开头）：
+/// 返回新块 `scan[carried..]` 开头有多少字节仍属于这条未闭合序列的负载（含终止符）。
+/// 整块都未收尾则返回 `scan.len() - carried`。
+pub(super) fn dcs_payload_prefix(scan: &[u8], carried: usize) -> usize {
+    match skip_dcs_payload(scan, 2) {
+        Some(end) => end.saturating_sub(carried),
+        None => scan.len().saturating_sub(carried),
     }
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            0x18 | 0x1a => return i + 1,
-            0x1b if bytes.get(i + 1) == Some(&b'\\') => return i + 2,
-            _ => i += 1,
-        }
-    }
-    bytes.len()
 }
 
-/// 一次 `osc_sequences` 扫完 feed 关心的全部 OSC 副作用，避免热路径上对同一缓冲
-/// 反复全量 windows 扫描（通知 / 52 / 133 / 标题 / 颜色查询 / OSC 7 原先各自走一遍）。
+/// 一次扫描完 feed 关心的全部 OSC 副作用，避免热路径上对同一缓冲
+/// 反复全量扫描（通知 / 52 / 133 / 标题 / 颜色查询 / OSC 7 原先各自走一遍）。
 #[derive(Default)]
 pub(super) struct OscEffects {
     pub cwd: Option<String>,
     pub title: Option<String>,
-    pub color_queries: Vec<u8>,
+    /// `(osc_code, st_terminated)`：10=前景，11=背景，12=光标色；按查询终止符回 BEL 或 ST。
+    pub color_queries: Vec<(u8, bool)>,
     pub notifies: Vec<(Option<String>, String)>,
     pub clipboards: Vec<String>,
     pub osc133: Vec<(usize, Osc133)>,
 }
 
-pub(super) fn scan_osc_effects(data: &[u8], carried: usize, osc133_token: Option<&str>) -> OscEffects {
-    use base64::Engine as _;
-    let mut out = OscEffects::default();
-    for (seq_start, body_start, end) in osc_sequences(data) {
-        if seen_last_round(data, end, carried) {
-            continue;
-        }
-        let payload = &data[body_start..end];
+fn split_once_byte(slice: &[u8], delim: u8) -> Option<(&[u8], &[u8])> {
+    let idx = slice.iter().position(|&b| b == delim)?;
+    Some((&slice[..idx], &slice[idx + 1..]))
+}
 
-        // OSC 7 cwd
-        if let Some(rest) = payload.strip_prefix(b"7;") {
-            if let Ok(s) = std::str::from_utf8(rest) {
-                if let Some(rest) = s.strip_prefix("file://") {
-                    if let Some(slash) = rest.find('/') {
-                        // 这个目录来自远端输出（不可信），之后会被拼进 `cd '…'` 自动敲回
-                        // shell。带控制字符（^U、回车、ESC…）的一律不认——正常路径里不会有。
-                        let cwd = percent_decode(&rest[slash..]);
-                        if !cwd.chars().any(|c| c.is_control()) {
-                            out.cwd = Some(cwd);
-                        }
+fn apply_osc_payload(
+    seq_start: usize,
+    seq_end: usize,
+    payload: &[u8],
+    st_terminated: bool,
+    osc133_token: Option<&str>,
+    out: &mut OscEffects,
+) {
+    use base64::Engine as _;
+
+    // OSC 7 cwd
+    if let Some(rest) = payload.strip_prefix(b"7;") {
+        if let Ok(s) = std::str::from_utf8(rest) {
+            if let Some(rest) = s.strip_prefix("file://") {
+                if let Some(slash) = rest.find('/') {
+                    // 这个目录来自远端输出（不可信），之后会被拼进 `cd '…'` 自动敲回
+                    // shell。带控制字符（^U、回车、ESC…）的一律不认——正常路径里不会有。
+                    let cwd = percent_decode(&rest[slash..]);
+                    if !cwd.chars().any(|c| c.is_control()) {
+                        out.cwd = Some(cwd);
                     }
                 }
             }
         }
+    }
 
-        // OSC 0/2 title（后者覆盖前者）
-        if let Some(title) = payload
-            .strip_prefix(b"0;")
-            .or_else(|| payload.strip_prefix(b"2;"))
-        {
-            if let Ok(s) = std::str::from_utf8(title) {
-                out.title = Some(s.to_string());
-            }
+    // OSC 0/2 title（后者覆盖前者）
+    if let Some(title) = payload
+        .strip_prefix(b"0;")
+        .or_else(|| payload.strip_prefix(b"2;"))
+    {
+        if let Ok(s) = std::str::from_utf8(title) {
+            out.title = Some(s.to_string());
         }
+    }
 
-        match payload {
-            b"10;?" => out.color_queries.push(10),
-            b"11;?" => out.color_queries.push(11),
-            _ => {}
-        }
-
-        // OSC 9 / 777 notify
-        if let Some(rest) = payload.strip_prefix(b"9;") {
-            if let Ok(s) = std::str::from_utf8(rest) {
-                let s = s.trim();
-                if !s.is_empty() && !is_conemu_progress(s) {
-                    out.notifies.push((None, s.to_string()));
-                }
-            }
-        } else if let Some(rest) = payload.strip_prefix(b"777;notify;") {
-            if let Ok(s) = std::str::from_utf8(rest) {
-                let (title, body) = match s.split_once(';') {
-                    Some((t, b)) => (t.trim(), b.trim()),
-                    None => (s.trim(), ""),
-                };
-                if !title.is_empty() || !body.is_empty() {
-                    out.notifies.push((
-                        if title.is_empty() {
-                            None
-                        } else {
-                            Some(title.to_string())
-                        },
-                        body.to_string(),
-                    ));
-                }
-            }
-        }
-
-        // OSC 52 clipboard
-        if let Some(rest) = payload.strip_prefix(b"52;") {
-            if let Some(idx) = rest.iter().position(|&b| b == b';') {
-                let (sel, data_b64) = (&rest[..idx], &rest[idx + 1..]);
-                if sel == b"c" && data_b64 != b"?" {
-                    if data_b64.is_empty() {
-                        out.clipboards.push(String::new());
-                    } else {
-                        let cleaned: Vec<u8> = data_b64
-                            .iter()
-                            .copied()
-                            .filter(|b| !b.is_ascii_whitespace())
-                            .collect();
-                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(cleaned)
-                        {
-                            if let Ok(s) = String::from_utf8(bytes) {
-                                out.clipboards.push(s);
+    // OSC 10/11/12 颜色查询（支持 `10;?`、`11;?`、`12;?` 及链式 `10;?;?` / `10;?;?;?`）
+    if let Some((head, rest)) = split_once_byte(payload, b';') {
+        if let Ok(base) = std::str::from_utf8(head).unwrap_or("").parse::<u8>() {
+            if matches!(base, 10..=12) {
+                for (idx, part) in rest.split(|&b| b == b';').enumerate() {
+                    let Ok(offset) = u8::try_from(idx) else {
+                        break;
+                    };
+                    if offset > 2 {
+                        break;
+                    }
+                    if part == b"?" {
+                        if let Some(code) = base.checked_add(offset) {
+                            if matches!(code, 10..=12) {
+                                out.color_queries.push((code, st_terminated));
                             }
                         }
                     }
                 }
             }
         }
+    }
 
-        // OSC 133
-        if let Some(rest) = payload.strip_prefix(b"133;") {
-            match osc133_event(rest, osc133_token) {
-                // C 的位置取**序列末尾**：它之前的一切（含这条标记自己）都不算命令输出。
-                // 取起始位置的话，标记被包边界切开时后半截会留在捕获缓冲里、混进输出。
-                Some(Osc133::CommandStart) => {
-                    out.osc133.push((seq_end(data, end), Osc133::CommandStart))
-                }
-                Some(ev) => out.osc133.push((seq_start, ev)),
-                None => {}
+    // OSC 9 / 777 notify
+    if let Some(rest) = payload.strip_prefix(b"9;") {
+        if let Ok(s) = std::str::from_utf8(rest) {
+            let s = s.trim();
+            if !s.is_empty() && !is_conemu_progress(s) {
+                out.notifies.push((None, s.to_string()));
+            }
+        }
+    } else if let Some(rest) = payload.strip_prefix(b"777;notify;") {
+        if let Ok(s) = std::str::from_utf8(rest) {
+            let (title, body) = match s.split_once(';') {
+                Some((t, b)) => (t.trim(), b.trim()),
+                None => (s.trim(), ""),
+            };
+            if !title.is_empty() || !body.is_empty() {
+                out.notifies.push((
+                    if title.is_empty() {
+                        None
+                    } else {
+                        Some(title.to_string())
+                    },
+                    body.to_string(),
+                ));
             }
         }
     }
+
+    // OSC 52 clipboard（超长载荷提前拦截；空选择器或含 `c` 均接受；容忍无 `=` padding 的 base64）
+    if let Some(rest) = payload.strip_prefix(b"52;") {
+        if let Some((sel, data_b64)) = split_once_byte(rest, b';') {
+            let wants_clipboard = sel.is_empty() || sel.contains(&b'c');
+            if wants_clipboard && data_b64 != b"?" && data_b64.len() <= 2 * 1024 * 1024 {
+                if data_b64.is_empty() {
+                    out.clipboards.push(String::new());
+                } else {
+                    let cleaned: Vec<u8> = data_b64
+                        .iter()
+                        .copied()
+                        .filter(|b| !b.is_ascii_whitespace())
+                        .collect();
+                    let decoded = base64::engine::general_purpose::STANDARD
+                        .decode(&cleaned)
+                        .or_else(|_| {
+                            base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned)
+                        });
+                    if let Ok(bytes) = decoded {
+                        if let Ok(s) = String::from_utf8(bytes) {
+                            out.clipboards.push(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // OSC 133
+    if let Some(rest) = payload.strip_prefix(b"133;") {
+        match osc133_event(rest, osc133_token) {
+            // C 的位置取**序列末尾**：它之前的一切（含这条标记自己）都不算命令输出。
+            // 取起始位置的话，标记被包边界切开时后半截会留在捕获缓冲里、混进输出。
+            Some(Osc133::CommandStart) => out.osc133.push((seq_end, Osc133::CommandStart)),
+            Some(ev) => out.osc133.push((seq_start, ev)),
+            None => {}
+        }
+    }
+}
+
+fn scan_osc_effects_into(
+    data: &[u8],
+    carried: usize,
+    osc133_token: Option<&str>,
+    allow_tmux: bool,
+    out: &mut OscEffects,
+) {
+    let mut i = 0;
+    while i < data.len() {
+        if data[i] != 0x1b {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        match data.get(i + 1) {
+            Some(b']') => {
+                let body = start + 2;
+                let mut end = body;
+                let mut aborted = false;
+                let mut st_terminated = false;
+                while end < data.len() {
+                    match data[end] {
+                        0x07 => break,
+                        0x18 | 0x1a => {
+                            aborted = true;
+                            end += 1;
+                            break;
+                        }
+                        0x1b => match data.get(end + 1) {
+                            Some(b'\\') => {
+                                st_terminated = true;
+                                break;
+                            }
+                            Some(_) => {
+                                aborted = true;
+                                break;
+                            }
+                            None => end = data.len(),
+                        },
+                        _ => end += 1,
+                    }
+                }
+                if aborted {
+                    i = end;
+                    continue;
+                }
+                if end >= data.len() {
+                    break;
+                }
+                let seq_end = end + if st_terminated { 2 } else { 1 };
+                if seq_end > carried {
+                    apply_osc_payload(
+                        start,
+                        seq_end,
+                        &data[body..end],
+                        st_terminated,
+                        osc133_token,
+                        out,
+                    );
+                }
+                i = seq_end;
+            }
+            Some(&kind @ (b'P' | b'X' | b'^' | b'_')) => {
+                let Some(next) = skip_dcs_payload(data, start + 2) else {
+                    break;
+                };
+                // 完整闭合的 tmux 透传块：解开内层双 ESC 转义后复扫 OSC（支持 ST 终止的 OSC 52/9 等）
+                if allow_tmux
+                    && kind == b'P'
+                    && next > carried
+                    && next >= start + 9
+                    && data[start + 2..].starts_with(b"tmux;")
+                    && &data[next - 2..next] == b"\x1b\\"
+                {
+                    let inner = unescape_tmux_dcs(&data[start + 7..next - 2]);
+                    scan_osc_effects_into(&inner, 0, None, false, out);
+                }
+                i = next;
+            }
+            Some(b'[') => {
+                i += 2;
+                while i < data.len() {
+                    if data[i] == 0x1b {
+                        break;
+                    }
+                    let done = (0x40..=0x7e).contains(&data[i])
+                        || matches!(data[i], 0x18 | 0x1a);
+                    i += 1;
+                    if done {
+                        break;
+                    }
+                }
+            }
+            Some(0x1b) => i += 1,
+            Some(_) => i += 2,
+            None => break,
+        }
+    }
+}
+
+pub(super) fn scan_osc_effects(
+    data: &[u8],
+    carried: usize,
+    osc133_token: Option<&str>,
+) -> OscEffects {
+    let mut out = OscEffects::default();
+    scan_osc_effects_into(data, carried, osc133_token, true, &mut out);
     out
 }
 
@@ -651,17 +693,23 @@ pub(super) fn parse_osc_title(data: &[u8], carried: usize) -> Option<String> {
     scan_osc_effects(data, carried, None).title
 }
 
-/// OSC 10/11 颜色查询号列表（10=前景，11=背景）。
+/// OSC 10/11/12 颜色查询号列表（10=前景，11=背景，12=光标色）。
 #[cfg(test)]
 pub(super) fn parse_osc_color_queries(data: &[u8], carried: usize) -> Vec<u8> {
-    scan_osc_effects(data, carried, None).color_queries
+    scan_osc_effects(data, carried, None)
+        .color_queries
+        .into_iter()
+        .map(|(code, _)| code)
+        .collect()
 }
 
-/// 把 8-bit RGB 编成 xterm 常用的 `rgb:RRRR/GGGG/BBBB`（每分量 16-bit，字节复制到高低位）。
-pub(super) fn osc_rgb_reply(osc: u8, r: u8, g: u8, b: u8) -> Vec<u8> {
+/// 把 8-bit RGB 编成 xterm 常用的 `rgb:RRRR/GGGG/BBBB`（每分量 16-bit，字节复制到高低位），
+/// 并沿用原查询的终止符（ST 或 BEL）。
+pub(super) fn osc_rgb_reply(osc: u8, r: u8, g: u8, b: u8, st_terminated: bool) -> Vec<u8> {
+    let term = if st_terminated { "\x1b\\" } else { "\x07" };
     format!(
-        "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}\x07",
-        osc, r, r, g, g, b, b
+        "\x1b]{};rgb:{:02x}{:02x}/{:02x}{:02x}/{:02x}{:02x}{}",
+        osc, r, r, g, g, b, b, term
     )
     .into_bytes()
 }

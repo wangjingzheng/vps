@@ -11,7 +11,7 @@ use super::util::{local_basename, remote_nonexistent, xfer_backoff, XFER_RETRIES
 
 #[allow(clippy::too_many_arguments)] // 跟 download()（同样 8 个参数）一致，未拆结构体
 pub(super) async fn upload(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &Arc<russh_sftp::client::SftpSession>,
     id: u64,
     local: String,
     remote_dir: String,
@@ -32,12 +32,13 @@ pub(super) async fn upload(
     // metadata 探测失败不能一律当成"目标不存在"：权限不足、网络超时、SFTP 会话异常
     // 都会导致探测失败，但目标完全可能真实存在——把这些情况误判为"不存在"会直接跳过
     // 冲突检测、覆盖一个本该被保护的文件。只有明确的 NoSuchFile 才当作真的不存在。
-    let name = match sftp.metadata(&join_remote(&remote_dir, &name)).await {
+    let name = match sftp.symlink_metadata(&join_remote(&remote_dir, &name)).await {
         Ok(_) => match policy {
             ConflictPolicy::Skip => {
                 sink.send(WorkerEvent::TransferDone {
                     id,
                     ok: true,
+                    skipped: true,
                     message: match crate::i18n::current() {
                         crate::i18n::Lang::Zh => format!("已跳过（远端已存在）：{name}"),
                         crate::i18n::Lang::En => format!("Skipped (exists): {name}"),
@@ -53,6 +54,7 @@ pub(super) async fn upload(
                         sink.send(WorkerEvent::TransferDone {
                             id,
                             ok: false,
+                            skipped: false,
                             message: match crate::i18n::current() {
                                 crate::i18n::Lang::Zh => format!("寻找可用文件名失败：{e}"),
                                 crate::i18n::Lang::En => {
@@ -74,6 +76,7 @@ pub(super) async fn upload(
             sink.send(WorkerEvent::TransferDone {
                 id,
                 ok: false,
+                skipped: false,
                 message: match crate::i18n::current() {
                     crate::i18n::Lang::Zh => format!("检查远端目标是否存在失败：{e}"),
                     crate::i18n::Lang::En => format!("Failed to check remote target: {e}"),
@@ -135,10 +138,20 @@ pub(super) async fn upload(
             local: None,
         });
 
-        // 先按深度建好远端目录（父先于子），已存在则忽略
+        // 先按深度建好远端目录（父先于子）；仅当目标确为已存在目录时忽略创建错误，
+        // 避免空目录上传到只读目录或撞上同名普通文件时静默报成功。
         mkdirs.sort_by_key(|d| d.matches('/').count());
         for d in &mkdirs {
-            let _ = sftp.create_dir(d.clone()).await;
+            if let Err(e) = sftp.create_dir(d.clone()).await {
+                let is_existing_dir = sftp
+                    .metadata(d)
+                    .await
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                if !is_existing_dir {
+                    return Err(e.into());
+                }
+            }
         }
 
         // 逐文件上传：每个文件可断点续传 + 瞬时失败自动重试。
@@ -159,8 +172,11 @@ pub(super) async fn upload(
             // 重试没有任何意义，直接失败。
             let (target, orig_perm) = resolve_upload_target(sftp, &rpath).await?;
             let mut attempt = 0u32;
+            // 仅在本次上传已成功截断创建 .ishell-part 后才允许重试续传，
+            // 防止第 0 次在截断前瞬断时，第 1 次重试误把上次取消遗留的旧版本 .ishell-part 当成本次前缀。
+            let mut part_ready = false;
             loop {
-                match upload_file_once(
+                match upload_file_once_inner(
                     sftp,
                     &lpath,
                     &target,
@@ -170,9 +186,10 @@ pub(super) async fn upload(
                     id,
                     sink,
                     &last,
-                    attempt > 0,
+                    attempt > 0 && part_ready,
                     sz,
                     pinned_mtime,
+                    &mut part_ready,
                 )
                 .await
                 {
@@ -204,6 +221,7 @@ pub(super) async fn upload(
         Ok(_) => sink.send(WorkerEvent::TransferDone {
             id,
             ok: true,
+            skipped: false,
             message: match crate::i18n::current() {
                 crate::i18n::Lang::Zh => format!("已上传 {name}"),
                 crate::i18n::Lang::En => format!("Uploaded {name}"),
@@ -227,6 +245,7 @@ pub(super) async fn upload(
             sink.send(WorkerEvent::TransferDone {
                 id,
                 ok: false,
+                skipped: false,
                 message,
                 // 失败（非用户取消）：目标目录可能已被外部删除/改动、或残留部分写入，
                 // 刷新做一致化，避免面板继续显示陈旧缓存（含此前乐观插入的占位）。
@@ -246,7 +265,7 @@ pub(super) async fn upload(
 /// MCP Unix socket（或其 SSH 反向转发）流入现有 SFTP 会话。`size` 是协议承诺值，EOF
 /// 过早或多余字节都会报错，避免网络中断时把截断内容当成成功文件。
 pub(super) async fn upload_from_mcp(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &Arc<russh_sftp::client::SftpSession>,
     id: u64,
     mut source: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
     size: u64,
@@ -266,6 +285,7 @@ pub(super) async fn upload_from_mcp(
             sink.send(WorkerEvent::TransferDone {
                 id,
                 ok: false,
+                skipped: false,
                 message: format!("Upload failed: {error}"),
                 refresh_dir: Some(remote_parent(&remote_path)),
             });
@@ -354,35 +374,44 @@ pub(super) async fn upload_from_mcp(
         remote.flush().await?;
         remote.shutdown().await?;
         drop(remote);
-        // 2) 换入前校验 tmp 落盘字节数（个别服务器会静默截断；不符则中止，原文件未动）
-        let tmp_size = sftp
-            .metadata(&tmp)
-            .await
-            .ok()
-            .and_then(|m| m.size)
-            .unwrap_or(0);
-        if tmp_size != size {
-            anyhow::bail!("临时文件落盘校验失败：应为 {size} 字节，实际 {tmp_size} 字节");
-        }
-        // 3) 原子换入：SFTP rename 在目标已存在时可能失败（非 POSIX rename），故先把已存在的
-        //    原文件挪到 .bak，再换入 tmp，失败则从 .bak 还原——任一步失败原文件都不丢。
-        let bak = format!("{target}.ishell-mcp-bak-{}", super::rand_hex(6));
-        let backed_up = match sftp.rename(&target, &bak).await {
-            Ok(()) => true,
-            Err(e) if is_sftp_not_found(&e) => false, // 原文件不存在：全新写入，无需备份
-            Err(e) => anyhow::bail!("无法确认原文件状态（备份步骤失败，非「文件不存在」）：{e}"),
-        };
-        if let Err(e) = sftp.rename(&tmp, &target).await {
-            // 换入失败：尽力从备份还原原文件
-            let restored = backed_up && sftp.rename(&bak, &target).await.is_ok();
-            if backed_up && !restored {
-                anyhow::bail!("换入失败且未能还原，原文件备份在 {bak}：{e}");
+        // 2) 换入前校验 tmp 落盘字节数（个别服务器会静默截断；不符则中止，原文件未动；
+        // 服务端若不返回 size 字段则跳过校验，与 upload_file_once 保持一致）
+        if let Some(tmp_size) = sftp.metadata(&tmp).await.ok().and_then(|m| m.size) {
+            if tmp_size != size {
+                anyhow::bail!("临时文件落盘校验失败：应为 {size} 字节，实际 {tmp_size} 字节");
             }
-            anyhow::bail!("换入失败，原文件未改动：{e}"); // 新建：目标仍不存在；有备份：已还原
         }
-        if backed_up {
-            let _ = sftp.remove_file(&bak).await; // 换入成功：删除备份
-        }
+        // 3) 原子换入：放到独立 tokio::spawn 中执行，即使外层 CancelTransfer / 断线硬 drop
+        //    upload future，正在进行的 `rename(target->bak) + rename(tmp->target) + 回滚` 也会
+        //    原子收尾，绝不出现 target 停在 .bak 导致原文件凭空消失。
+        let sftp_swap = sftp.clone();
+        let tmp_swap = tmp.clone();
+        let target_swap = target.clone();
+        let swap_res = tokio::spawn(async move {
+            let bak = format!("{target_swap}.ishell-mcp-bak-{}", super::rand_hex(6));
+            let backed_up = match sftp_swap.rename(&target_swap, &bak).await {
+                Ok(()) => true,
+                Err(e) if is_sftp_not_found(&e) => false, // 原文件不存在：全新写入，无需备份
+                Err(e) => {
+                    anyhow::bail!("无法确认原文件状态（备份步骤失败，非「文件不存在」）：{e}")
+                }
+            };
+            if let Err(e) = sftp_swap.rename(&tmp_swap, &target_swap).await {
+                // 换入失败：尽力从备份还原原文件
+                let restored = backed_up && sftp_swap.rename(&bak, &target_swap).await.is_ok();
+                if backed_up && !restored {
+                    anyhow::bail!("换入失败且未能还原，原文件备份在 {bak}：{e}");
+                }
+                anyhow::bail!("换入失败，原文件未改动：{e}"); // 新建：目标仍不存在；有备份：已还原
+            }
+            if backed_up {
+                let _ = sftp_swap.remove_file(&bak).await; // 换入成功：删除备份
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("原子换入任务异常：{e}"))?;
+        swap_res?;
         Ok(())
     }
     .await;
@@ -395,12 +424,14 @@ pub(super) async fn upload_from_mcp(
         Ok(()) => sink.send(WorkerEvent::TransferDone {
             id,
             ok: true,
+            skipped: false,
             message: format!("Uploaded {target}"),
             refresh_dir: Some(remote_parent(&target)),
         }),
         Err(error) => sink.send(WorkerEvent::TransferDone {
             id,
             ok: false,
+            skipped: false,
             message: format!("Upload failed: {error}"),
             // 失败也刷新目标父目录：写入/换入可能已部分生效，且目标目录可能已不存在
             refresh_dir: Some(remote_parent(&target)),
@@ -496,9 +527,10 @@ pub(super) fn upload_part_path(rpath: &str) -> String {
 /// `target` 必须是 [`resolve_upload_target`] 的返回值（符号链接已解析、已确认不是目录），
 /// 由调用方在重试循环**之外**求一次：那两次探测每个文件只该付一遍，而且换入用的临时文件
 /// 必须和调用方清理时算出来的是同一个路径。
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)] // 与同文件的 upload()/download() 一致，未拆结构体
 pub(super) async fn upload_file_once(
-    sftp: &russh_sftp::client::SftpSession,
+    sftp: &Arc<russh_sftp::client::SftpSession>,
     lpath: &std::path::Path,
     target: &str,
     // 目标原有的权限位（新建文件为 None），见 resolve_upload_target
@@ -511,6 +543,41 @@ pub(super) async fn upload_file_once(
     allow_resume: bool,
     pinned_size: u64,
     pinned_mtime: Option<std::time::SystemTime>,
+) -> anyhow::Result<()> {
+    let mut part_ready = allow_resume;
+    upload_file_once_inner(
+        sftp,
+        lpath,
+        target,
+        orig_perm,
+        cancel,
+        done_base,
+        id,
+        sink,
+        last,
+        allow_resume,
+        pinned_size,
+        pinned_mtime,
+        &mut part_ready,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upload_file_once_inner(
+    sftp: &Arc<russh_sftp::client::SftpSession>,
+    lpath: &std::path::Path,
+    target: &str,
+    orig_perm: Option<u32>,
+    cancel: &Arc<AtomicBool>,
+    done_base: u64,
+    id: u64,
+    sink: &UiSink,
+    last: &AtomicU64,
+    allow_resume: bool,
+    pinned_size: u64,
+    pinned_mtime: Option<std::time::SystemTime>,
+    part_ready: &mut bool,
 ) -> anyhow::Result<()> {
     use russh_sftp::protocol::OpenFlags;
     use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
@@ -557,19 +624,25 @@ pub(super) async fn upload_file_once(
     } else {
         OpenFlags::CREATE | OpenFlags::WRITE | OpenFlags::TRUNCATE
     };
-    let mut rf = sftp.open_with_flags(&part, flags).await?;
-    // 权限**在写内容之前**落到分段文件上（只在从头写时做一次；续传时上一轮已经设过）。
-    //
-    // 为什么是"之前"而不是换入前：个别服务器的 SETSTAT 会把文件截断成 0——那正是
-    // 「保存把文件写空」那个老 bug 的真凶（见 sftp_write.rs 里的注释）。此刻分段文件刚被
-    // TRUNCATE、本来就是空的，截断不掉任何东西；等写满几个 G 再设，就是拿整个传输去赌。
-    //
-    // 设不上就算了（best-effort，同 sftp_write_atomic）：服务器不支持 SETSTAT 时结果不过是
-    // 退回"用默认权限"，也就是这次修复之前的状态，不会更糟，但不该因此让整个上传失败。
+    let mut rf = match sftp.open_with_flags(&part, flags).await {
+        Ok(f) => f,
+        Err(e) if start == 0 && super::super::sftp::is_sftp_permission_denied(&e) => {
+            // 若上次中断留下了只读（0444/0400）的 .ishell-part，先删再新建
+            let _ = sftp.remove_file(&part).await;
+            sftp.open_with_flags(&part, flags).await?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if start == 0 {
+        *part_ready = true;
+    }
+    // 权限**在写内容之前**落到分段文件上（防部分服务器写后 SETSTAT 截断），但保留属主写位
+    // `| 0o200`——否则覆盖 0444/0400 文件时，中途重试再次打开 .ishell-part 会报 PermissionDenied。
+    // 若原文件不含属主写位，在校验完毕换入后再补设精确只读位。
     if start == 0 {
         if let Some(mode) = orig_perm {
             let _ = sftp
-                .set_metadata(&part, super::super::sftp::perm_only_attrs(mode))
+                .set_metadata(&part, super::super::sftp::perm_only_attrs(mode | 0o200))
                 .await;
         }
     }
@@ -626,51 +699,64 @@ pub(super) async fn upload_file_once(
         }
     }
 
-    // 3) 原子换入：SFTP 的 rename 在目标已存在时可能失败（非 POSIX rename），故先把已存在
-    //    的原文件挪到 .bak，再换入临时文件，失败则从 .bak 还原——任一步失败原文件都不丢。
-    //
-    //    **是否已备份由 rename 的结果判定，不依赖可能瞬时失败的 stat**：明确的 NoSuchFile
-    //    才是「原文件不存在」；其它错误（权限/网络/被占用）真相不明，此时绝不能当成"新建"
-    //    继续往下换入——万一原文件其实存在，就会在没有备份的情况下被直接覆盖。
-    let bak = format!("{target}.ishell-bak-{}", super::rand_hex(6));
-    let backed_up = match sftp.rename(target, &bak).await {
-        Ok(()) => true,
-        Err(e) if is_sftp_not_found(&e) => false,
-        Err(e) => anyhow::bail!(
-            "{}",
-            match crate::i18n::current() {
-                crate::i18n::Lang::Zh => format!(
-                    "无法确认原文件状态（备份步骤失败，非「文件不存在」）：{e}，已中止换入，原文件未改动。\
-                     覆盖已有文件需要对**所在目录**有写权限（要在里面建临时文件再改名），\
-                     只对文件本身可写是不够的——权限不足多半就是这个原因"
-                ),
-                crate::i18n::Lang::En => format!(
-                    "could not determine original file state (backup failed, not \"not found\"): {e}; swap aborted, original unchanged"
-                ),
+    // 3) 原子换入：放进独立 tokio::spawn 任务中执行，屏蔽外层 CancelTransfer 的硬 drop，
+    //    确保 `rename(target->bak) + rename(part->target) + 回滚` 不会在半途被打断令原文件消失。
+    let sftp_swap = sftp.clone();
+    let part_swap = part.clone();
+    let target_swap = target.to_string();
+    let swap_res = tokio::spawn(async move {
+        let bak = format!("{target_swap}.ishell-bak-{}", super::rand_hex(6));
+        let backed_up = match sftp_swap.rename(&target_swap, &bak).await {
+            Ok(()) => true,
+            Err(e) if is_sftp_not_found(&e) => false,
+            Err(e) => anyhow::bail!(
+                "{}",
+                match crate::i18n::current() {
+                    crate::i18n::Lang::Zh => format!(
+                        "无法确认原文件状态（备份步骤失败，非「文件不存在」）：{e}，已中止换入，原文件未改动。\
+                         覆盖已有文件需要对**所在目录**有写权限（要在里面建临时文件再改名），\
+                         只对文件本身可写是不够的——权限不足多半就是这个原因"
+                    ),
+                    crate::i18n::Lang::En => format!(
+                        "could not determine original file state (backup failed, not \"not found\"): {e}; swap aborted, original unchanged"
+                    ),
+                }
+            ),
+        };
+        if let Err(e) = sftp_swap.rename(&part_swap, &target_swap).await {
+            let restored = backed_up && sftp_swap.rename(&bak, &target_swap).await.is_ok();
+            anyhow::bail!(
+                "{}",
+                match (crate::i18n::current(), backed_up, restored) {
+                    (crate::i18n::Lang::Zh, false, _) => format!("换入失败，原文件未改动：{e}"),
+                    (crate::i18n::Lang::Zh, true, true) => format!("换入失败，已还原原文件：{e}"),
+                    (crate::i18n::Lang::Zh, true, false) =>
+                        format!("换入失败且未能还原，原文件备份在 {bak}：{e}"),
+                    (crate::i18n::Lang::En, false, _) =>
+                        format!("swap failed, original unchanged: {e}"),
+                    (crate::i18n::Lang::En, true, true) =>
+                        format!("swap failed, original restored: {e}"),
+                    (crate::i18n::Lang::En, true, false) =>
+                        format!("swap failed and not restored; original is at {bak}: {e}"),
+                }
+            );
+        }
+        if backed_up {
+            let _ = sftp_swap.remove_file(&bak).await; // 换入成功：清理备份
+        }
+        // 原文件若不含属主写位（如 0444/0400），换入后再精确还原（perm_only_attrs 不带 size）
+        if let Some(mode) = orig_perm {
+            if mode & 0o200 == 0 {
+                let _ = sftp_swap
+                    .set_metadata(&target_swap, super::super::sftp::perm_only_attrs(mode))
+                    .await;
             }
-        ),
-    };
-    if let Err(e) = sftp.rename(&part, target).await {
-        let restored = backed_up && sftp.rename(&bak, target).await.is_ok();
-        anyhow::bail!(
-            "{}",
-            match (crate::i18n::current(), backed_up, restored) {
-                (crate::i18n::Lang::Zh, false, _) => format!("换入失败，原文件未改动：{e}"),
-                (crate::i18n::Lang::Zh, true, true) => format!("换入失败，已还原原文件：{e}"),
-                (crate::i18n::Lang::Zh, true, false) =>
-                    format!("换入失败且未能还原，原文件备份在 {bak}：{e}"),
-                (crate::i18n::Lang::En, false, _) =>
-                    format!("swap failed, original unchanged: {e}"),
-                (crate::i18n::Lang::En, true, true) =>
-                    format!("swap failed, original restored: {e}"),
-                (crate::i18n::Lang::En, true, false) =>
-                    format!("swap failed and not restored; original is at {bak}: {e}"),
-            }
-        );
-    }
-    if backed_up {
-        let _ = sftp.remove_file(&bak).await; // 换入成功：清理备份
-    }
+        }
+        Ok::<(), anyhow::Error>(())
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("原子换入任务异常：{e}"))?;
+    swap_res?;
     Ok(())
 }
 
@@ -703,7 +789,7 @@ mod live_sftp_tests {
     }
 
     struct Env {
-        sftp: russh_sftp::client::SftpSession,
+        sftp: Arc<russh_sftp::client::SftpSession>,
         dir: String,
         /// 持有连接句柄，drop 了通道就断；也用来跑 shell 命令（见 `exec`）
         handle: russh::client::Handle<TestHandler>,
@@ -785,9 +871,11 @@ mod live_sftp_tests {
 
         let channel = handle.channel_open_session().await.expect("开通道");
         channel.request_subsystem(true, "sftp").await.expect("sftp");
-        let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
-            .await
-            .expect("sftp 会话");
+        let sftp = Arc::new(
+            russh_sftp::client::SftpSession::new(channel.into_stream())
+                .await
+                .expect("sftp 会话"),
+        );
         let dir = format!("/tmp/ishell-upload-it-{}", super::super::rand_hex(8));
         sftp.create_dir(dir.clone()).await.expect("建测试目录");
         Some(Env { sftp, dir, handle })

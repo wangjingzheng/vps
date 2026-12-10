@@ -100,7 +100,7 @@ impl ConflictPolicy {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub enum AuthMethod {
     Password(String),
     /// 私钥文件路径（可选 passphrase）
@@ -112,6 +112,21 @@ pub enum AuthMethod {
     Agent,
     /// 键盘交互（keyboard-interactive）：按服务器提示逐项输入，支持 OTP / 二次验证
     Interactive,
+}
+
+impl std::fmt::Debug for AuthMethod {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Password(_) => f.write_str("Password(<redacted>)"),
+            Self::KeyFile { path, passphrase } => f
+                .debug_struct("KeyFile")
+                .field("path", path)
+                .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::Agent => f.write_str("Agent"),
+            Self::Interactive => f.write_str("Interactive"),
+        }
+    }
 }
 
 /// 目录列举请求的全局单调序号源。所有 `UiCommand::ListDir` 的 `gen` 都取自这里，保证
@@ -336,6 +351,11 @@ pub struct DirectSpec {
     /// true：本机 known_hosts 已有该目标 → 远端 ssh 用 StrictHostKeyChecking=yes；
     /// false：用户已确认首次 TOFU → 用 accept-new（仅首次自动信任）。
     pub dest_host_known: bool,
+    /// 本机 `~/.ssh/known_hosts` 中匹配目标主机的公钥行；投放为源机临时 `known_hosts`
+    /// 以配合 `StrictHostKeyChecking=yes` 真正校验目标指纹。
+    pub dest_known_hosts: Vec<String>,
+    /// 目标已存在时的冲突策略。
+    pub policy: ConflictPolicy,
 }
 
 /// 端口转发类型。
@@ -382,8 +402,10 @@ pub enum WorkerEvent {
     McpBound(bool),
     /// 远端是否支持 Linux /proc 系统监控（连接后探测一次）
     MonitorSupport(bool),
-    /// 目录列表结果。`gen` 原样回传自对应的 `ListDir` 请求，UI 据此丢弃乱序/陈旧结果。
+    /// 目录列表结果。`gen` 原样回传自对应的 `ListDir` 请求，UI 据此丢弃乱序/陈旧结果；
+    /// `req_path` 为规范化前的原始请求路径，供 UI 精确匹配软链导航而不被并发祖先列举误劫持。
     DirListing {
+        req_path: Option<String>,
         path: String,
         entries: Vec<FileEntry>,
         gen: u64,
@@ -516,6 +538,8 @@ pub enum WorkerEvent {
     TransferDone {
         id: u64,
         ok: bool,
+        /// 是否因冲突策略 `ConflictPolicy::Skip` 被跳过（剪切粘贴据此判断是否保留源，不依赖文案前缀）。
+        skipped: bool,
         message: String,
         refresh_dir: Option<String>,
     },

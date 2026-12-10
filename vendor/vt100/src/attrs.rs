@@ -14,24 +14,36 @@ pub enum Color {
     Rgb(u8, u8, u8),
 }
 
-const TEXT_MODE_INTENSITY: u8 = 0b0000_0011;
-const TEXT_MODE_BOLD: u8 = 0b0000_0001;
-const TEXT_MODE_DIM: u8 = 0b0000_0010;
-const TEXT_MODE_ITALIC: u8 = 0b0000_0100;
-const TEXT_MODE_UNDERLINE: u8 = 0b0000_1000;
-const TEXT_MODE_INVERSE: u8 = 0b0001_0000;
-const TEXT_MODE_BLINK: u8 = 0b0010_0000;
-const TEXT_MODE_STRIKETHROUGH: u8 = 0b0100_0000;
-const TEXT_MODE_DOUBLE_UNDERLINE: u8 = 0b1000_0000;
+const TEXT_MODE_INTENSITY: u16 = 0b0000_0000_0011;
+const TEXT_MODE_BOLD: u16 = 0b0000_0000_0001;
+const TEXT_MODE_DIM: u16 = 0b0000_0000_0010;
+const TEXT_MODE_ITALIC: u16 = 0b0000_0000_0100;
+const TEXT_MODE_UNDERLINE: u16 = 0b0000_0000_1000;
+const TEXT_MODE_INVERSE: u16 = 0b0000_0001_0000;
+const TEXT_MODE_BLINK: u16 = 0b0000_0010_0000;
+const TEXT_MODE_STRIKETHROUGH: u16 = 0b0000_0100_0000;
+const TEXT_MODE_DOUBLE_UNDERLINE: u16 = 0b0000_1000_0000;
+const TEXT_MODE_HIDDEN: u16 = 0b0001_0000_0000;
+const TEXT_MODE_OVERLINE: u16 = 0b0010_0000_0000;
+const TEXT_MODE_CURLY_UNDERLINE: u16 = 0b0100_0000_0000;
 
 #[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Attrs {
     pub fgcolor: Color,
     pub bgcolor: Color,
-    pub mode: u8,
+    pub mode: u16,
 }
 
 impl Attrs {
+    /// Background Color Erase attributes: preserves only `bgcolor` and clears
+    /// all text flags and foreground color per xterm BCE semantics.
+    pub fn bce(self) -> Self {
+        Self {
+            bgcolor: self.bgcolor,
+            ..Self::default()
+        }
+    }
+
     pub fn bold(&self) -> bool {
         self.mode & TEXT_MODE_BOLD != 0
     }
@@ -40,17 +52,15 @@ impl Attrs {
         self.mode & TEXT_MODE_DIM != 0
     }
 
-    fn intensity(&self) -> u8 {
+    fn intensity(&self) -> u16 {
         self.mode & TEXT_MODE_INTENSITY
     }
 
     pub fn set_bold(&mut self) {
-        self.mode &= !TEXT_MODE_INTENSITY;
         self.mode |= TEXT_MODE_BOLD;
     }
 
     pub fn set_dim(&mut self) {
-        self.mode &= !TEXT_MODE_INTENSITY;
         self.mode |= TEXT_MODE_DIM;
     }
 
@@ -76,9 +86,12 @@ impl Attrs {
 
     pub fn set_underline(&mut self, underline: bool) {
         if underline {
+            self.mode &= !(TEXT_MODE_DOUBLE_UNDERLINE | TEXT_MODE_CURLY_UNDERLINE);
             self.mode |= TEXT_MODE_UNDERLINE;
         } else {
-            self.mode &= !TEXT_MODE_UNDERLINE;
+            self.mode &= !(TEXT_MODE_UNDERLINE
+                | TEXT_MODE_DOUBLE_UNDERLINE
+                | TEXT_MODE_CURLY_UNDERLINE);
         }
     }
 
@@ -124,9 +137,47 @@ impl Attrs {
 
     pub fn set_double_underline(&mut self, on: bool) {
         if on {
+            self.mode &= !TEXT_MODE_CURLY_UNDERLINE;
             self.mode |= TEXT_MODE_DOUBLE_UNDERLINE | TEXT_MODE_UNDERLINE;
         } else {
             self.mode &= !TEXT_MODE_DOUBLE_UNDERLINE;
+        }
+    }
+
+    pub fn curly_underline(&self) -> bool {
+        self.mode & TEXT_MODE_CURLY_UNDERLINE != 0
+    }
+
+    pub fn set_curly_underline(&mut self, on: bool) {
+        if on {
+            self.mode &= !TEXT_MODE_DOUBLE_UNDERLINE;
+            self.mode |= TEXT_MODE_CURLY_UNDERLINE | TEXT_MODE_UNDERLINE;
+        } else {
+            self.mode &= !TEXT_MODE_CURLY_UNDERLINE;
+        }
+    }
+
+    pub fn hidden(&self) -> bool {
+        self.mode & TEXT_MODE_HIDDEN != 0
+    }
+
+    pub fn set_hidden(&mut self, on: bool) {
+        if on {
+            self.mode |= TEXT_MODE_HIDDEN;
+        } else {
+            self.mode &= !TEXT_MODE_HIDDEN;
+        }
+    }
+
+    pub fn overline(&self) -> bool {
+        self.mode & TEXT_MODE_OVERLINE != 0
+    }
+
+    pub fn set_overline(&mut self, on: bool) {
+        if on {
+            self.mode |= TEXT_MODE_OVERLINE;
+        } else {
+            self.mode &= !TEXT_MODE_OVERLINE;
         }
     }
 
@@ -157,9 +208,8 @@ impl Attrs {
         } else {
             attrs.intensity(match self.intensity() {
                 0 => crate::term::Intensity::Normal,
-                TEXT_MODE_BOLD => crate::term::Intensity::Bold,
                 TEXT_MODE_DIM => crate::term::Intensity::Dim,
-                _ => unreachable!(),
+                _ => crate::term::Intensity::Bold,
             })
         };
         let attrs = if self.italic() == other.italic() {

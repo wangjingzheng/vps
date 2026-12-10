@@ -47,17 +47,25 @@ pub(super) fn strip_ansi_to_text(bytes: &[u8]) -> String {
                         }
                     }
                 }
-                // 字符串类序列（DCS / SOS / PM / APC）：负载一直到 ST（或 BEL），整体丢弃
+                // 字符串类序列（DCS / SOS / PM / APC）：负载一直到 ST（`ESC \`）或 CAN/SUB，
+                // 不认 BEL（tmux 透传内含 BEL 终止的 OSC）。对 `tmux;` 透传识别成对 `ESC ESC`。
                 Some('P' | 'X' | '^' | '_') => {
-                    chars.next();
+                    let kind = chars.next();
+                    let is_tmux =
+                        kind == Some('P') && chars.clone().take(5).eq("tmux;".chars());
                     while let Some(c2) = chars.next() {
-                        // BEL 收尾；CAN / SUB 打断序列，后面的内容回到正文
-                        if matches!(c2, '\x07' | '\x18' | '\x1a') {
+                        if matches!(c2, '\x18' | '\x1a') {
                             break;
                         }
-                        if c2 == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
+                        if c2 == '\x1b' {
+                            if is_tmux && chars.peek() == Some(&'\x1b') {
+                                chars.next();
+                                continue;
+                            }
+                            if chars.peek() == Some(&'\\') {
+                                chars.next();
+                                break;
+                            }
                         }
                     }
                 }
@@ -98,9 +106,12 @@ struct CellAttrs {
     italic: bool,
     underline: bool,
     double_underline: bool,
+    curly_underline: bool,
     blink: bool,
     strikethrough: bool,
     inverse: bool,
+    hidden: bool,
+    overline: bool,
 }
 
 impl CellAttrs {
@@ -112,9 +123,12 @@ impl CellAttrs {
         italic: false,
         underline: false,
         double_underline: false,
+        curly_underline: false,
         blink: false,
         strikethrough: false,
         inverse: false,
+        hidden: false,
+        overline: false,
     };
     fn of(c: &vt100::Cell) -> Self {
         Self {
@@ -125,9 +139,12 @@ impl CellAttrs {
             italic: c.italic(),
             underline: c.underline(),
             double_underline: c.double_underline(),
+            curly_underline: c.curly_underline(),
             blink: c.blink(),
             strikethrough: c.strikethrough(),
             inverse: c.inverse(),
+            hidden: c.hidden(),
+            overline: c.overline(),
         }
     }
     /// 生成「自包含」的 SGR：先 reset(0) 再追加非默认属性，无需跟踪上一状态的开关位。
@@ -142,7 +159,9 @@ impl CellAttrs {
         if self.italic {
             p.push("3".into());
         }
-        if self.double_underline {
+        if self.curly_underline {
+            p.push("4:3".into());
+        } else if self.double_underline {
             // 21 同时置下划线与双下划线（vt100 的 set_double_underline 就是这么做的）
             p.push("21".into());
         } else if self.underline {
@@ -154,8 +173,14 @@ impl CellAttrs {
         if self.inverse {
             p.push("7".into());
         }
+        if self.hidden {
+            p.push("8".into());
+        }
         if self.strikethrough {
             p.push("9".into());
+        }
+        if self.overline {
+            p.push("53".into());
         }
         push_sgr_color(&mut p, self.fg, true);
         push_sgr_color(&mut p, self.bg, false);
@@ -194,8 +219,13 @@ pub(super) fn pen_sgr(screen: &vt100::Screen) -> Vec<u8> {
         dim: screen.dim(),
         italic: screen.italic(),
         underline: screen.underline(),
+        double_underline: screen.double_underline(),
+        curly_underline: screen.curly_underline(),
+        blink: screen.blink(),
+        strikethrough: screen.strikethrough(),
         inverse: screen.inverse(),
-        ..CellAttrs::DEFAULT
+        hidden: screen.hidden(),
+        overline: screen.overline(),
     };
     if pen == CellAttrs::DEFAULT {
         Vec::new()
@@ -204,13 +234,14 @@ pub(super) fn pen_sgr(screen: &vt100::Screen) -> Vec<u8> {
     }
 }
 
-/// 把可见屏第 `row` 行序列化为带 SGR 的字节（裁掉行尾空白；空行返回空 Vec）。
+/// 把可见屏第 `row` 行序列化为带 SGR 的字节（裁掉行尾无背景空白；空行返回空 Vec）。
 /// 行内属性变化时插入自包含 SGR，行尾补 `\x1b[0m`，使各行互不影响。
 pub(super) fn serialize_row(screen: &vt100::Screen, row: u16, cols: u16) -> Vec<u8> {
     serialize_cells(screen, row, 0, row_content_end(screen, row, cols))
 }
 
-/// 该行最后一个有内容的列(+1)。
+/// 该行最后一个有内容的列(+1)。不把行尾 BCE 彩色空单元格当内容：否则窗口变窄重排时，
+/// 每条带背景色的整行（如 git diff/delta）都会把行尾空白折出一行额外的实心色块。
 fn row_content_end(screen: &vt100::Screen, row: u16, cols: u16) -> u16 {
     let mut last = 0u16;
     for c in 0..cols {
@@ -339,8 +370,12 @@ pub(super) fn incomplete_csi_tail(data: &[u8], cap: usize) -> Option<usize> {
                 let mut terminated = false;
                 while i < data.len() {
                     let b = data[i];
+                    if b == 0x1b {
+                        terminated = true;
+                        break;
+                    }
                     i += 1;
-                    if (0x40..=0x7e).contains(&b) {
+                    if (0x40..=0x7e).contains(&b) || matches!(b, 0x18 | 0x1a) {
                         terminated = true;
                         break;
                     }
@@ -355,14 +390,20 @@ pub(super) fn incomplete_csi_tail(data: &[u8], cap: usize) -> Option<usize> {
                 i += 2;
                 let mut terminated = false;
                 while i < data.len() {
-                    if data[i] == 0x07 {
+                    if matches!(data[i], 0x07 | 0x18 | 0x1a) {
                         i += 1;
                         terminated = true;
                         break;
                     }
-                    if data[i] == 0x1b && data.get(i + 1) == Some(&b'\\') {
-                        i += 2;
-                        terminated = true;
+                    if data[i] == 0x1b {
+                        match data.get(i + 1) {
+                            Some(b'\\') => {
+                                i += 2;
+                                terminated = true;
+                            }
+                            None => {} // ST 前半未闭合
+                            Some(_) => terminated = true, // 非 ST ESC 中止 OSC，从该 ESC 重扫
+                        }
                         break;
                     }
                     i += 1;
@@ -371,21 +412,11 @@ pub(super) fn incomplete_csi_tail(data: &[u8], cap: usize) -> Option<usize> {
                     return None;
                 }
             }
-            Some(b'P') | Some(b'X') | Some(b'^') | Some(b'_') => {
-                i += 2;
-                let mut terminated = false;
-                while i < data.len() {
-                    if data[i] == 0x1b && data.get(i + 1) == Some(&b'\\') {
-                        i += 2;
-                        terminated = true;
-                        break;
-                    }
-                    i += 1;
-                }
-                if !terminated {
-                    return None;
-                }
-            }
+            Some(b'P' | b'X' | b'^' | b'_') => match super::osc::skip_dcs_payload(data, i + 2) {
+                Some(next) => i = next,
+                None => return None,
+            },
+            Some(0x1b) => i += 1,
             Some(_) => i += 2,
         }
     }

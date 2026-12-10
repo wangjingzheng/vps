@@ -76,12 +76,18 @@ pub(in crate::ssh) async fn sftp_write_atomic(
         path.to_string()
     };
 
-    // 仅用于「保存前继承原文件权限」；取不到（新建 / 断链）则不设权限，不影响保存成败。
-    let orig_perm = sftp
-        .metadata(&target)
-        .await
-        .ok()
-        .and_then(|m| m.permissions);
+    // 仅用于「保存前继承原文件权限」；同时拒绝覆写已存在的目录，避免 rename 把目录挪进 .bak
+    // 后再拿普通文件顶替原路径。
+    let orig_meta = sftp.metadata(&target).await.ok();
+    if orig_meta.as_ref().is_some_and(|m| m.is_dir()) {
+        return Err(anyhow::anyhow!(match crate::i18n::current() {
+            crate::i18n::Lang::Zh => format!("目标路径是目录，不能按文件覆盖写入：{target}"),
+            crate::i18n::Lang::En => {
+                format!("Target path is a directory, cannot overwrite as a file: {target}")
+            }
+        }));
+    }
+    let orig_perm = orig_meta.and_then(|m| m.permissions);
 
     let tmp = format!("{target}.ishell-tmp-{}", rand_hex(6));
     // 打开与写入分开：「临时文件建不出来（目录不可写）」要能和「写到一半失败」区分开，
@@ -163,17 +169,16 @@ pub(in crate::ssh) async fn sftp_write_atomic(
         let _ = sftp.remove_file(&tmp).await;
         return Err(anyhow::anyhow!(
             match (crate::i18n::current(), backed_up, restored) {
-                (crate::i18n::Lang::Zh, false, _) =>
-                    format!("保存失败（原文件未改动，新内容在 {tmp}）：{e}"),
+                (crate::i18n::Lang::Zh, false, _) => format!("保存失败（原文件未改动）：{e}"),
                 (crate::i18n::Lang::Zh, true, true) => format!("替换失败，已还原原文件：{e}"),
-                (crate::i18n::Lang::Zh, true, false) =>
-                    format!("替换失败且未能还原，原文件在 {bak}：{e}"),
-                (crate::i18n::Lang::En, false, _) =>
-                    format!("save failed (original unchanged, new content at {tmp}): {e}"),
-                (crate::i18n::Lang::En, true, true) =>
-                    format!("replace failed, original restored: {e}"),
-                (crate::i18n::Lang::En, true, false) =>
-                    format!("replace failed and not restored; original is at {bak}: {e}"),
+                (crate::i18n::Lang::Zh, true, false) => {
+                    format!("替换失败且未能还原，原文件在 {bak}：{e}")
+                }
+                (crate::i18n::Lang::En, false, _) => format!("save failed (original unchanged): {e}"),
+                (crate::i18n::Lang::En, true, true) => format!("replace failed, original restored: {e}"),
+                (crate::i18n::Lang::En, true, false) => {
+                    format!("replace failed and not restored; original is at {bak}: {e}")
+                }
             }
         ));
     }
@@ -250,20 +255,23 @@ pub(in crate::ssh) async fn sftp_write_in_place(
     };
     // `metadata` 跟随符号链接；只对已存在的普通文件退化。新建文件在不可写目录里本来也建
     // 不出来；FIFO / 设备文件原地写会卡住或写到别处。
-    match sftp.metadata(path).await {
-        Ok(m) if matches!(m.file_type(), russh_sftp::protocol::FileType::File) => {}
+    let orig_size = match sftp.metadata(path).await {
+        Ok(m) if matches!(m.file_type(), russh_sftp::protocol::FileType::File) => m.size,
         Ok(_) => return Err(untouched(anyhow::anyhow!("not a regular file"))),
         Err(e) => return Err(untouched(e.into())),
-    }
+    };
     let f = sftp
         .open_with_flags(path, OpenFlags::WRITE)
         .await
         .map_err(|e| untouched(e.into()))?;
     let touched = |err: anyhow::Error| InPlaceError { touched: true, err };
     sftp_write_chunks(f, path, data, sink).await.map_err(touched)?;
-    sftp.set_metadata(path, super::size_only_attrs(data.len() as u64))
-        .await
-        .map_err(|e| touched(e.into()))?;
+    // 仅在新内容短于原大小（或未知原大小）时发 SETSTAT 截断尾部，避免在限制 SETSTAT 的服务端无谓失败。
+    if orig_size.is_none_or(|s| (data.len() as u64) < s) {
+        sftp.set_metadata(path, super::size_only_attrs(data.len() as u64))
+            .await
+            .map_err(|e| touched(e.into()))?;
+    }
     if !sftp_verify_size(sftp, path, data.len()).await {
         return Err(touched(anyhow::anyhow!("size mismatch after write")));
     }

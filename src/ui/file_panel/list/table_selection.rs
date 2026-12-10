@@ -4,6 +4,7 @@ use super::super::super::FilePanelState;
 
 pub(super) fn apply_click_selection(
     state: &mut FilePanelState,
+    entry_count: usize,
     clicks: Vec<usize>,
     rclick: Option<usize>,
     mod_ctrl: bool,
@@ -11,8 +12,11 @@ pub(super) fn apply_click_selection(
 ) {
     // 处理选择（单选 / Ctrl 多选 / Shift 区间）
     for i in clicks {
+        if i >= entry_count {
+            continue;
+        }
         if mod_shift {
-            if let Some(a) = state.anchor {
+            if let Some(a) = state.anchor.filter(|&a| a < entry_count) {
                 let (lo, hi) = (a.min(i), a.max(i));
                 if !mod_ctrl {
                     state.selected.clear();

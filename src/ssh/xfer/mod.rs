@@ -19,6 +19,7 @@ use super::auth::{open_sftp, ClientHandler};
 use super::UiSink;
 
 use direct::direct_transfer;
+pub(in crate::ssh) use direct::KeyCleanupTracker;
 pub(crate) use direct::{direct_relay_copy, trust_temp_key, untrust_temp_key};
 use download::{download, download_to_mcp, relay_read_file};
 use upload::{upload, upload_from_mcp};
@@ -150,6 +151,7 @@ pub(super) fn start_xfer(
     sink: &UiSink,
     done_tx: &UnboundedSender<u64>,
     cancels: &mut HashMap<u64, XferCancel>,
+    key_tracker: &KeyCleanupTracker,
     p: PendingXfer,
 ) {
     let cancel = Arc::new(AtomicBool::new(false));
@@ -167,6 +169,7 @@ pub(super) fn start_xfer(
     let s_cancel = sink.clone();
     let cancel_work = cancel.clone();
     let dtx = done_tx.clone();
+    let kt = key_tracker.clone();
     tokio::spawn(async move {
         // 实际传输；被取消时整个 future 在 select 中被 drop，正在进行的 SFTP 写/flush 立即中止
         let work = async move {
@@ -191,7 +194,7 @@ pub(super) fn start_xfer(
                             policy,
                         } => {
                             upload(
-                                sftp.as_ref(),
+                                &sftp,
                                 id,
                                 local,
                                 remote_dir,
@@ -209,7 +212,7 @@ pub(super) fn start_xfer(
                             remote_path,
                         } => {
                             upload_from_mcp(
-                                sftp.as_ref(),
+                                &sftp,
                                 id,
                                 source,
                                 size,
@@ -239,7 +242,7 @@ pub(super) fn start_xfer(
                             reader,
                         } => {
                             upload_from_mcp(
-                                sftp.as_ref(),
+                                &sftp,
                                 id,
                                 Box::new(reader),
                                 size,
@@ -250,19 +253,43 @@ pub(super) fn start_xfer(
                             .await
                         }
                         PendingXfer::Direct(spec) => {
-                            direct_transfer(h.clone(), sftp, *spec, &s, cancel_work).await
+                            direct_transfer(h.clone(), sftp, *spec, &s, cancel_work, kt).await
                         }
                     }
                 }
-                Err(e) => s.send(WorkerEvent::TransferDone {
-                    id,
-                    ok: false,
-                    message: match crate::i18n::current() {
+                Err(e) => {
+                    let msg = match crate::i18n::current() {
                         crate::i18n::Lang::Zh => format!("SFTP 不可用：{e}"),
                         crate::i18n::Lang::En => format!("SFTP unavailable: {e}"),
-                    },
-                    refresh_dir: None,
-                }),
+                    };
+                    match p {
+                        PendingXfer::RelayReadFile { id, .. } => {
+                            s.send(WorkerEvent::RelaySourceResult {
+                                id,
+                                result: Err(msg),
+                            });
+                        }
+                        PendingXfer::DownloadToMcp {
+                            id, download_sink, ..
+                        } => {
+                            let _ = download_sink.send(Err(msg.clone()));
+                            s.send(WorkerEvent::TransferDone {
+                                id,
+                                ok: false,
+                                skipped: false,
+                                message: msg,
+                                refresh_dir: None,
+                            });
+                        }
+                        _ => s.send(WorkerEvent::TransferDone {
+                            id,
+                            ok: false,
+                            skipped: false,
+                            message: msg,
+                            refresh_dir: None,
+                        }),
+                    }
+                }
             }
         };
         tokio::select! {
@@ -272,7 +299,7 @@ pub(super) fn start_xfer(
                 // 通知可能已 detach 的子任务（download 分块）也尽快停下
                 cancel.store(true, Ordering::Relaxed);
                 s_cancel.send(WorkerEvent::TransferDone {
-                    id, ok: false, message: crate::i18n::tr("已取消", "Canceled").into(), refresh_dir: None,
+                    id, ok: false, skipped: false, message: crate::i18n::tr("已取消", "Canceled").into(), refresh_dir: None,
                 });
             }
         }

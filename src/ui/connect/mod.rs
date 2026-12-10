@@ -107,6 +107,11 @@ impl ConnectForm {
         self.mode = Mode::List;
         self.saved = store::load();
         self.error = None;
+        self.notice = None;
+        self.sel = None;
+        self.editing = None;
+        self.confirm_delete = None;
+        self.import_candidates = None;
     }
 
     /// 自检：直接打开到新建表单（仅供截图）。

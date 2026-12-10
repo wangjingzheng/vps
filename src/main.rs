@@ -71,11 +71,11 @@ fn main() -> eframe::Result<()> {
     // 必须在下面清掉 WAYLAND_DISPLAY **之前**判断：强制 X11 时跑在 XWayland 上，被藏起的窗口
     // 同样收不到合成器的帧回调，vsync 的风险和原生 Wayland 一样。
     let wayland_session = is_wayland_session(
-        std::env::var_os("WAYLAND_DISPLAY").is_some(),
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty()),
         std::env::var("XDG_SESSION_TYPE").ok().as_deref(),
     );
     #[cfg(target_os = "linux")]
-    if store::load_force_x11() || std::env::var_os("ISHELL_X11").is_some() {
+    if store::load_force_x11() || env_truthy("ISHELL_X11") {
         std::env::remove_var("WAYLAND_DISPLAY");
         log::info!("已强制 X11 后端（清空 WAYLAND_DISPLAY）以修复输入法");
     }
@@ -89,8 +89,8 @@ fn main() -> eframe::Result<()> {
     // 环境变量根本不会被读。别再往这儿加。
 
     // Logo / 图标生成模式：窄长（logo）或方形（icon）画布，用于截图生成素材
-    let logo = std::env::var("ISHELL_LOGO").is_ok();
-    let icon_gen = std::env::var("ISHELL_ICON").is_ok();
+    let logo = env_truthy("ISHELL_LOGO");
+    let icon_gen = env_truthy("ISHELL_ICON");
     let viewport = if icon_gen {
         egui::ViewportBuilder::default().with_inner_size([256.0, 256.0])
     } else if logo {
@@ -123,13 +123,10 @@ fn main() -> eframe::Result<()> {
     //
     // 覆盖：`ISHELL_NO_VSYNC=1` 强制关；`ISHELL_VSYNC=1` 强制开（Wayland 上仍可能在最小化
     // 后卡死，仅调试/接受风险时用）。
-    let vsync = choose_vsync(
-        std::env::var_os("ISHELL_NO_VSYNC").is_some(),
-        std::env::var_os("ISHELL_VSYNC").is_some(),
-        wayland_session,
-    );
+    let no_vsync = env_truthy("ISHELL_NO_VSYNC");
+    let vsync = choose_vsync(no_vsync, env_truthy("ISHELL_VSYNC"), wayland_session);
     if !vsync {
-        if std::env::var_os("ISHELL_NO_VSYNC").is_some() {
+        if no_vsync {
             log::info!("已关闭垂直同步（ISHELL_NO_VSYNC）：交换缓冲不再等垂直同步");
         } else if wayland_session {
             log::info!(
@@ -149,6 +146,15 @@ fn main() -> eframe::Result<()> {
         native_options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
     )
+}
+
+/// 环境变量布尔判定：未设置、空值、`0`、`false`（忽略大小写）均视为关闭，其余视为开启。
+fn env_truthy(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| {
+        let s = v.to_string_lossy();
+        let t = s.trim();
+        !t.is_empty() && t != "0" && !t.eq_ignore_ascii_case("false")
+    })
 }
 
 /// 是否启用垂直同步。纯函数，便于单测覆盖 Wayland 默认关 / 环境变量覆盖。

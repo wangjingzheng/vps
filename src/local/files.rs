@@ -68,6 +68,7 @@ pub(super) async fn handle(cmd: UiCommand, sink: &UiSink) {
             sink.send(WorkerEvent::TransferDone {
                 id,
                 ok: false,
+                skipped: false,
                 message: crate::i18n::tr(
                     "本机会话无需传输：请直接用复制/粘贴",
                     "Local session needs no transfer: use copy/paste instead",
@@ -76,7 +77,141 @@ pub(super) async fn handle(cmd: UiCommand, sink: &UiSink) {
                 refresh_dir: None,
             });
         }
-        // 端口转发 / PDF / MCP 中转等：本机会话尚不支持（或不适用），忽略。
+        UiCommand::PdfInfo { id, .. } => {
+            sink.send(WorkerEvent::FileLoadFailed {
+                id,
+                message: crate::i18n::tr(
+                    "本机会话暂不支持内置 PDF 预览",
+                    "Built-in PDF preview is not supported in local sessions",
+                )
+                .into(),
+            });
+        }
+        UiCommand::PdfPage { path, page, .. } => {
+            sink.send(WorkerEvent::PdfPage {
+                path,
+                page,
+                data: Vec::new(),
+            });
+        }
+        UiCommand::PdfSearch { path, query, .. } => {
+            sink.send(WorkerEvent::PdfSearch {
+                path,
+                query,
+                hits: Vec::new(),
+                message: Some(
+                    crate::i18n::tr(
+                        "本机会话暂不支持 PDF 搜索",
+                        "PDF search is not supported in local sessions",
+                    )
+                    .into(),
+                ),
+            });
+        }
+        UiCommand::UploadFromMcp { id, .. } | UiCommand::RelayWriteFile { id, .. } => {
+            sink.send(WorkerEvent::TransferDone {
+                id,
+                ok: false,
+                skipped: false,
+                message: crate::i18n::tr(
+                    "本机会话不支持此远端传输操作",
+                    "Remote transfer operation is not supported in local sessions",
+                )
+                .into(),
+                refresh_dir: None,
+            });
+        }
+        UiCommand::DownloadToMcp {
+            id,
+            download_sink,
+            ..
+        } => {
+            let msg: String = crate::i18n::tr(
+                "本机会话不支持远端流式下载",
+                "Remote stream download is not supported in local sessions",
+            )
+            .into();
+            let _ = download_sink.send(Err(msg.clone()));
+            sink.send(WorkerEvent::TransferDone {
+                id,
+                ok: false,
+                skipped: false,
+                message: msg,
+                refresh_dir: None,
+            });
+        }
+        UiCommand::RelayReadFile { id, .. } => {
+            let msg: String = crate::i18n::tr(
+                "本机会话不支持跨会话中转读取",
+                "Relay read is not supported in local sessions",
+            )
+            .into();
+            sink.send(WorkerEvent::RelaySourceResult {
+                id,
+                result: Err(msg.clone()),
+            });
+            sink.send(WorkerEvent::TransferDone {
+                id,
+                ok: false,
+                skipped: false,
+                message: msg,
+                refresh_dir: None,
+            });
+        }
+        UiCommand::TrustTempKey { op_id, .. } => {
+            sink.send(WorkerEvent::TempKeyTrusted {
+                op_id,
+                ok: false,
+                message: crate::i18n::tr(
+                    "本机会话不支持临时 SSH 公钥信任",
+                    "Temporary SSH key trust is not supported in local sessions",
+                )
+                .into(),
+            });
+        }
+        UiCommand::UntrustTempKey { op_id, .. } => {
+            sink.send(WorkerEvent::TempKeyUntrusted {
+                op_id,
+                ok: true,
+                message: String::new(),
+            });
+        }
+        UiCommand::DirectRelayCopy { op_id, .. } => {
+            sink.send(WorkerEvent::DirectRelayDone {
+                op_id,
+                ok: false,
+                message: crate::i18n::tr(
+                    "本机会话不支持直连拷贝",
+                    "Direct copy is not supported in local sessions",
+                )
+                .into(),
+            });
+        }
+        UiCommand::DirectTransfer(spec) => {
+            sink.send(WorkerEvent::TransferDone {
+                id: spec.id,
+                ok: false,
+                skipped: false,
+                message: crate::i18n::tr(
+                    "本机会话不支持跨机直传",
+                    "Direct transfer is not supported in local sessions",
+                )
+                .into(),
+                refresh_dir: None,
+            });
+        }
+        UiCommand::AddForward(spec) => {
+            sink.send(WorkerEvent::ForwardStatus {
+                id: spec.id,
+                ok: false,
+                message: crate::i18n::tr(
+                    "本机会话不支持 SSH 端口转发",
+                    "SSH port forwarding is not supported in local sessions",
+                )
+                .into(),
+            });
+        }
+        // 其余控制类命令（如 CancelTransfer/RemoveForward/KbdResponse 等）：本机会话不适用，忽略。
         _ => {}
     }
 }
@@ -86,6 +221,7 @@ pub(super) async fn handle(cmd: UiCommand, sink: &UiSink) {
 async fn list_dir_event(path: &str, gen: u64, sink: &UiSink) {
     match list_dir(path).await {
         Ok((canon, entries)) => sink.send(WorkerEvent::DirListing {
+            req_path: Some(path.to_string()),
             path: canon,
             entries,
             gen,
@@ -109,8 +245,8 @@ async fn list_dir(path: &str) -> std::io::Result<(String, Vec<FileEntry>)> {
     let target = resolve_dir(path);
     let canon = tokio::fs::canonicalize(&target)
         .await
-        .map(|p| p.to_string_lossy().into_owned())
-        .unwrap_or_else(|_| target.to_string_lossy().into_owned());
+        .map(|p| strip_win_verbatim(&p))
+        .unwrap_or_else(|_| strip_win_verbatim(&target));
 
     let mut rd = tokio::fs::read_dir(&canon).await?;
     let mut entries = Vec::new();
@@ -147,7 +283,7 @@ async fn list_dir(path: &str) -> std::io::Result<(String, Vec<FileEntry>)> {
 /// 跟随解析目录中的符号链接：填「规范目标路径」「目标是否目录」「文件型链接的目标大小」。
 /// 本地 stat 很快，顺序解析即可；仍设一个上限，避免病态目录（海量链接）拖慢列目录。
 async fn resolve_symlinks(dir: &str, entries: &mut [FileEntry]) {
-    const MAX_LINKS: usize = 512;
+    const MAX_LINKS: usize = 4096;
     let base = PathBuf::from(dir);
     let mut done = 0usize;
     for e in entries.iter_mut() {
@@ -165,10 +301,13 @@ async fn resolve_symlinks(dir: &str, entries: &mut [FileEntry]) {
             if !m.is_dir() {
                 e.size = m.len(); // lstat 给的是链接自身长度，对用户无意义 → 换成目标大小
             }
-            e.link_target = tokio::fs::canonicalize(&full)
-                .await
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned());
+            e.link_target = match tokio::fs::canonicalize(&full).await {
+                Ok(p) => Some(strip_win_verbatim(&p)),
+                Err(_) => tokio::fs::read_link(&full)
+                    .await
+                    .ok()
+                    .map(|p| strip_win_verbatim(&p)),
+            };
         }
     }
 }
@@ -182,7 +321,19 @@ async fn read_file(path: &str, force: bool, encoding: Option<&str>, id: u64, sin
     } else {
         crate::limits::FILE_SOFT_LIMIT as usize
     };
-    let meta = tokio::fs::metadata(path).await.ok();
+    let meta = match tokio::fs::metadata(path).await {
+        Ok(m) => {
+            if !m.is_file() {
+                sink.send(WorkerEvent::FileLoadFailed {
+                    id,
+                    message: crate::i18n::tr("非普通文件，无法打开", "Not a regular file").into(),
+                });
+                return;
+            }
+            Some(m)
+        }
+        Err(_) => None,
+    };
     let total = meta.as_ref().map(|m| m.len()).unwrap_or(0);
     let file_mtime = meta.as_ref().map(|m| mtime_secs(m) as u32).unwrap_or(0);
     sink.send(WorkerEvent::FileLoadProgress { id, done: 0, total });
@@ -210,7 +361,7 @@ async fn read_file(path: &str, force: bool, encoding: Option<&str>, id: u64, sin
             }
         }
     };
-    if total as usize > limit {
+    if total > limit as u64 {
         // 非 force 超软限：列表里的旧大小可能过时，交 UI 弹确认可强制打开；force 仍超才真失败。
         if !force {
             sink.send(WorkerEvent::FileTooLarge {
@@ -258,7 +409,14 @@ async fn read_file(path: &str, force: bool, encoding: Option<&str>, id: u64, sin
 
     match res {
         Ok(Ok(data)) => {
-            if !force && data.iter().take(8000).any(|b| *b == 0) {
+            let is_utf16 = data.starts_with(&[0xFF, 0xFE])
+                || data.starts_with(&[0xFE, 0xFF])
+                || encoding.is_some_and(|e| {
+                    e.eq_ignore_ascii_case("UTF-16LE")
+                        || e.eq_ignore_ascii_case("UTF-16BE")
+                        || e.eq_ignore_ascii_case("UTF-16")
+                });
+            if !force && !is_utf16 && data.iter().take(8000).any(|b| *b == 0) {
                 sink.send(WorkerEvent::FileLoadFailed {
                     id,
                     message: crate::i18n::tr("非文本文件，无法以文本方式打开", "Not a text file")
@@ -422,32 +580,52 @@ async fn atomic_write(path: &str, data: &[u8]) -> Result<(), SaveError> {
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
-    let fname = target
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "file".into());
     let orig_perm = tokio::fs::metadata(&target)
         .await
         .ok()
         .map(|m| m.permissions());
 
-    let tmp = parent.join(format!(".{fname}.ishell-tmp-{}", rand_suffix()));
+    // 短临时文件名：避免目标文件名长达 235–255 字节时拼接原名触发 ENAMETOOLONG。
+    let tmp = parent.join(format!(
+        ".ishell-tmp-{}-{}",
+        std::process::id(),
+        rand_suffix()
+    ));
     // 权限必须在**写入内容之前**落好：`fs::write` 建出来的是 0666 & umask（通常 0644），
-    // 先写后 chmod 会让一个 0600 文件的明文有一段时间是全局可读的。目标文件不存在时
-    // 没有可继承的权限，保持默认。
-    if let Err(e) = create_with_perm(&tmp, orig_perm.clone()).await {
-        return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
-            SaveError::TmpDenied(e)
-        } else {
-            SaveError::Other(e)
-        });
+    // 先写后 chmod 会让一个 0600 文件的明文有一段时间是全局可读的；且直接通过刚打开的句柄写入，
+    // 这样保存用户自有只读文件（0444/0400）时不会在二次 open 时报 EACCES。
+    let mut f = match create_with_perm(&tmp, orig_perm.clone()).await {
+        Ok(f) => f,
+        Err(e) => {
+            return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
+                SaveError::TmpDenied(e)
+            } else {
+                SaveError::Other(e)
+            });
+        }
+    };
+    {
+        use tokio::io::AsyncWriteExt;
+        if let Err(e) = f.write_all(data).await {
+            drop(f);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(SaveError::Other(e));
+        }
+        if let Err(e) = f.flush().await {
+            drop(f);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(SaveError::Other(e));
+        }
+        if let Err(e) = f.sync_all().await {
+            drop(f);
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(SaveError::Other(e));
+        }
     }
-    if let Err(e) = tokio::fs::write(&tmp, data).await {
-        let _ = tokio::fs::remove_file(&tmp).await;
-        return Err(SaveError::Other(e));
-    }
-    // 覆盖已有文件时权限必须**确实**设上了才能换入：设不上就 rename 过去，等于把
-    // `~/.ssh/config` 这类文件从 0600 静默降成 0644。设失败宁可整个保存失败。
+    drop(f);
+    // Unix 上换入前就设好权限（0600 文件一毫秒都不会放宽）；Windows 上设只读属性会阻止
+    // rename 与失败时的 remove_file，故放到 rename 之后应用。
+    #[cfg(unix)]
     if let Some(perm) = orig_perm {
         if let Err(e) = tokio::fs::set_permissions(&tmp, perm).await {
             let _ = tokio::fs::remove_file(&tmp).await;
@@ -457,6 +635,10 @@ async fn atomic_write(path: &str, data: &[u8]) -> Result<(), SaveError> {
     if let Err(e) = tokio::fs::rename(&tmp, &target).await {
         let _ = tokio::fs::remove_file(&tmp).await;
         return Err(SaveError::Other(e));
+    }
+    #[cfg(not(unix))]
+    if let Some(perm) = orig_perm {
+        let _ = tokio::fs::set_permissions(&target, perm).await;
     }
     Ok(())
 }
@@ -530,6 +712,13 @@ async fn read_doc(id: u64, path: &str, sink: &UiSink) {
 /// 读整个文件但对累计字节做硬上限（分块，边读边判——防文件在读取期间增长绕过上限）。
 async fn read_capped(path: &str, limit: usize) -> std::io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
+    let meta = tokio::fs::metadata(path).await?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::i18n::tr("非普通文件，无法打开", "Not a regular file"),
+        ));
+    }
     let mut f = tokio::fs::File::open(path).await?;
     let mut data = Vec::new();
     let mut buf = vec![0u8; 128 * 1024];
@@ -557,8 +746,8 @@ async fn read_capped(path: &str, limit: usize) -> std::io::Result<Vec<u8>> {
 async fn tail_file(path: &str, offset: u64, sink: &UiSink) {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let size = match tokio::fs::metadata(path).await {
-        Ok(m) => m.len(),
-        Err(_) => {
+        Ok(m) if m.is_file() => m.len(),
+        _ => {
             sink.send(WorkerEvent::FileTail {
                 path: path.to_string(),
                 from: offset,
@@ -654,7 +843,7 @@ async fn mkdir(path: &str, sink: &UiSink) {
             Some(parent.clone()),
         ),
         // 失败也刷新父目录：回收前端乐观插入的占位条目（insert_new），并一致化陈旧缓存
-        Err(e) => op_done(sink, format!("操作失败：{e}"), Some(parent)),
+        Err(e) => op_done(sink, fmt_op_err(&e), Some(parent)),
     }
 }
 
@@ -705,7 +894,7 @@ async fn chmod(path: &str, mode: u32, sink: &UiSink) {
                 },
                 Some(parent.clone()),
             ),
-            Err(e) => op_done(sink, format!("操作失败：{e}"), Some(parent)),
+            Err(e) => op_done(sink, fmt_op_err(&e), Some(parent)),
         }
     }
     #[cfg(not(unix))]
@@ -724,6 +913,42 @@ async fn chmod(path: &str, mode: u32, sink: &UiSink) {
 
 async fn rename(from: &str, to: &str, sink: &UiSink) {
     let parent = parent_of(to);
+    if from == to {
+        op_done(
+            sink,
+            match crate::i18n::current() {
+                crate::i18n::Lang::Zh => format!("已重命名为：{to}"),
+                crate::i18n::Lang::En => format!("Renamed to: {to}"),
+            },
+            Some(parent),
+        );
+        return;
+    }
+    // POSIX rename(2) 会静默覆盖已有同名目标，且对指向同一 inode 的不同名硬链接会什么都不做却返回 Ok(())；
+    // 这里仅放行「同目录下仅大小写不同且指向同一目录项」的大小写不敏感改名，其余已有目标一律拒绝。
+    let is_same_dir_case_rename = {
+        let fp = Path::new(from);
+        let tp = Path::new(to);
+        let same_parent = fp.parent() == tp.parent();
+        let case_eq = fp
+            .file_name()
+            .and_then(|n| n.to_str())
+            .zip(tp.file_name().and_then(|n| n.to_str()))
+            .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase());
+        same_parent && case_eq && same_file_identity(fp, tp).await
+    };
+    if tokio::fs::symlink_metadata(to).await.is_ok() && !is_same_dir_case_rename {
+        op_done(
+            sink,
+            crate::i18n::tr(
+                "操作失败：目标名称已存在",
+                "Operation failed: target name already exists",
+            )
+            .into(),
+            Some(parent_of(from)),
+        );
+        return;
+    }
     match tokio::fs::rename(from, to).await {
         Ok(()) => op_done(
             sink,
@@ -735,7 +960,7 @@ async fn rename(from: &str, to: &str, sink: &UiSink) {
         ),
         // 失败刷新源父目录：重命名目标在不同目录时目标侧由下次进入时再拉，此处至少
         // 保证源目录一致化（行内重命名不乐观改列表，但列表可能因其他原因陈旧）
-        Err(e) => op_done(sink, format!("操作失败：{e}"), Some(parent_of(from))),
+        Err(e) => op_done(sink, fmt_op_err(&e), Some(parent_of(from))),
     }
 }
 
@@ -744,24 +969,68 @@ async fn delete_many(paths: Vec<String>, sink: &UiSink) {
         return;
     }
     let n = paths.len();
-    let parent = parent_of(&paths[0]);
+    let mut parents: Vec<String> = Vec::new();
+    for p in &paths {
+        let par = parent_of(p);
+        if !parents.contains(&par) {
+            parents.push(par);
+        }
+    }
     let mut failed: Option<String> = None;
+    let mut failed_count = 0usize;
     for p in &paths {
         // lstat（不跟随）：符号链接按「删链接本身」处理（remove_file），不去 remove_dir_all 目标。
-        let is_dir = match tokio::fs::symlink_metadata(p).await {
-            Ok(m) => m.is_dir(), // 符号链接的 is_dir 为 false → 走 remove_file，正确
+        let (is_dir, is_symlink_dir) = match tokio::fs::symlink_metadata(p).await {
+            Ok(m) => {
+                #[cfg(windows)]
+                let sym_dir = {
+                    use std::os::windows::fs::FileTypeExt;
+                    m.file_type().is_symlink_dir()
+                };
+                #[cfg(not(windows))]
+                let sym_dir = false;
+                (m.is_dir(), sym_dir)
+            }
             Err(e) => {
                 failed = Some(e.to_string());
+                failed_count += 1;
                 continue;
             }
         };
-        let r = if is_dir {
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut r = if is_symlink_dir {
+            // Windows 目录符号链接/junction 必须用 remove_dir 删除链接本身（不跟随进目标）
+            tokio::fs::remove_dir(p).await
+        } else if is_dir {
             tokio::fs::remove_dir_all(p).await
         } else {
             tokio::fs::remove_file(p).await
         };
+        #[cfg(windows)]
+        if let Err(ref e) = r {
+            if e.kind() == std::io::ErrorKind::PermissionDenied && !is_symlink_dir {
+                let p_clone = PathBuf::from(p);
+                let cleared = tokio::task::spawn_blocking(move || clear_readonly_tree(&p_clone))
+                    .await
+                    .unwrap_or_default();
+                if !cleared.is_empty() {
+                    r = if is_dir {
+                        tokio::fs::remove_dir_all(p).await
+                    } else {
+                        tokio::fs::remove_file(p).await
+                    };
+                    if r.is_err() {
+                        // 重试仍失败（如权限 ACL 或被占用）：把刚才清掉的 readonly 属性原样还原，
+                        // 遵守「失败操作不改动原文件状态」约定。
+                        let _ = tokio::task::spawn_blocking(move || restore_readonly_tree(&cleared))
+                            .await;
+                    }
+                }
+            }
+        }
         if let Err(e) = r {
             failed = Some(e.to_string());
+            failed_count += 1;
         }
     }
     let message = match &failed {
@@ -769,19 +1038,30 @@ async fn delete_many(paths: Vec<String>, sink: &UiSink) {
             crate::i18n::Lang::Zh => format!("已删除 {n} 项"),
             crate::i18n::Lang::En => format!("Deleted {n} item(s)"),
         },
+        Some(e) if failed_count == n => match crate::i18n::current() {
+            crate::i18n::Lang::Zh => format!("删除失败：{}", e.trim()),
+            crate::i18n::Lang::En => format!("Delete failed: {}", e.trim()),
+        },
         Some(e) => match crate::i18n::current() {
-            crate::i18n::Lang::Zh => format!("部分删除失败：{}", e.trim()),
-            crate::i18n::Lang::En => format!("Some deletions failed: {}", e.trim()),
+            crate::i18n::Lang::Zh => format!("部分删除失败（{failed_count}/{n}）：{}", e.trim()),
+            crate::i18n::Lang::En => {
+                format!("Some deletions failed ({failed_count}/{n}): {}", e.trim())
+            }
         },
     };
-    op_done(sink, message, Some(parent));
+    for par in parents {
+        op_done(sink, message.clone(), Some(par));
+    }
 }
 
 /// 以指定权限创建一个空文件（不存在才创建，已存在则报错——临时名带随机后缀，撞名即异常）。
 ///
 /// Unix 下用 `OpenOptions::mode` 在 `open(2)` 时就带上权限位，避免「先按 umask 建、再 chmod」
 /// 中间那段窗口里文件是全局可读的。非 Unix 平台无此概念，普通创建即可。
-async fn create_with_perm(path: &Path, perm: Option<std::fs::Permissions>) -> std::io::Result<()> {
+async fn create_with_perm(
+    path: &Path,
+    perm: Option<std::fs::Permissions>,
+) -> std::io::Result<tokio::fs::File> {
     let mut opts = tokio::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -793,7 +1073,7 @@ async fn create_with_perm(path: &Path, perm: Option<std::fs::Permissions>) -> st
     }
     #[cfg(not(unix))]
     let _ = &perm;
-    opts.open(path).await.map(|_| ())
+    opts.open(path).await
 }
 
 async fn copy_move(
@@ -808,40 +1088,107 @@ async fn copy_move(
     }
     let n = srcs.len();
     let dest = PathBuf::from(dest_dir);
+    let src_parent = srcs.first().map(|p| parent_of(p));
     // 目标必须是已存在目录：把源「移入目录」，杜绝把单个文件重命名成目标名导致的数据错位。
     if !tokio::fs::metadata(&dest)
         .await
         .map(|m| m.is_dir())
         .unwrap_or(false)
     {
-        op_err(
-            sink,
-            crate::i18n::tr(
-                "目标不是已存在的目录",
-                "Destination is not an existing directory",
-            )
-            .into(),
+        let err = crate::i18n::tr(
+            "目标不是已存在的目录",
+            "Destination is not an existing directory",
         );
+        if do_move {
+            // 拖拽移动时前端已乐观移除了源项，失败必须补刷源目录还原显示
+            op_done(sink, fmt_op_err(err), src_parent);
+        } else {
+            op_err(sink, err.into());
+        }
         return;
     }
-    let src_parent = srcs.first().map(|p| parent_of(p));
     let mut failed: Option<String> = None;
+    let mut succeeded = 0usize;
     let mut skipped = 0usize;
     for s in &srcs {
         let src = PathBuf::from(s);
         let Some(name) = src.file_name() else {
-            failed = Some(format!("非法源路径：{s}"));
+            failed = Some(match crate::i18n::current() {
+                crate::i18n::Lang::Zh => format!("非法源路径：{s}"),
+                crate::i18n::Lang::En => format!("Invalid source path: {s}"),
+            });
             continue;
         };
         let target = dest.join(name);
         // 目标落在源自身或源的子孙里——两种都必须拦在递归之前：
-        //   1. `target == src`（复制后粘回原目录）：`fs::copy` 以 truncate 打开目标，
-        //      会把源文件**清成 0 字节**（远端那条路走 `cp -a`，cp 自己会拒绝）。
-        //   2. `target` 在 `src` 内部（把目录复制进自己的子目录）：`copy_recursive` 会
-        //      走进刚复制出来的副本里，一直递归到 ENAMETOOLONG。
-        // `Path::starts_with` 按路径分量比较，`/a/project` 不会误命中 `/a/proj`。
-        // 放在这里而不是递归内部：`move_path` 的 rename 失败回退也一并覆盖到了。
-        if target.starts_with(&src) {
+        //   1. `target == src`（含符号链接目录别名、大小写不敏感路径、硬链接同 inode）：
+        //      `fs::copy` 以 truncate 打开目标，会把源文件**清成 0 字节**。
+        //   2. `target` 在 `src` 内部（含经符号链接进入源子目录）：`copy_recursive` 会
+        //      无限递归直到 ENAMETOOLONG 或占满磁盘。
+        let same_or_inside = {
+            let mut hit = target.starts_with(&src) || same_file_identity(&src, &target).await;
+            if !hit {
+                let canon_dest = tokio::fs::canonicalize(&dest).await.ok();
+                let canon_src_parent = match src.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => {
+                        tokio::fs::canonicalize(p).await.ok()
+                    }
+                    _ => None,
+                };
+                if let (Some(cd), Some(csp)) = (&canon_dest, &canon_src_parent) {
+                    let canon_src_entry = csp.join(name);
+                    let canon_target = cd.join(name);
+                    if canon_target.starts_with(&canon_src_entry) {
+                        hit = true;
+                    }
+                }
+                if !hit {
+                    if let Ok(sm) = tokio::fs::symlink_metadata(&src).await {
+                        if !sm.file_type().is_symlink() && sm.is_dir() {
+                            // 沿 dest 及 canon_dest 向上逐级比对 inode：拦截 Linux bind mount 别名路径
+                            // （canonicalize 不折叠 bind mount，rename 会报 EXDEV 进而把源和目标一起删光）。
+                            for anc in dest.ancestors() {
+                                if same_file_identity(&src, anc).await {
+                                    hit = true;
+                                    break;
+                                }
+                            }
+                            if !hit {
+                                if let Some(cd) = &canon_dest {
+                                    for anc in cd.ancestors() {
+                                        if same_file_identity(&src, anc).await {
+                                            hit = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if !hit {
+                                if let Ok(cs) = tokio::fs::canonicalize(&src).await {
+                                    if canon_dest.as_ref().is_some_and(|cd| cd.starts_with(&cs)) {
+                                        hit = true;
+                                    }
+                                    // 目标本身是符号链接且指向源目录或其内部（`dest/name -> src` 或 `src/sub`）
+                                    if !hit
+                                        && tokio::fs::symlink_metadata(&target)
+                                            .await
+                                            .is_ok_and(|tm| tm.file_type().is_symlink())
+                                    {
+                                        if let Ok(ct) = tokio::fs::canonicalize(&target).await {
+                                            if ct.starts_with(&cs) {
+                                                hit = true;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            hit
+        };
+        if same_or_inside {
             failed = Some(
                 crate::i18n::tr(
                     "目标与源相同或位于源目录内部",
@@ -861,9 +1208,15 @@ async fn copy_move(
                     skipped += 1;
                     continue;
                 }
-                ConflictPolicy::Rename => std::path::PathBuf::from(crate::ssh::local_nonexistent(
-                    &target.to_string_lossy(),
-                )),
+                ConflictPolicy::Rename => {
+                    let target_str = target.to_string_lossy().into_owned();
+                    let next = tokio::task::spawn_blocking(move || {
+                        crate::ssh::local_nonexistent(&target_str)
+                    })
+                    .await
+                    .unwrap_or_else(|_| target.to_string_lossy().into_owned());
+                    PathBuf::from(next)
+                }
                 ConflictPolicy::Overwrite => target,
             }
         } else {
@@ -874,8 +1227,9 @@ async fn copy_move(
         } else {
             copy_recursive(&src, &target).await
         };
-        if let Err(e) = r {
-            failed = Some(e.to_string());
+        match r {
+            Ok(()) => succeeded += 1,
+            Err(e) => failed = Some(e.to_string()),
         }
     }
     // 失败时刷新「源目录」，让前端乐观移除的项重新显示（文件其实还在源处）；成功刷新目标目录。
@@ -908,25 +1262,41 @@ async fn copy_move(
             crate::i18n::Lang::En => format!("{verb_en} failed: {}", e.trim()),
         },
     };
-    // 移动 + 有跳过项：被跳过的那几项还留在源目录，而前端在拖拽那一刻就已经把它们乐观
-    // 移除了。不补刷一次源目录，用户看到的就是「从源目录消失了、目标目录里也没有」。
-    // OpDone 一次只带得动一个目录，所以多发一条；message 相同，状态栏不会闪。
+    // 移动 + 有跳过项：补刷源目录还原未移动项；部分失败但已有成功项：补刷目标目录展示已落地项。
     if do_move && skipped > 0 && failed.is_none() {
         if let Some(sp) = src_parent.clone() {
             if refresh.as_deref() != Some(sp.as_str()) {
                 op_done(sink, message.clone(), Some(sp));
             }
         }
+    } else if failed.is_some() && succeeded > 0 && refresh.as_deref() != Some(dest_dir) {
+        op_done(sink, message.clone(), Some(dest_dir.to_string()));
     }
     op_done(sink, message, refresh);
 }
 
-/// 移动：先试 `rename`（同盘原子、最快）；跨文件系统（`rename` 报错）时退回「递归复制 + 删源」。
+/// 移动：先试 `rename`（同盘原子、最快）；**仅**在跨文件系统（`EXDEV` / `CrossesDevices`）时
+/// 退回「递归复制 + 删源」，其它错误（权限不足、目标非空目录等）直接返回，绝不破坏目标。
 async fn move_path(src: &Path, dst: &Path) -> std::io::Result<()> {
-    if tokio::fs::rename(src, dst).await.is_ok() {
-        return Ok(());
+    // 纵深防御：即使跨文件系统 / bind mount 触发 EXDEV，绝不允许复制后删掉指向同一底层项的源。
+    if same_file_identity(src, dst).await {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "source and destination refer to the same filesystem entry",
+        ));
+    }
+    match tokio::fs::rename(src, dst).await {
+        Ok(()) => return Ok(()),
+        Err(e) if is_cross_device_err(&e) => {}
+        Err(e) => return Err(e),
     }
     copy_recursive(src, dst).await?;
+    if same_file_identity(src, dst).await {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to delete source aliasing destination",
+        ));
+    }
     // 复制成功后删源（目录递归、文件/链接直删）。
     let is_dir = tokio::fs::symlink_metadata(src)
         .await
@@ -951,20 +1321,62 @@ fn copy_recursive<'a>(src: &'a Path, dst: &'a Path) -> IoFuture<'a> {
             let link_target = tokio::fs::read_link(src).await?;
             #[cfg(unix)]
             {
-                tokio::fs::symlink(&link_target, dst).await?;
+                // 原子替换目标：先在同目录创建临时符号链接再 rename 换入，避免先 unlink 目标后
+                // symlink 失败（如 FAT/exFAT/ENOSPC/EROFS）把原有目标删丢。
+                let parent = dst.parent().filter(|p| !p.as_os_str().is_empty());
+                if let Some(p) = parent {
+                    let tmp = p.join(format!(
+                        ".ishell-sym-{}-{}",
+                        std::process::id(),
+                        crate::mcp_protocol::random_hex(6).unwrap_or_else(|| "tmp".into())
+                    ));
+                    tokio::fs::symlink(&link_target, &tmp).await?;
+                    if let Err(e) = tokio::fs::rename(&tmp, dst).await {
+                        let _ = tokio::fs::remove_file(&tmp).await;
+                        return Err(e);
+                    }
+                } else {
+                    tokio::fs::symlink(&link_target, dst).await?;
+                }
             }
             #[cfg(not(unix))]
             {
-                let _ = link_target; // 非 unix 不复刻链接，退化为跳过（best-effort）
+                let _ = link_target;
+                // Windows 不静默跳过符号链接（否则跨盘 move_path 会继续删除源链接造成数据丢失）
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Unsupported,
+                    "copying symlinks is not supported on this platform",
+                ));
             }
         } else if ft.is_dir() {
+            // 若目标位置已是符号链接（哪怕指向一个外部目录），绝不能让 create_dir_all 跟随
+            // 写穿到链接目标——先删掉链接本身再建真实目录。
+            if let Ok(dm) = tokio::fs::symlink_metadata(dst).await {
+                if dm.file_type().is_symlink() {
+                    remove_symlink_entry(dst, &dm.file_type()).await?;
+                }
+            }
             tokio::fs::create_dir_all(dst).await?;
             let mut rd = tokio::fs::read_dir(src).await?;
             while let Some(e) = rd.next_entry().await? {
                 copy_recursive(&e.path(), &dst.join(e.file_name())).await?;
             }
-        } else {
+        } else if ft.is_file() {
+            // 覆盖目标为符号链接（含 Windows 目录软链）时先 unlink，防止 fs::copy 写穿或报拒绝访问
+            if let Ok(dm) = tokio::fs::symlink_metadata(dst).await {
+                if dm.file_type().is_symlink() {
+                    remove_symlink_entry(dst, &dm.file_type()).await?;
+                } else if same_file_identity(src, dst).await {
+                    // 目录内硬链接到同一 inode：直接跳过，避免 fs::copy 原地 O_TRUNC 清零源文件
+                    return Ok(());
+                }
+            }
             tokio::fs::copy(src, dst).await?;
+        } else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "cannot copy special file (FIFO/socket/device)",
+            ));
         }
         Ok(())
     })
@@ -980,10 +1392,158 @@ fn op_done(sink: &UiSink, message: String, refresh_dir: Option<String>) {
 }
 
 fn op_err(sink: &UiSink, e: String) {
-    sink.send(WorkerEvent::Error(match crate::i18n::current() {
+    sink.send(WorkerEvent::Error(fmt_op_err(e)));
+}
+
+fn fmt_op_err(e: impl std::fmt::Display) -> String {
+    match crate::i18n::current() {
         crate::i18n::Lang::Zh => format!("操作失败：{e}"),
         crate::i18n::Lang::En => format!("Operation failed: {e}"),
-    }));
+    }
+}
+
+/// 剥离 Windows `canonicalize` 返回的 verbatim 前缀（`\\?\C:\...` / `\\?\UNC\...`），
+/// 否则文件面板的盘符识别与路径拼接会全部走入 Unix 分支导致 Win32 API 拒绝。
+fn strip_win_verbatim(p: &Path) -> String {
+    let s = p.to_string_lossy().into_owned();
+    #[cfg(windows)]
+    {
+        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+            return format!(r"\\{rest}");
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return rest.to_string();
+        }
+    }
+    s
+}
+
+/// 删除单个符号链接本身（Windows 上目录符号链接需用 `remove_dir`，普通链接用 `remove_file`）。
+async fn remove_symlink_entry(path: &Path, ft: &std::fs::FileType) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        if ft.is_symlink_dir() {
+            return tokio::fs::remove_dir(path).await;
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = ft;
+    tokio::fs::remove_file(path).await
+}
+
+/// 判断两个路径是否指向同一个底层目录项（Unix 比对 `lstat` 的 `(dev, ino)`；
+/// 非 Unix 先用 `symlink_metadata` 拦截符号链接，绝不把指向 `b` 的软链 `a` 误判为同一文件）。
+async fn same_file_identity(a: &Path, b: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(ma), Ok(mb)) = (
+            tokio::fs::symlink_metadata(a).await,
+            tokio::fs::symlink_metadata(b).await,
+        ) {
+            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        let (Ok(ma), Ok(mb)) = (
+            tokio::fs::symlink_metadata(a).await,
+            tokio::fs::symlink_metadata(b).await,
+        ) else {
+            return false;
+        };
+        let a_sym = ma.file_type().is_symlink();
+        let b_sym = mb.file_type().is_symlink();
+        if a_sym || b_sym {
+            // 仅当两者皆为软链、所在父目录规范路径一致且文件名忽略大小写相同时视为同一链接项
+            if !(a_sym && b_sym) {
+                return false;
+            }
+            let (Some(pa), Some(pb), Some(na), Some(nb)) =
+                (a.parent(), b.parent(), a.file_name(), b.file_name())
+            else {
+                return false;
+            };
+            if let (Ok(ca), Ok(cb)) = (
+                tokio::fs::canonicalize(pa).await,
+                tokio::fs::canonicalize(pb).await,
+            ) {
+                return ca == cb
+                    && na.to_string_lossy().eq_ignore_ascii_case(&nb.to_string_lossy());
+            }
+            return false;
+        }
+        if let (Ok(ca), Ok(cb)) = (
+            tokio::fs::canonicalize(a).await,
+            tokio::fs::canonicalize(b).await,
+        ) {
+            return ca == cb;
+        }
+        false
+    }
+}
+
+/// 判断 `rename` 失败是否属于跨文件系统（`EXDEV` / Windows `ERROR_NOT_SAME_DEVICE`）。
+fn is_cross_device_err(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::CrossesDevices {
+        return true;
+    }
+    #[cfg(unix)]
+    if e.raw_os_error() == Some(libc::EXDEV) {
+        return true;
+    }
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(17) {
+        return true;
+    }
+    false
+}
+
+/// Windows 删除只读文件/目录前的辅助：递归清除普通文件与真实目录上的 readonly 标志（不跟随符号链接），
+/// 返回实际被改过的路径列表，供重试仍失败时精确还原。
+#[cfg(windows)]
+fn clear_readonly_tree(path: &Path) -> Vec<PathBuf> {
+    fn visit(path: &Path, cleared: &mut Vec<PathBuf>) {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        let mut perm = meta.permissions();
+        if perm.readonly() {
+            perm.set_readonly(false);
+            if std::fs::set_permissions(path, perm).is_ok() {
+                cleared.push(path.to_path_buf());
+            }
+        }
+        if meta.is_dir() {
+            if let Ok(rd) = std::fs::read_dir(path) {
+                for e in rd.flatten() {
+                    visit(&e.path(), cleared);
+                }
+            }
+        }
+    }
+    let mut cleared = Vec::new();
+    visit(path, &mut cleared);
+    cleared
+}
+
+#[cfg(windows)]
+fn restore_readonly_tree(paths: &[PathBuf]) {
+    // 逆序还原（先子项后父目录），避免父目录先设只读拦住子项。
+    for p in paths.iter().rev() {
+        if let Ok(meta) = std::fs::symlink_metadata(p) {
+            if !meta.file_type().is_symlink() {
+                let mut perm = meta.permissions();
+                perm.set_readonly(true);
+                let _ = std::fs::set_permissions(p, perm);
+            }
+        }
+    }
 }
 
 /// 初始/相对目录解析："." 或空 → 家目录（对齐 SFTP 把 "." 解析到远端家目录）；其余原样。
@@ -1002,7 +1562,13 @@ fn parent_of(path: &str) -> String {
         .parent()
         .map(|p| p.to_string_lossy().into_owned())
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/".into())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                path.to_string()
+            } else {
+                "/".into()
+            }
+        })
 }
 
 #[cfg(unix)]

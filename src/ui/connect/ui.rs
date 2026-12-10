@@ -63,11 +63,10 @@ impl ConnectForm {
         self.delete_confirm_dialog(ctx);
         self.import_select_dialog(ctx);
 
-        if !open {
+        if !open || result.is_some() {
             self.open = false;
-        }
-        if result.is_some() {
-            self.open = false;
+            self.confirm_delete = None;
+            self.import_candidates = None;
         }
         result
     }

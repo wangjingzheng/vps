@@ -203,3 +203,190 @@ fn listings_mutations_invalidate_view_cache() {
     assert_ne!(s.view_epoch, after_second, "insert_new 未使视图缓存失效");
     assert!(s.listings[&p].iter().any(|e| e.name == "brand_new"));
 }
+
+#[test]
+fn normalize_collapses_dot_segments() {
+    assert_eq!(normalize_path("/a/./b/../c"), "/a/c");
+    assert_eq!(normalize_path("/../.."), "/");
+    assert_eq!(normalize_path("C:\\a\\.\\b\\..\\c"), "C:\\a\\c");
+    assert_eq!(normalize_path("C:\\.."), "C:\\");
+    assert_eq!(normalize_path("C:/a/b/../c/"), "C:/a/c");
+}
+
+#[test]
+fn on_listing_symlink_nav_succeeds_even_when_target_is_cached() {
+    use crate::proto::FileEntry;
+    let ent = |name: &str| FileEntry {
+        name: name.into(),
+        is_dir: false,
+        is_link: false,
+        size: 1,
+        mtime: 0,
+        perm: 0o644,
+        owner: String::new(),
+        link_target: None,
+        link_dir: false,
+    };
+    let mut s = FilePanelState::default();
+    s.on_listing("/real".into(), vec![ent("a")], 1);
+    // 随后导航到指向 /real 的软链 /link（此时 /real 已在 listings 缓存中）
+    s.cwd = "/link".into();
+    s.nav_prev = "/link".into();
+    s.loading.insert("/link".into());
+    s.pending_nav_target = Some("/link".into());
+
+    s.on_listing("/real".into(), vec![ent("a"), ent("b")], 2);
+    assert_eq!(s.cwd, "/real");
+    assert_eq!(s.nav_prev, "/real");
+    assert!(!s.loading.contains("/link"));
+    assert!(s.pending_nav_target.is_none());
+}
+
+#[test]
+fn valid_move_srcs_rejects_windows_descendant_and_evict_subtree_clears_nested() {
+    use super::list::valid_move_srcs;
+    let srcs = vec!["C:\\proj".to_string(), "C:\\other.txt".to_string()];
+    let valid = valid_move_srcs(&srcs, "C:\\proj\\sub");
+    assert_eq!(valid, vec!["C:\\other.txt".to_string()]);
+
+    let mut s = FilePanelState::default();
+    s.listings.insert("/a".into(), vec![]);
+    s.listings.insert("/a/b".into(), vec![]);
+    s.listings.insert("/a/b/c".into(), vec![]);
+    s.listings.insert("/ab".into(), vec![]);
+    s.expanded.insert("/a/b".into());
+    s.evict_cache_subtree("/a", true);
+    assert!(!s.listings.contains_key("/a"));
+    assert!(!s.listings.contains_key("/a/b"));
+    assert!(!s.listings.contains_key("/a/b/c"));
+    assert!(s.listings.contains_key("/ab"));
+    assert!(!s.expanded.contains("/a/b"));
+}
+
+#[test]
+fn on_listing_req_does_not_hijack_cwd_on_symlink_ancestor_and_path_helpers() {
+    use super::{basename, is_win_drive};
+    let mut s = FilePanelState {
+        cwd: "/tmp/sub".into(),
+        nav_prev: "/tmp/sub".into(),
+        pending_nav_target: Some("/tmp/sub".into()),
+        ..Default::default()
+    };
+    s.loading.insert("/tmp/sub".into());
+    s.loading.insert("/tmp".into());
+
+    // 祖先软链 `/tmp` 先规范化为 `/private/tmp` 返回：绝不能劫持 cwd `/tmp/sub`
+    s.on_listing_req(Some("/tmp".into()), "/private/tmp".into(), vec![], 1);
+    assert_eq!(s.cwd, "/tmp/sub");
+    assert!(!s.loading.contains("/tmp"));
+    assert_eq!(s.pending_nav_target.as_deref(), Some("/tmp/sub"));
+
+    // 真正的目标 `/tmp/sub` 规范化为 `/private/tmp/sub` 返回：正确同步 cwd 与 nav_prev
+    s.on_listing_req(Some("/tmp/sub".into()), "/private/tmp/sub".into(), vec![], 2);
+    assert_eq!(s.cwd, "/private/tmp/sub");
+    assert_eq!(s.nav_prev, "/private/tmp/sub");
+    assert!(!s.loading.contains("/tmp/sub"));
+    assert!(s.pending_nav_target.is_none());
+
+    // 路径辅助函数边界：Unix `a:b` 不是 Windows 盘符；Unix 文件名中的 `\` 不被 basename 拆断；
+    // Windows 盘符 prefix 忽略盘符大小写且 `/` 与 `\` 等价。
+    assert!(!is_win_drive("a:b"));
+    assert!(is_win_drive("C:"));
+    assert!(is_win_drive("C:\\proj"));
+    assert_eq!(basename("/dir/a\\b"), "a\\b");
+    assert_eq!(basename("C:\\dir\\a.txt"), "a.txt");
+    assert!(path_is_prefix("C:\\proj", "c:/proj/sub"));
+}
+
+#[test]
+fn right_click_when_list_focused_does_not_deadlock() {
+    use crate::proto::FileEntry;
+
+    let ctx = egui::Context::default();
+    let mut state = FilePanelState::default();
+    state.on_listing(
+        "/tmp".into(),
+        vec![FileEntry {
+            name: "hello.txt".into(),
+            is_dir: false,
+            is_link: false,
+            size: 42,
+            mtime: 0,
+            perm: 0o644,
+            owner: "root".into(),
+            link_target: None,
+            link_dir: false,
+        }],
+        1,
+    );
+    state.cwd = "/tmp".into();
+    state.nav_prev = "/tmp".into();
+
+    let run_frame = |ctx: &egui::Context, state: &mut FilePanelState, events: Vec<egui::Event>| {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 600.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show_inside(ui, |ui| {
+                let _ = super::show(ui, state, false);
+            });
+        });
+    };
+
+    // 首帧渲染并建立列表区域几何与图层顺序
+    run_frame(&ctx, &mut state, vec![]);
+
+    // 模拟在列表区域内左键点击获取焦点，再右键按下/抬起（此前此处会因 ui.input 内嵌套
+    // layer_id_at 触发 egui Context RwLock 写锁+读锁自死锁）
+    let pt = egui::pos2(400.0, 200.0);
+    run_frame(
+        &ctx,
+        &mut state,
+        vec![
+            egui::Event::PointerMoved(pt),
+            egui::Event::PointerButton {
+                pos: pt,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    run_frame(
+        &ctx,
+        &mut state,
+        vec![egui::Event::PointerButton {
+            pos: pt,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    run_frame(
+        &ctx,
+        &mut state,
+        vec![egui::Event::PointerButton {
+            pos: pt,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    run_frame(
+        &ctx,
+        &mut state,
+        vec![egui::Event::PointerButton {
+            pos: pt,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    // 右键菜单已弹出且未死锁
+    assert!(egui::Popup::is_any_open(&ctx));
+}

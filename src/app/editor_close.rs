@@ -16,6 +16,12 @@ pub(super) fn handle_editor_viewport_close(vctx: &egui::Context, ed: &mut Editor
             ed.close_all(vctx);
         }
     }
+    // 若在途保存刚完成、所有标签均已干净：兑现用户的关闭意图（不再让确认框莫名消失却不关窗）。
+    if ed.close_confirm && !ed.tabs.iter().any(|t| t.editor.dirty()) {
+        ed.close_confirm = false;
+        ed.close_all(vctx);
+        return;
+    }
     if ed.close_confirm {
         let mut do_close = false;
         let mut cancel = false;

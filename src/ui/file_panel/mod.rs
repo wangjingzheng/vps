@@ -47,20 +47,36 @@ pub(super) const UP_DWELL: f64 = 0.8;
 /// 跳转动画时长（秒，期间播放两次脉冲）
 pub(super) const UP_FLASH: f64 = 0.5;
 
-/// 是否为可用看图工具打开的常见图片扩展名。
+/// 是否为可用看图工具打开的常见图片扩展名（排除无后缀文件如 `png` 与 dotfile 如 `.png`）。
 pub fn is_image_path(name: &str) -> bool {
-    let lower = name.rsplit('.').next().map(|e| e.to_ascii_lowercase());
+    let fname = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let Some((base, ext)) = fname.rsplit_once('.') else {
+        return false;
+    };
+    if base.is_empty() {
+        return false;
+    }
     matches!(
-        lower.as_deref(),
-        Some("png" | "jpg" | "jpeg" | "gif" | "bmp")
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp"
     )
+}
+
+/// 校验文件面板新建/重命名输入的单个文件名（禁止路径分隔符、NUL 及 `.`/`..`）。
+pub(super) fn is_valid_entry_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\0')
+        && (!cfg!(windows) || !name.contains('\\'))
 }
 
 /// 按后缀粗判是否「可直接以文本打开」。采用「黑名单」策略：除了**已知的二进制后缀**，其余一律
 /// 当文本打开（无扩展名、各类科学计算/配置/日志等纯文本格式都直接开，不再误弹确认框）。
 /// 真正的二进制若漏网，后台读取时的 NUL 检查会兜底拒绝并报错。
 pub fn is_text_path(name: &str) -> bool {
-    let fname = name.rsplit('/').next().unwrap_or(name);
+    let fname = name.rsplit(['/', '\\']).next().unwrap_or(name);
     let ext = match fname.rsplit_once('.') {
         Some((base, e)) if !base.is_empty() => e.to_ascii_lowercase(),
         _ => return true, // 无扩展名 / dotfile → 文本
@@ -137,7 +153,20 @@ impl FilePanelState {
     /// List 请求在飞（删除后自动刷新 + 手动刷新 + 弱网超时重发），且各自独立 `tokio::spawn`
     /// 乱序返回——只接受序号 >= 已应用者的结果，丢弃「后到的旧结果」，避免陈旧列表覆盖较新
     /// 列表（曾致刷新后外部新建的同名目录不显示、只有过滤框才搜得到）。
+    #[cfg(test)]
     pub fn on_listing(&mut self, path: String, entries: Vec<FileEntry>, gen: u64) {
+        self.on_listing_req(None, path, entries, gen);
+    }
+
+    /// 携带原始请求路径的 `on_listing`：严格按 `req_path` 匹配软链/非规范导航目标，
+    /// 避免并发祖先软链列举（如 `/tmp` -> `/private/tmp`）或后台刷新劫持 `cwd`。
+    pub fn on_listing_req(
+        &mut self,
+        req_path: Option<String>,
+        path: String,
+        entries: Vec<FileEntry>,
+        gen: u64,
+    ) {
         if self
             .applied_list_gen
             .get(&path)
@@ -148,7 +177,47 @@ impl FilePanelState {
             return;
         }
         self.applied_list_gen.insert(path.clone(), gen);
-        self.loading.remove(&path);
+        let matched_loading = self.loading.remove(&path);
+        match req_path.as_deref() {
+            Some(req) if req != path => {
+                // worker 把非规范/软链请求路径 `req` 规范化为了 `path`：始终清理 `req` 的 loading
+                // 状态（含 sync_tree 发起的祖先软链），且仅当当前导航目标正是 `req` 时同步 cwd。
+                self.loading.remove(req);
+                self.load_at.remove(req);
+                self.nav_error.remove(req);
+                if self.cwd == req {
+                    if self.nav_prev == req {
+                        self.nav_prev = path.clone();
+                    }
+                    self.cwd = path.clone();
+                }
+                if self.pending_nav_target.as_deref() == Some(req) {
+                    self.pending_nav_target = None;
+                }
+            }
+            Some(_) => {
+                if self.pending_nav_target.as_deref() == Some(path.as_str()) {
+                    self.pending_nav_target = None;
+                }
+            }
+            None => {
+                // 兼容未携带 req_path 的单测调用
+                if !matched_loading {
+                    if let Some(req) = self.pending_nav_target.take() {
+                        if self.cwd == req && self.loading.remove(&req) {
+                            self.load_at.remove(&req);
+                            self.nav_error.remove(&req);
+                            if self.nav_prev == req {
+                                self.nav_prev = path.clone();
+                            }
+                            self.cwd = path.clone();
+                        }
+                    }
+                } else if self.pending_nav_target.as_deref() == Some(path.as_str()) {
+                    self.pending_nav_target = None;
+                }
+            }
+        }
         self.nav_error.remove(&path); // 列出成功 → 清除该路径的「无效」标记
                                       // 选择防错位：行选择存的是「排序后行索引」，刷新后条目集或排序键字段一旦变化，
                                       // 旧索引可能指向另一个文件——随后的删除/复制会作用于错误目标。
@@ -184,6 +253,10 @@ impl FilePanelState {
         self.touch_listings();
         if self.cwd.is_empty() {
             self.cwd = path.clone();
+            if is_win_drive(&path) && (self.root.is_empty() || self.root == "/") {
+                let sep = if path.contains('\\') { '\\' } else { '/' };
+                self.root = format!("{}{sep}", &path[..2]);
+            }
         }
         // 首个列举路径即会话家目录（init_files 只请求 "."，由服务端/本机解析到 HOME）
         if self.home.is_empty() {
@@ -212,6 +285,9 @@ impl FilePanelState {
         }
         // 路径级错误（不存在/无权限）：清 loading、落「无效」占位（不覆盖已有非空列表）
         self.loading.remove(&path);
+        if self.pending_nav_target.as_deref() == Some(path.as_str()) {
+            self.pending_nav_target = None;
+        }
         if self.listings.get(&path).is_none_or(|v| v.is_empty()) {
             self.nav_error.insert(path.clone());
             self.listings.insert(path, Vec::new());
@@ -219,21 +295,28 @@ impl FilePanelState {
         }
     }
 
-    /// 手动刷新指定目录：清缓存/无效标记/重试计时并重新发起 List（重试次数从头计）。
+    /// 失效 `path` 及其整个后代子树（子/孙/任意深度）的目录列表缓存与负缓存。
+    /// `collapse_tree=true` 时同步清理已删除/移动/改名子树在目录树中的展开态。
+    pub(super) fn evict_cache_subtree(&mut self, path: &str, collapse_tree: bool) {
+        if path.is_empty() {
+            return;
+        }
+        self.listings.retain(|k, _| !path_is_prefix(path, k));
+        self.nav_error.retain(|k| !path_is_prefix(path, k));
+        if collapse_tree {
+            self.expanded.retain(|k| !path_is_prefix(path, k));
+        }
+        self.touch_listings();
+    }
+
+    /// 手动刷新指定目录：清该目录及其整个子树缓存/无效标记/重试计时并重新发起 List。
     /// 返回是否已发起（空路径不发）。调用方负责把返回的 List 动作推入队列。
-    ///
-    /// 一并清掉「直接子目录」的缓存：列目录时渲染会顺带预取各直接子目录（命中缓存则跳过），
-    /// 若不清子目录缓存，刷新后子目录仍是旧数据，随后跳转进去（有缓存即不再刷新）会看到陈旧内容。
-    /// 故刷新时连带失效子目录，让预取重新一次性拉取，令「有缓存即不刷新」的跳转始终基于最新数据。
     fn refresh_dir(&mut self, path: &str) -> bool {
         if path.is_empty() {
             return false;
         }
-        // 移除该目录与其所有直接子目录的缓存/无效标记（孙级不动：进入子目录时其渲染会再预取）
-        self.listings
-            .retain(|k, _| k != path && parent_of(k) != path);
-        self.touch_listings();
-        self.nav_error.retain(|k| k != path && parent_of(k) != path);
+        // 移除该目录及所有后代子目录（含孙级）的缓存与无效标记，保留目录树展开态
+        self.evict_cache_subtree(path, false);
         self.load_at.remove(path); // 重置超时计时，让手动刷新获得完整重试预算
         self.loading.insert(path.to_string());
         true
@@ -242,6 +325,10 @@ impl FilePanelState {
     /// 新建目录/文件后，乐观地把新条目插入当前目录列表并标记选中——避免整目录刷新造成闪动。
     /// owner/精确权限/mtime 等元数据留待随后的静默刷新回填；若远端创建失败，刷新会把它移除。
     fn insert_new(&mut self, dir: &str, name: &str, is_dir: bool) {
+        if is_dir {
+            // 若曾删除过同名目录又重建，清掉其旧子树缓存，防止进入新目录时看到旧内容
+            self.evict_cache_subtree(&join_path(dir, name), false);
+        }
         let list = self.listings.entry(dir.to_string()).or_default();
         if list.iter().any(|e| e.name == name) {
             return; // 同名已存在：不重复插入，交由远端报错
@@ -301,6 +388,7 @@ pub(super) fn read_clip_path(ui: &egui::Ui) -> Option<String> {
 #[allow(deprecated)] // egui::popup_below_widget/toggle_popup 在 0.34 仍稳定可用（收藏夹弹窗）
 pub fn show(ui: &mut egui::Ui, state: &mut FilePanelState, has_clip: bool) -> Vec<FileAction> {
     let mut actions = Vec::new();
+    let panel_rect = ui.max_rect();
 
     // 导航历史 + 面包屑幽灵子路径：检测上一帧的目录切换。
     if state.cwd != state.nav_prev {
@@ -319,6 +407,8 @@ pub fn show(ui: &mut egui::Ui, state: &mut FilePanelState, has_clip: bool) -> Ve
         // 但留着它切回原目录时编辑框会莫名复活——重命名是「即期」操作，离开即放弃。
         state.renaming = None;
         state.pending_rename = None;
+        state.selected.clear();
+        state.anchor = None;
     }
 
     // 拖入文件 -> 上传到当前目录
@@ -393,11 +483,17 @@ pub fn show(ui: &mut egui::Ui, state: &mut FilePanelState, has_clip: bool) -> Ve
         for p in give_up {
             state.loading.remove(&p);
             state.load_at.remove(&p);
-            // 仅当前可见目录落「无效」占位；隐藏目录不污染缓存，重访时再拉。
+            if state.pending_nav_target.as_deref() == Some(p.as_str()) {
+                state.pending_nav_target = None;
+            }
+            // 当前可见目录或已展开目录树节点彻底加载失败时，记入 `nav_error`：
+            // 防止目录树 `draw_node` 在下一帧立刻把失败节点重新塞进 `need_list` 形成每 6 秒永不停止的重试死循环。
             if p == state.cwd && !state.listings.contains_key(&p) {
                 state.nav_error.insert(p.clone());
                 state.listings.insert(p, Vec::new());
                 state.touch_listings();
+            } else if state.expanded.contains(&p) && !state.listings.contains_key(&p) {
+                state.nav_error.insert(p);
             }
         }
     }
@@ -442,7 +538,7 @@ pub fn show(ui: &mut egui::Ui, state: &mut FilePanelState, has_clip: bool) -> Ve
         });
 
     // 右侧：工具栏 + 文件列表（左侧留白，避免文件名贴到目录树）
-    file_list(ui, state, has_clip, &mut actions);
+    file_list(ui, state, has_clip, panel_rect, &mut actions);
 
     // 对话框
     dialogs(ui, state, &mut actions);
@@ -450,15 +546,50 @@ pub fn show(ui: &mut egui::Ui, state: &mut FilePanelState, has_clip: bool) -> Ve
     actions
 }
 
+/// 是否是 Windows 盘符路径（如 `C:\...`、`C:/...` 或 `C:`；排除 Unix 相对路径 `a:b`）。
+pub(super) fn is_win_drive(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\')
+}
+
 /// 右侧：工具栏 + 文件表格。
-/// 取路径最后一段（文件/目录名）。
+/// 取路径最后一段（文件/目录名）；仅对 Windows 盘符/UNC 路径按 `\` 切分，保留 Unix 文件名中的 `\`。
 pub(super) fn basename(p: &str) -> &str {
-    p.trim_end_matches('/').rsplit('/').next().unwrap_or(p)
+    if is_win_drive(p) || p.starts_with("\\\\") {
+        p.trim_end_matches(['/', '\\'])
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(p)
+    } else {
+        p.trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or(p)
+    }
 }
 
 pub(super) fn parent_of(path: &str) -> String {
     if path.is_empty() || path == "/" {
         return "/".into();
+    }
+    if is_win_drive(path) {
+        let sep = if path.contains('/') && !path.contains('\\') {
+            '/'
+        } else {
+            '\\'
+        };
+        let trimmed = path.trim_end_matches(['/', '\\']);
+        if trimmed.len() <= 2 {
+            return format!("{trimmed}{sep}");
+        }
+        return match trimmed.rfind(['/', '\\']) {
+            Some(i) if i <= 2 => format!("{}{sep}", &trimmed[..2]),
+            Some(i) => trimmed[..i].to_string(),
+            None => format!("{}{sep}", &trimmed[..2]),
+        };
     }
     let trimmed = path.trim_end_matches('/');
     match trimmed.rfind('/') {
@@ -467,7 +598,7 @@ pub(super) fn parent_of(path: &str) -> String {
     }
 }
 
-/// 展开路径开头的 `~` 为会话家目录（`~` 或 `~/...`；`~user/...` 不支持，原样返回）。
+/// 展开路径开头的 `~` 为会话家目录（`~` 或 `~/...` / `~\...`；`~user/...` 不支持，原样返回）。
 pub(crate) fn expand_tilde(home: &str, p: &str) -> String {
     let t = p.trim();
     if t == "~" {
@@ -477,18 +608,39 @@ pub(crate) fn expand_tilde(home: &str, p: &str) -> String {
             home.to_string()
         };
     }
-    if let Some(rest) = t.strip_prefix("~/") {
+    if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
         if !home.is_empty() {
-            return format!("{}/{rest}", home.trim_end_matches('/'));
+            let sep = if is_win_drive(home) && home.contains('\\') {
+                '\\'
+            } else {
+                '/'
+            };
+            return format!("{}{sep}{rest}", home.trim_end_matches(['/', '\\']));
         }
     }
     p.to_string()
 }
 
-/// `prefix` 是否为 `path` 的目录前缀（`/` 或 `prefix/`…）。
-pub(super) fn path_is_prefix(prefix: &str, path: &str) -> bool {
+/// `prefix` 是否为 `path` 的目录前缀（`/` 或 `prefix/`…；兼容 Windows 盘符路径，盘符忽略大小写且 `/` 与 `\` 等价）。
+pub(crate) fn path_is_prefix(prefix: &str, path: &str) -> bool {
     if prefix == "/" {
         return path.starts_with('/');
+    }
+    if is_win_drive(prefix) {
+        if !is_win_drive(path)
+            || !prefix.as_bytes()[0].eq_ignore_ascii_case(&path.as_bytes()[0])
+        {
+            return false;
+        }
+        let p_segs: Vec<&str> = prefix[2..]
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        let t_segs: Vec<&str> = path[2..]
+            .split(['/', '\\'])
+            .filter(|s| !s.is_empty())
+            .collect();
+        return t_segs.len() >= p_segs.len() && t_segs[..p_segs.len()] == p_segs[..];
     }
     path == prefix || path.starts_with(&format!("{prefix}/"))
 }
@@ -520,24 +672,77 @@ pub(crate) fn update_trail(cwd: &str, prev: &str, trail: &mut Option<String>) {
 }
 
 pub(super) fn join_path(base: &str, name: &str) -> String {
-    if base.ends_with('/') {
+    if is_win_drive(base) && base.contains('\\') {
+        if base.ends_with('\\') || base.ends_with('/') {
+            format!("{base}{name}")
+        } else {
+            format!("{base}\\{name}")
+        }
+    } else if base.ends_with('/') {
         format!("{base}{name}")
     } else {
         format!("{base}/{name}")
     }
 }
 
-/// 规范化目录路径：去掉末尾多余 "/"；空或全为 "/" 视为根。
+/// 规范化目录路径：折叠连续分隔符与 `.`/`..` 并去掉末尾多余分隔符；空或全为 "/" 视为根；兼容 Windows 盘符路径。
 pub(crate) fn normalize_path(p: &str) -> String {
     let t = p.trim();
     if t == "/" || t.is_empty() {
         return "/".into();
     }
-    let trimmed = t.trim_end_matches('/');
-    if trimmed.is_empty() {
-        "/".into()
+    if is_win_drive(t) {
+        let sep = if t.contains('/') && !t.contains('\\') {
+            '/'
+        } else {
+            '\\'
+        };
+        let mut stack: Vec<&str> = Vec::new();
+        for seg in t[2..].split(['/', '\\']) {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    stack.pop();
+                }
+                _ => stack.push(seg),
+            }
+        }
+        let mut out = String::with_capacity(t.len() + 1);
+        out.push_str(&t[..2]);
+        for seg in stack {
+            out.push(sep);
+            out.push_str(seg);
+        }
+        if out.len() == 2 {
+            out.push(sep);
+        }
+        return out;
+    }
+    let leading_slash = t.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in t.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if leading_slash || stack.last().is_some_and(|&s| s != "..") {
+                    stack.pop();
+                } else {
+                    stack.push("..");
+                }
+            }
+            _ => stack.push(seg),
+        }
+    }
+    if leading_slash {
+        if stack.is_empty() {
+            "/".into()
+        } else {
+            format!("/{}", stack.join("/"))
+        }
+    } else if stack.is_empty() {
+        ".".into()
     } else {
-        trimmed.to_string()
+        stack.join("/")
     }
 }
 

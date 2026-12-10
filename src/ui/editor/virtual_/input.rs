@@ -356,7 +356,11 @@ pub(super) fn handle_input(
                 } => {
                     let cmd = modifiers.command || modifiers.ctrl;
                     match key {
-                        egui::Key::S if cmd => save = true,
+                        egui::Key::S if cmd => {
+                            // 保存前撤掉尚未提交的 IME 预编辑文本，避免把临时拼音写进远端文件
+                            v_cancel_preedit(ed);
+                            save = true;
+                        }
                         egui::Key::F if cmd => ed.open_find(),
                         egui::Key::G if cmd => {
                             ed.goto_open = !ed.goto_open;

@@ -166,9 +166,11 @@ pub(super) fn show_status_and_find(ui: &mut egui::Ui, ed: &mut Editor, text_id: 
                             "行尾不统一：标着 CR 的行是 CRLF，其余是 LF。保存时各行保持原样；点击可统一成一种。",
                             "Mixed line endings: lines marked CR end in CRLF, the rest in LF. Saving keeps each line as is; click to convert.",
                         ));
-                    } else if ui.add(egui::Label::new(RichText::new(eol_txt).color(Palette::TEXT_DIM).size(11.0)).sense(egui::Sense::click())).on_hover_text(crate::i18n::tr("点击切换行尾 LF/CRLF", "Click to toggle LF/CRLF")).clicked() {
+                    } else if !ed.is_readonly() && ui.add(egui::Label::new(RichText::new(eol_txt).color(Palette::TEXT_DIM).size(11.0)).sense(egui::Sense::click())).on_hover_text(crate::i18n::tr("点击切换行尾 LF/CRLF", "Click to toggle LF/CRLF")).clicked() {
                         let n = match ed.eol() { crate::proto::Eol::Crlf => crate::proto::Eol::Lf, crate::proto::Eol::Lf => crate::proto::Eol::Crlf };
                         ed.set_eol(n);
+                    } else if ed.is_readonly() {
+                        ui.label(RichText::new(eol_txt).color(Palette::TEXT_DIM).size(11.0));
                     }
                     ui.add_space(10.0);
                     // 编码菜单：两个不同的动作，必须分开——
@@ -193,20 +195,22 @@ pub(super) fn show_status_and_find(ui: &mut egui::Ui, ed: &mut Editor, text_id: 
                             "显示乱码时用：按所选编码重新读取文件（文件本身不变）。\n需要先保存或撤销未保存的修改。",
                             "For garbled text: re-read the file using this encoding (the file is not changed).\nRequires no unsaved changes.",
                         ));
-                        ui.menu_button(crate::i18n::tr("保存为编码", "Save with encoding"), |ui| {
-                            ui.set_min_width(120.0);
-                            for enc in ENCODINGS {
-                                if ui.selectable_label(ed.encoding() == enc, enc).clicked() {
-                                    ed.set_encoding(enc.to_string());
-                                    ui.close();
+                        if !ed.is_readonly() {
+                            ui.menu_button(crate::i18n::tr("保存为编码", "Save with encoding"), |ui| {
+                                ui.set_min_width(120.0);
+                                for enc in ENCODINGS {
+                                    if ui.selectable_label(ed.encoding() == enc, enc).clicked() {
+                                        ed.set_encoding(enc.to_string());
+                                        ui.close();
+                                    }
                                 }
-                            }
-                        })
-                        .response
-                        .on_hover_text(crate::i18n::tr(
-                            "转换文件编码：内容不变，下次保存时按所选编码写入。",
-                            "Convert the file: content is kept and written in this encoding on next save.",
-                        ));
+                            })
+                            .response
+                            .on_hover_text(crate::i18n::tr(
+                                "转换文件编码：内容不变，下次保存时按所选编码写入。",
+                                "Convert the file: content is kept and written in this encoding on next save.",
+                            ));
+                        }
                     })
                     .response
                     .on_hover_text(crate::i18n::tr("编码：重新打开 / 保存为", "Encoding: reopen / save as"));
@@ -218,36 +222,47 @@ pub(super) fn show_status_and_find(ui: &mut egui::Ui, ed: &mut Editor, text_id: 
     if ed.show_find {
         match find_widget(ui, ed, text_id, ed.vcaret) {
             FindOut::Goto(a, b) => {
+                ed.msel.clear();
                 ed.vsel = Some(a);
                 ed.vcaret = b;
                 ed.pending_scroll = Some(v_line_of(ed, b));
             }
             FindOut::ReplaceOne(a, b) => {
-                // 与「全部替换」保持一致：正则模式下展开捕获组（$1 等），字面模式直接用替换串。
-                let rep = replace_one_text(ed, a, b);
-                let rep_end = a + rep.len();
-                v_apply(ed, a, b - a, &rep);
-                // VSCode 行为：替换后立即选中**下一处**匹配——光标落回匹配范围内，
-                // 计数即时刷新为「第 X 项」；此前光标停在被替换文本末尾（不在任何匹配内），
-                // 计数退化为总数，用户得再点一次「下一个」才恢复。
-                ed.find_sig = 0; // 强制 rebuild_matches 重算（签名里含内容版本）
-                rebuild_matches(ed);
-                if let Some((na, nb)) = match_after_replace(&ed.find_matches, rep_end) {
-                    ed.vsel = Some(na);
-                    ed.vcaret = nb;
-                    ed.pending_scroll = Some(v_line_of(ed, nb));
-                } else {
-                    ed.pending_scroll = Some(v_line_of(ed, ed.vcaret));
+                if !ed.is_readonly() {
+                    ed.msel.clear();
+                    // 与「全部替换」保持一致：正则模式下展开捕获组（$1 等），字面模式直接用替换串。
+                    let rep = replace_one_text(ed, a, b);
+                    let rep_end = a + rep.len();
+                    v_apply(ed, a, b - a, &rep);
+                    // VSCode 行为：替换后立即选中**下一处**匹配——光标落回匹配范围内，
+                    // 计数即时刷新为「第 X 项」；此前光标停在被替换文本末尾（不在任何匹配内），
+                    // 计数退化为总数，用户得再点一次「下一个」才恢复。
+                    ed.find_sig = 0; // 强制 rebuild_matches 重算（签名里含内容版本）
+                    rebuild_matches(ed);
+                    if let Some((na, nb)) = match_after_replace(&ed.find_matches, rep_end) {
+                        ed.vsel = Some(na);
+                        ed.vcaret = nb;
+                        ed.pending_scroll = Some(v_line_of(ed, nb));
+                    } else {
+                        ed.pending_scroll = Some(v_line_of(ed, ed.vcaret));
+                    }
+                    ui.ctx().request_repaint();
                 }
             }
             FindOut::ReplaceAll(newc) => {
-                let old = ed.content.len();
-                // 整篇重写后 v_apply 会把光标放到文末；留在原来那一行，视图才不会跳走
-                let line = v_line_of(ed, ed.vcaret);
-                v_apply(ed, 0, old, &newc);
-                let line = line.min(ed.vlines.len().saturating_sub(1));
-                ed.vcaret = v_line_range(ed, line).0;
-                ed.pending_scroll = Some(line);
+                if !ed.is_readonly() {
+                    ed.msel.clear();
+                    let old = ed.content.len();
+                    // 整篇重写后 v_apply 会把光标放到文末；留在原来那一行，视图才不会跳走
+                    let line = v_line_of(ed, ed.vcaret);
+                    v_apply(ed, 0, old, &newc);
+                    ed.find_sig = 0;
+                    rebuild_matches(ed);
+                    let line = line.min(ed.vlines.len().saturating_sub(1));
+                    ed.vcaret = v_line_range(ed, line).0;
+                    ed.pending_scroll = Some(line);
+                    ui.ctx().request_repaint();
+                }
             }
             FindOut::None => {}
         }
@@ -255,6 +270,7 @@ pub(super) fn show_status_and_find(ui: &mut egui::Ui, ed: &mut Editor, text_id: 
     // 跳转到行
     if ed.goto_open {
         if let Some(n) = goto_widget(ui, ed, text_id) {
+            ed.msel.clear();
             let line = (n - 1).min(ed.vlines.len().saturating_sub(1));
             ed.vcaret = v_line_range(ed, line).0;
             ed.vsel = None;
@@ -277,6 +293,7 @@ pub(super) fn apply_context_menu_actions(
     } = actions;
     // 右键菜单动作（闭包外应用）
     if do_selall {
+        ed.msel.clear();
         ed.vsel = Some(0);
         ed.vcaret = ed.content.len();
     }

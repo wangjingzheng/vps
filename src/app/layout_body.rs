@@ -32,10 +32,22 @@ impl App {
                         }),
                 )
                 .show_inside(root, |ui| {
-                    // 冲突策略同步给面板：拖拽移动要据它决定还能不能记撤销（见 FilePanelState 字段说明）
+                    // 冲突策略与模态框遮挡态同步给面板：拖拽移动据此决定撤销栈；模态框打开时屏蔽列表快捷键
                     let policy = self.conflict_policy;
+                    let modal_blocked = self.connect_form.open
+                        || self.show_close_confirm
+                        || self.pending_close_tab.is_some()
+                        || self.pending_close_one.is_some()
+                        || self.pending_open_consent.is_some()
+                        || self.xfer.pending_paste.is_some()
+                        || self.xfer.pending_direct_hostkey.is_some()
+                        || !self.xfer.pending_direct_fallback.is_empty()
+                        || self.sessions[idx].pending_hostkey.is_some()
+                        || self.sessions[idx].kbd_prompt.is_some()
+                        || self.sessions[idx].osc7_confirm;
                     let files = &mut self.sessions[idx].files;
                     files.conflict_policy = policy;
+                    files.modal_blocked = modal_blocked;
                     file_actions = file_panel::show(ui, files, has_clip);
                 });
             for a in file_actions {
@@ -123,9 +135,12 @@ impl App {
                         s.paste_image(png);
                     }
                 }
-                // 右键菜单「在文件列表中显示当前目录」：把文件区导航到终端当前目录
+                // 右键菜单「在文件列表中显示当前目录」：规范化并设 pending_nav_target，防软链路径卡 60s
                 if let Some(cwd) = s.terminal.take_reveal_cwd() {
-                    s.files.cwd = cwd;
+                    let norm = crate::ui::file_panel::normalize_path(&cwd);
+                    s.files.nav_error.remove(&norm);
+                    s.files.pending_nav_target = Some(norm.clone());
+                    s.files.cwd = norm;
                     s.files.selected.clear();
                 }
                 // 无 cwd 时点该菜单：已同意过则静默注入（吞掉命令回显）；否则弹确认框（同意后记住）
@@ -205,15 +220,18 @@ impl App {
                 // 注入后：下个提示符上报 cwd 时把文件区跳过去
                 if s.osc7_pending_reveal {
                     if let Some(cwd) = s.terminal.cwd() {
-                        s.files.cwd = cwd.to_string();
+                        let norm = crate::ui::file_panel::normalize_path(cwd);
+                        s.files.nav_error.remove(&norm);
+                        s.files.pending_nav_target = Some(norm.clone());
+                        s.files.cwd = norm;
                         s.files.selected.clear();
                         s.osc7_pending_reveal = false;
                     }
                 }
                 let size = s.terminal.size();
-                // 未连上时也发一次 Resize（last_size 仍是 0×0）：worker 鉴权完就能按真
-                // 尺寸开 PTY，避免先 80×24 出提示符再撑开的闪一下。
-                if size != s.last_size && (s.connected || s.last_size == (0, 0)) {
+                // 尺寸一旦变化即上报 Resize（含连接中：worker 鉴权/启动完就能拿到最新真实尺寸，
+                // 避免首帧后二次布局变化滞后到连上后才补发）。
+                if size != s.last_size {
                     s.last_size = size;
                     let _ = s.cmd_tx.send(UiCommand::Resize { cols: size.0, rows: size.1 });
                 }

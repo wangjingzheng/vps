@@ -5,7 +5,7 @@ use egui_extras::{Column, TableBuilder};
 
 use super::super::super::ime::ime_singleline;
 use super::super::super::{
-    fmt_mtime, join_path, open_intent, perm_string, FilePanelState, OpenIntent, SortKey,
+    basename, fmt_mtime, join_path, open_intent, perm_string, FilePanelState, OpenIntent, SortKey,
     DEFAULT_COLS,
 };
 use super::super::helpers::{
@@ -202,10 +202,16 @@ pub(super) fn render_table_rows(
                                         resp.request_focus();
                                         r.init = false;
                                     }
-                                    if submit && !r.buf.trim().is_empty() {
+                                    let trimmed = r.buf.trim();
+                                    if submit
+                                        && super::super::super::is_valid_entry_name(trimmed)
+                                    {
                                         *rename_commit =
-                                            Some((full.clone(), join_path(cwd, r.buf.trim())));
+                                            Some((full.clone(), join_path(cwd, trimmed)));
                                     }
+                                    // ime_apply_events 已在 TextEdit 前消费掉 IME 组字/上屏帧的 Enter，
+                                    // 故此处无需 `!ime_active` 门控——否则组字时点外部或按 Esc 失焦会被吞掉，
+                                    // 让 state.renaming 永久卡在 Some 并锁死所有列表快捷键。
                                     if resp.lost_focus() {
                                         *cancel_rename = true;
                                     }
@@ -307,6 +313,7 @@ pub(super) fn render_table_rows(
                                 // 存完整路径而非索引，刷新/排序后不错位
                                 state.pending_rename = Some((full.clone(), now));
                             } else {
+                                state.pending_rename = None;
                                 clicks.push(i);
                             }
                         }
@@ -325,28 +332,35 @@ pub(super) fn render_table_rows(
                             }
                         }
                         if r.secondary_clicked() {
+                            *focus_list = true;
+                            state.pending_rename = None;
                             *rclick = Some(i);
                         }
-                        // 拖拽源：整个拖动过程持续写入载荷（多选则整组、否则单项），
-                        // 避免只在 drag_started 一帧设置时偶发丢失/沿用上次的旧载荷。
-                        if r.drag_started() || r.dragged() {
-                            let paths = drag_source_paths(state, entries, cwd, i);
-                            if !paths.is_empty() {
-                                r.dnd_set_drag_payload(DragPaths(paths));
+                        // 拖拽源：起拖当帧冻结源路径列表，后续拖动帧沿用冻结载荷，
+                        // 防止弹簧式导航切换目录后按新 cwd/entries 重算导致拖错文件。
+                        if r.drag_started() {
+                            state.pending_rename = None;
+                            state.drag_paths = drag_source_paths(state, entries, cwd, i);
+                            if !state.drag_paths.is_empty() {
+                                r.dnd_set_drag_payload(DragPaths(state.drag_paths.clone()));
                             }
+                        } else if r.dragged() && !state.drag_paths.is_empty() {
+                            r.dnd_set_drag_payload(DragPaths(state.drag_paths.clone()));
                         }
                         // 拖拽目标：
                         // - 文件夹行：悬停高亮 + 登记弹簧目标（停留进入），释放→移入该文件夹；
                         // - 文件行：释放→移入当前目录（便于弹簧进入文件夹后在其内任意处松手）。
                         if e.is_dir {
-                            if r.dnd_hover_payload::<DragPaths>().is_some() {
-                                dnd_painter.rect_stroke(
-                                    r.rect,
-                                    4.0,
-                                    egui::Stroke::new(1.5, Palette::ACCENT),
-                                    egui::StrokeKind::Inside,
-                                );
-                                *spring_target = Some(full.clone());
+                            if let Some(payload) = r.dnd_hover_payload::<DragPaths>() {
+                                if !valid_move_srcs(&payload.0, &full).is_empty() {
+                                    dnd_painter.rect_stroke(
+                                        r.rect,
+                                        4.0,
+                                        egui::Stroke::new(1.5, Palette::ACCENT),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    *spring_target = Some(full.clone());
+                                }
                             }
                             if let Some(payload) = r.dnd_release_payload::<DragPaths>() {
                                 let srcs = valid_move_srcs(&payload.0, &full);
@@ -366,13 +380,9 @@ pub(super) fn render_table_rows(
                 }
             });
         });
-    // 行被点击 → 让出终端焦点，使方向键导航文件列表（表格借用结束后再操作 ui，避免借用冲突）
+    // 行被点击或右键 → 把键盘焦点切到文件列表（同时释放终端焦点；表格借用结束后再操作 ui，避免借用冲突）
     if *focus_list {
-        ui.memory_mut(|m| {
-            if let Some(f) = m.focused() {
-                m.surrender_focus(f);
-            }
-        });
+        ui.memory_mut(|m| m.request_focus(super::list_focus_id()));
     }
 
     // 拖拽预览：拖动中在指针旁画一个跟手的小标签（单项显示名称，多项显示数量），
@@ -381,7 +391,7 @@ pub(super) fn render_table_rows(
         if let Some(pos) = ui.ctx().pointer_interact_pos() {
             let n = payload.0.len();
             let text = if n == 1 {
-                payload.0[0].rsplit('/').next().unwrap_or("").to_string()
+                basename(&payload.0[0]).to_string()
             } else {
                 match crate::i18n::current() {
                     crate::i18n::Lang::Zh => format!("移动 {n} 项"),

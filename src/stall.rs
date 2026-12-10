@@ -99,10 +99,9 @@ fn now_ms() -> u64 {
 /// 「上次出帧时刻」推到现在——否则对话框一关，看门狗看到的仍是十几秒前的旧时间戳，
 /// 下一轮探测（还没来得及出帧）照样误报。
 pub fn blocking() -> BlockingGuard {
-    // 先写起始时刻**再**加计数：反过来的话，看门狗可能读到「已经有阻塞了」却配上一个上一轮
-    // 留下的陈旧起始时刻，当场判成「堵了很久」。
+    // 先写起始时刻**再**以 Release 顺序加计数，配合看门狗侧 Acquire 读计数，保证跨线程可见顺序。
     BLOCKING_SINCE_MS.store(now_ms(), Ordering::Relaxed);
-    BLOCKING.fetch_add(1, Ordering::Relaxed);
+    BLOCKING.fetch_add(1, Ordering::Release);
     BlockingGuard
 }
 
@@ -112,7 +111,7 @@ pub struct BlockingGuard;
 impl Drop for BlockingGuard {
     fn drop(&mut self) {
         LAST_FRAME_MS.store(now_ms(), Ordering::Relaxed);
-        if BLOCKING.fetch_sub(1, Ordering::Relaxed) == 1 {
+        if BLOCKING.fetch_sub(1, Ordering::Release) == 1 {
             // 本轮阻塞结束：复位「已报告」。闩锁按**每一轮阻塞**而不是整个进程记——
             // 用户开着选择框走神二十分钟会让我们报一次（那条记录说的是事实：界面确实那么久
             // 没出帧），但不该因此把后面一次真正的 portal 挂死永久静音掉。
@@ -207,7 +206,7 @@ pub fn spawn(ctx: egui::Context) {
             std::thread::sleep(PROBE_EVERY);
             let now = now_ms();
             let last_input = LAST_INPUT_MS.load(Ordering::Relaxed);
-            let blocking = BLOCKING.load(Ordering::Relaxed) > 0;
+            let blocking = BLOCKING.load(Ordering::Acquire) > 0;
             let kind = decide(
                 now,
                 LAST_FRAME_MS.load(Ordering::Relaxed),
@@ -262,16 +261,12 @@ fn write_stall_log(kind: StallKind, follow_was_on: bool) {
         return;
     };
     if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
+        crate::crash::create_private_dir(dir);
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.create(true).append(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+    if std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) > crate::crash::MAX_CRASH_LOG {
+        let _ = std::fs::remove_file(&path);
     }
-    let Ok(mut f) = opts.open(&path) else {
+    let Some(mut f) = crate::crash::open_private_append(&path) else {
         return;
     };
     let secs = SystemTime::now()

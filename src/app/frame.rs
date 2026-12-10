@@ -108,6 +108,11 @@ impl App {
             relay_source,
             copy_done,
         );
+        // 多阶段文件传输驱动不依赖 Ui：放到 pump_background 确保窗口最小化时中转上传/剪切删源不卡死。
+        self.resume_paused_transfers();
+        self.process_relays();
+        self.process_direct_jobs();
+        self.process_local_xfers();
         // 事件没排空（每帧有预算，防止一次性把渲染拖垮）：马上再来一帧接着消化。
         // 这是**同线程**的 request_repaint，可靠（不可靠的是跨线程那条，见下面的说明）。
         if backlog {
@@ -117,18 +122,38 @@ impl App {
         // 它们一度挂在 `right_body` 里，而那个只对当前活动标签调用，于是「在别的标签上
         // 重连」这条最常见的路径反而一次都不会被求值。见函数自身的注释。
         self.advance_auto_injections();
+        // 断线自动重连：放到 `pump_background`（而非 `App::ui`）中，避免窗口最小化/不可见时
+        // SSH 短暂断线后永不重连、AI 会话永久离线。
+        let now = std::time::Instant::now();
+        let mut due_reconnect: Vec<usize> = Vec::new();
+        let mut next_reconnect_wake: Option<std::time::Duration> = None;
+        for (i, s) in self.sessions.iter().enumerate() {
+            if let Some(at) = s.reconnect_at {
+                if now >= at {
+                    due_reconnect.push(i);
+                } else {
+                    let d = at - now;
+                    next_reconnect_wake =
+                        Some(next_reconnect_wake.map_or(d, |w: std::time::Duration| w.min(d)));
+                }
+            }
+        }
+        for i in due_reconnect {
+            if let Some(s) = self.sessions.get_mut(i) {
+                s.reconnect_tries += 1;
+            }
+            self.reconnect_session(i);
+        }
+        if let Some(d) = next_reconnect_wake {
+            ctx.request_repaint_after(d);
+        }
+
         // 必须在上面所有超时判定之后：那些判定全是每帧轮询的，而 egui 按需重绘——空闲窗口
         // 不转帧，它们就永远不被求值。这一下按最近的 deadline 排定时重绘，保证到点必有一帧。
         self.arm_timeout_repaint();
 
-        // 远端输出唤醒 UI 的可靠心跳。
-        //
-        // 背景：SSH/本机 worker 在收到输出后跨线程 `ctx.request_repaint()`，但窗口彻底空闲、
-        // eframe 停在 `ControlFlow::Wait` 时该调用会丢（仓内实测单条请求卡 157 秒）。字节
-        // 已进队列，屏幕却不刷新，直到偶然事件唤帧——延迟无上限。
-        //
-        // 修法：`request_repaint_after` 设 OS 层 `WaitUntil`，每帧续 150ms。只要有已连接
-        // 会话就续（不再门控 MCP/AI——没开 AI 的用户同样需要看到远端输出）。无连接时零开销。
+        // 远端输出唤醒 UI 的可靠心跳（仅当有已连接会话时续帧；MCP/本机 API 请求改由在途等待循环
+        // 自己按需补催 150ms，0 会话空闲窗口不再持续空转重绘）。
         if self.sessions.iter().any(|s| s.connected) {
             ctx.request_repaint_after(std::time::Duration::from_millis(150));
         }
@@ -418,6 +443,9 @@ impl App {
             let now = self.ctx.input(|i| i.time);
             let mut edst = lock_mutex(&self.editor_state);
             let mut any_follow = false;
+            let had_tails = tails
+                .iter()
+                .any(|(_, _, _, data, _, truncated)| !data.is_empty() || *truncated);
             for (uid, path, from, data, offset, truncated) in tails {
                 if let Some(t) = edst
                     .tabs
@@ -440,20 +468,18 @@ impl App {
                     }
                 }
             }
-            if any_follow {
-                // 维持轮询节奏 + 唤醒编辑器窗口显示新内容
-                self.ctx
-                    .request_repaint_after(std::time::Duration::from_millis(500));
+            if had_tails {
+                // 收到实际增量数据时再唤醒编辑器窗口重绘，避免跟随空等期间每帧空转
                 self.ctx
                     .request_repaint_of(egui::ViewportId::from_hash_of("ishell_editor"));
             }
+            if any_follow {
+                // 维持轮询节奏
+                self.ctx
+                    .request_repaint_after(std::time::Duration::from_millis(500));
+            }
         }
-        // 跨服务器中转任务推进（下载完→上传，上传完→剪切则删源）
-        self.process_relays();
-        // 跨服务器直传任务推进（完成则删源/刷新；失败则弹「转中转」）
-        self.process_direct_jobs();
-        // 本机↔远端传输善后推进（成功后剪切删源 / 刷新本机落地目录）
-        self.process_local_xfers();
+        // 跨服务器中转 / 直传 / 本机↔远端推进已移至 pump_background（最小化期间也持续推进）。
         for (path, data, server, uid) in new_images {
             self.image.focus = true; // 打开/切换后聚焦看图窗口
                                      // 同一会话同一图片已打开则切到该标签（身份用 uid，不用可能重名的 title）
@@ -511,29 +537,7 @@ impl App {
         );
         // 编辑器的保存结果与保存超时不在这里处理：见 `pump_background`。
 
-        // 断线自动重连：到点的执行重连，并安排下次唤醒（即使无交互也能触发）
-        let now = std::time::Instant::now();
-        let mut due: Vec<usize> = Vec::new();
-        let mut next_wake: Option<std::time::Duration> = None;
-        for (i, s) in self.sessions.iter().enumerate() {
-            if let Some(at) = s.reconnect_at {
-                if now >= at {
-                    due.push(i);
-                } else {
-                    let d = at - now;
-                    next_wake = Some(next_wake.map_or(d, |w: std::time::Duration| w.min(d)));
-                }
-            }
-        }
-        for i in due {
-            if let Some(s) = self.sessions.get_mut(i) {
-                s.reconnect_tries += 1;
-            }
-            self.reconnect_session(i);
-        }
-        if let Some(d) = next_wake {
-            ui.ctx().request_repaint_after(d);
-        }
+        // 断线自动重连已移至 `pump_background`，最小化期间也会按时触发。
 
         // 编辑器关闭标签后请求归还内存（deferred 回调里无法直接动 App，用共享标志传出）
         {
@@ -891,7 +895,7 @@ fn os_notify(uid: u64, session_title: &str, body: &str) {
 ///
 /// 走 `gdbus` 直接调 `org.freedesktop.Notifications.CloseNotification`——`notify-send`
 /// 只能发不能关。缺 gdbus（非 GNOME/无 glib 工具）时静默失败：气泡留着而已，不影响功能。
-fn os_notify_close(uid: u64) {
+pub(super) fn os_notify_close(uid: u64) {
     #[cfg(target_os = "linux")]
     let _ = NOTIFY_TX.send(NotifyOp::Close { uid });
     #[cfg(not(target_os = "linux"))]

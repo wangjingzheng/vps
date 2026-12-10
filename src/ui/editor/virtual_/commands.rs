@@ -20,6 +20,9 @@ pub(super) fn line_comment(lang: &str) -> Option<&'static str> {
     })
 }
 pub(super) fn v_toggle_comment(ed: &mut Editor, prefix: &str) {
+    if ed.is_readonly() {
+        return;
+    }
     let (sa, sb) = v_sel_range(ed).unwrap_or((ed.vcaret, ed.vcaret));
     let first = v_line_of(ed, sa);
     let last = v_line_of(ed, sb.max(sa).saturating_sub(if sb > sa { 1 } else { 0 }));
@@ -75,6 +78,9 @@ pub(super) fn v_toggle_comment(ed: &mut Editor, prefix: &str) {
     ed.vgoal_col = None;
 }
 pub(super) fn v_duplicate_line(ed: &mut Editor, down: bool) {
+    if ed.is_readonly() {
+        return;
+    }
     let li = v_line_of(ed, ed.vcaret);
     let (ls, le) = v_line_range(ed, li);
     let next = super::geom::v_line_next(ed, li);
@@ -101,6 +107,9 @@ pub(super) fn v_duplicate_line(ed: &mut Editor, down: bool) {
     ed.vgoal_col = None;
 }
 pub(super) fn v_move_line(ed: &mut Editor, up: bool) {
+    if ed.is_readonly() {
+        return;
+    }
     let li = v_line_of(ed, ed.vcaret);
     let total = ed.vlines.len();
     if (up && li == 0) || (!up && li + 1 >= total) {
@@ -123,6 +132,9 @@ pub(super) fn v_move_line(ed: &mut Editor, up: bool) {
     ed.vgoal_col = None;
 }
 pub(super) fn v_delete_line(ed: &mut Editor) {
+    if ed.is_readonly() {
+        return;
+    }
     let li = v_line_of(ed, ed.vcaret);
     let (ls, le) = v_line_range(ed, li);
     let total = ed.vlines.len();

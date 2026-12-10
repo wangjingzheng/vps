@@ -83,6 +83,14 @@ pub(super) fn encode_key(key: Key, mods: Modifiers, app_cursor: bool, out: &mut 
             out.push(c);
             return;
         }
+        // Ctrl+Backspace -> BS (0x08)，与普通 Backspace (DEL 0x7f) 区分，供 zsh/nvim/tmux 绑定删词
+        if key == Key::Backspace {
+            if mods.alt {
+                out.push(0x1b);
+            }
+            out.push(0x08);
+            return;
+        }
     }
 
     match key {
@@ -97,10 +105,11 @@ pub(super) fn encode_key(key: Key, mods: Modifiers, app_cursor: bool, out: &mut 
                 out.push(b'\r');
             }
         }
-        // Shift+Tab -> `CSI Z`（back-tab）。此前发的是普通 `\t`，于是 Claude Code 里用来
-        // 切换权限模式（plan / auto-accept）的 Shift+Tab 变成了普通 Tab 补全。
+        // Shift+Tab -> `CSI Z`（back-tab）；Shift+Alt+Tab -> `ESC CSI Z`。
         Key::Tab => {
-            if mods.shift {
+            if mods.shift && mods.alt {
+                out.extend_from_slice(b"\x1b\x1b[Z");
+            } else if mods.shift {
                 out.extend_from_slice(b"\x1b[Z");
             } else if mods.alt {
                 out.extend_from_slice(b"\x1b\t");
@@ -116,7 +125,13 @@ pub(super) fn encode_key(key: Key, mods: Modifiers, app_cursor: bool, out: &mut 
                 out.push(0x7f);
             }
         }
-        Key::Escape => out.push(0x1b),
+        Key::Escape => {
+            if mods.alt {
+                out.extend_from_slice(&[0x1b, 0x1b]);
+            } else {
+                out.push(0x1b);
+            }
+        }
         _ => {
             // Alt + 可打印键 -> `ESC <char>`（Meta 惯例：Alt+B/F 按词移动、Alt+D 删词、
             // Alt+. 插入上条参数等）。无修饰的可打印字符不在这里处理——它们走 egui 的 Text。
@@ -224,9 +239,10 @@ fn ctrl_symbol(key: Key, mods: &Modifiers) -> Option<u8> {
     Some(match key {
         Key::Space => 0x00,        // Ctrl+Space = NUL（set-mark）
         Key::OpenBracket => 0x1b,  // Ctrl+[ = ESC
-        Key::Backslash => 0x1c,    // Ctrl+\ = FS（SIGQUIT）
+        Key::Backslash | Key::Pipe => 0x1c, // Ctrl+\ / Ctrl+| = FS（SIGQUIT）
         Key::CloseBracket => 0x1d, // Ctrl+] = GS
         Key::Slash => 0x1f,        // Ctrl+/ = US（readline/编辑器的撤销）
+        Key::Questionmark => 0x7f, // Ctrl+? = DEL
         // Ctrl+_ 实际是 Ctrl+Shift+-，同样是 US。这里**必须**要求 shift：egui 内建的
         // `zoom_with_keyboard`（默认开启）把 `COMMAND + Minus` 绑成界面缩小，而 COMMAND 在
         // Linux/Windows 上就是 Ctrl——若把裸 Ctrl+- 也映射成 0x1f，按一下会同时缩小界面

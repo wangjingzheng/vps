@@ -36,6 +36,7 @@ pub async fn resolve_initial_pty_size(
                 size = (cols, rows);
                 got = true;
             }
+            UiCommand::Resize { .. } => {}
             UiCommand::Disconnect => {
                 prelude.push_front(UiCommand::Disconnect);
                 return (size.0, size.1, prelude);
@@ -54,6 +55,7 @@ pub async fn resolve_initial_pty_size(
             Ok(Some(UiCommand::Resize { cols, rows })) if cols > 0 && rows > 0 => {
                 return (cols, rows, prelude);
             }
+            Ok(Some(UiCommand::Resize { .. })) => {}
             Ok(Some(UiCommand::Disconnect)) => {
                 prelude.push_front(UiCommand::Disconnect);
                 break;

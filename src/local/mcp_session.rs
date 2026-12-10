@@ -6,12 +6,23 @@
 
 use std::path::PathBuf;
 
-/// 会话文件的持有者：drop 时删文件（shell 退出 / 会话被关）。
-pub(super) struct SessionFile(PathBuf);
+/// 会话文件的持有者：drop 时仅当文件内容仍属于本次登记（端点与启动时间匹配）才删除，
+/// 防止 shell 退出被 wait 回收后同 PID 立即被新终端复用导致误删新会话文件。
+pub(super) struct SessionFile {
+    path: PathBuf,
+    endpoint: String,
+    shell_start: u64,
+}
 
 impl Drop for SessionFile {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        let same = std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|s| crate::mcp_protocol::SessionRecord::parse(&s))
+            .is_some_and(|r| r.endpoint == self.endpoint && r.shell_start == self.shell_start);
+        if same {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -26,7 +37,7 @@ pub(super) fn register(shell_pid: u32) -> Result<Option<SessionFile>, String> {
     #[cfg(unix)]
     {
         use std::io::Write;
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
         if !crate::store::load_mcp_consent() || !crate::store::mcp_listening() {
             return Ok(None);
         }
@@ -34,17 +45,28 @@ pub(super) fn register(shell_pid: u32) -> Result<Option<SessionFile>, String> {
         let endpoint = crate::store::mcp_socket_path()
             .and_then(|p| p.to_str().map(str::to_string))
             .ok_or("无法确定 MCP socket 路径")?;
-        let home = std::env::var_os("HOME").ok_or("没有 HOME")?;
-        let dir = crate::mcp_protocol::session_dir(std::path::Path::new(&home));
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .ok_or("没有有效的 HOME")?;
+        let dir = crate::mcp_protocol::session_dir(&home);
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
             .create(&dir)
             .map_err(|e| format!("无法创建 {}：{e}", dir.display()))?;
+        // 收紧已存在目录的权限，避免先前以宽松 umask 创建的目录暴露会话文件。
+        for d in [
+            home.join(".ishell-mcp"),
+            home.join(".ishell-mcp").join(crate::mcp_protocol::SESSION_SUBDIR),
+            dir.clone(),
+        ] {
+            let _ = std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700));
+        }
         // 清掉 shell 已经不在的旧文件（崩溃残留）
         if let Ok(rd) = std::fs::read_dir(&dir) {
             for e in rd.flatten() {
-                // 写到一半崩溃留下的 `<pid>.tmp.<n>`（含密钥）：超过一分钟就是残留，删。
                 let is_stale_tmp = e.file_name().to_str().is_some_and(|n| n.contains(".tmp."))
                     && e.metadata()
                         .and_then(|m| m.modified())
@@ -69,19 +91,22 @@ pub(super) fn register(shell_pid: u32) -> Result<Option<SessionFile>, String> {
             .ok_or("读不到本机 shell 的进程信息")?
             .start;
         let rec = crate::mcp_protocol::SessionRecord {
-            endpoint,
+            endpoint: endpoint.clone(),
             key: key.to_string(),
             shell_pid,
             shell_start: start,
         };
         let path = dir.join(shell_pid.to_string());
-        let tmp = dir.join(format!("{shell_pid}.tmp.{}", std::process::id()));
+        let suffix = crate::mcp_protocol::random_hex(6)
+            .unwrap_or_else(|| format!("{}", std::process::id()));
+        let tmp = dir.join(format!("{shell_pid}.tmp.{}.{suffix}", std::process::id()));
         let write = (|| {
+            // `create_new(true)` + `O_NOFOLLOW` + `0o600`：保证绝不追踪符号链接，也不复用预存宽松权限文件
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
                 .open(&tmp)?;
             f.write_all(rec.render().as_bytes())?;
             f.sync_all()?;
@@ -91,6 +116,10 @@ pub(super) fn register(shell_pid: u32) -> Result<Option<SessionFile>, String> {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!("无法写会话文件 {}：{e}", path.display()));
         }
-        Ok(Some(SessionFile(path)))
+        Ok(Some(SessionFile {
+            path,
+            endpoint,
+            shell_start: start,
+        }))
     }
 }

@@ -28,6 +28,12 @@ impl Terminal {
         // 组字状态自愈的两个信号（判定放在循环后，见那里的说明）
         let ime_seen = events.iter().any(|e| matches!(e, egui::Event::Ime(_)));
         let plain_text_seen = events.iter().any(|e| matches!(e, egui::Event::Text(_)));
+        // 非美式键盘（Windows/Linux）的 AltGr 会报成 Ctrl+Alt 且同时产生 Event::Text 与 Event::Key；
+        // 不依赖帧尾 `ui.input(|i| i.modifiers)`（同帧按放时帧尾修饰键已释放），直接按 Event::Key 自身
+        // 的 `modifiers.ctrl && modifiers.alt` 配合本帧非空 Event::Text 判定，防止双重输入并注入控制字节。
+        let altgr_text_seen = events
+            .iter()
+            .any(|e| matches!(e, egui::Event::Text(t) if !t.is_empty()));
         for ev in events {
             // 记录用户输入时刻：自动注入（如 MCP 配对 export）必须等用户停笔的安全信号
             match &ev {
@@ -96,12 +102,7 @@ impl Terminal {
                 egui::Event::Paste(t) => {
                     // 记下「这一下 Ctrl+V 是有文本的」，供下面 V 松开时判断——见那段说明。
                     self.saw_text_paste = true;
-                    if !alt {
-                        if !self.input_untracked {
-                            self.input_line.push_str(&t);
-                        }
-                        self.hist = None;
-                    }
+                    self.record_paste_line(&t);
                     // bracketed paste：远端开了就套括号，否则多行内容会被逐行当成回车敲进去。
                     let wrapped = self.wrap_paste(t.as_bytes());
                     out.extend_from_slice(&wrapped);
@@ -127,13 +128,16 @@ impl Terminal {
                     // 粘贴命令（Ctrl+V 或 Ctrl+Shift+V，`is_paste_command` 只看 command 不看
                     // shift）。**不能**改看松开时的 `modifiers.ctrl`——先松 Ctrl 还是先松 V
                     // 完全取决于用户手指，先松 Ctrl 的话这里读到的 ctrl 已经是 false 了。
+                    // 组字期间拼音里打 v（如 nv/lv）松开 V 绝不能被误认成被吞掉的 Ctrl+V。
                     let was_swallowed_paste = !self.saw_v_press;
-                    if was_swallowed_paste && !self.saw_text_paste {
+                    if was_swallowed_paste && !self.saw_text_paste && self.ime_preedit.is_empty() {
                         self.grab_clipboard_image();
-                        // 连图都没有（空剪贴板）：裸 Ctrl+V 按普通终端的样子发 0x16；
-                        // Ctrl+Shift+V 是 iShell 自己的「粘贴」键，没内容时该什么都不做，
-                        // 而不是往远端发一个控制字符。
-                        if self.paste_image.is_none() && !modifiers.shift {
+                        // 连图都没有（空剪贴板）：非 macOS 下裸 Ctrl+V 按普通终端发 0x16；
+                        // macOS 下这是 Cmd+V（系统粘贴键），空剪贴板不应往远端注入 Ctrl+V (0x16)。
+                        if !cfg!(target_os = "macos")
+                            && self.paste_image.is_none()
+                            && !modifiers.shift
+                        {
                             out.push(0x16);
                         }
                         // 这次粘贴的按下事件被 egui-winit 吞了，上面的输入时钟没记到
@@ -149,6 +153,7 @@ impl Terminal {
                             ui.ctx().copy_text(t);
                         }
                     } else {
+                        self.note_user_input();
                         out.push(0x03);
                         if !alt {
                             // Ctrl+C 让 shell 给出一个全新的空行：影子重新可信（同下方 Key::C
@@ -161,11 +166,15 @@ impl Terminal {
                 }
                 egui::Event::Cut => {
                     let delete = physical_key_down(VK_DELETE);
-                    out.extend_from_slice(cut_event_bytes(
-                        cfg!(target_os = "macos"),
-                        shift,
-                        delete,
-                    ));
+                    let bytes = cut_event_bytes(cfg!(target_os = "macos"), shift, delete);
+                    if !bytes.is_empty() {
+                        self.note_user_input();
+                        self.clear_selection();
+                        if !alt {
+                            self.untrack_input_line();
+                        }
+                        out.extend_from_slice(bytes);
+                    }
                 }
                 egui::Event::Key {
                     key,
@@ -173,20 +182,40 @@ impl Terminal {
                     modifiers,
                     ..
                 } => {
-                    // V 的按下到达了我们 = egui 没有把它当成粘贴命令吞掉（见下面的松开分支）。
+                    // V 的按下到达了我们 = egui 没有把它当成粘贴命令吞掉（见上面的松开分支）。
+                    // 必须放在 IME 组字判断之前：否则拼音输入 v（如 nv/lv）松开 V 时可能已上屏/清组字，
+                    // `saw_v_press` 为 false 会把普通字母 v 误判成被吞掉的 Ctrl+V 贴图或发 0x16。
                     if key == Key::V {
                         self.saw_v_press = true;
                     }
+                    // IME 组字期间普通按键归输入法处理（选词/退格/回车上屏），不得透传原始 Key 给远端；
+                    // 但 Ctrl/Alt/Command 组合键（如 Ctrl+S/Ctrl+D/Ctrl+C/Ctrl+Z）保持透传，不改变既有快捷键行为。
+                    // 若本帧未收到任何 IME 事件且用户按 Esc，清空可能因输入法崩溃残留的 preedit 以避免锁死键盘。
+                    if !self.ime_preedit.is_empty() {
+                        if modifiers.ctrl || modifiers.alt || modifiers.command {
+                            if !ime_seen {
+                                self.ime_preedit.clear();
+                            }
+                        } else if key == Key::Escape && !ime_seen {
+                            self.ime_preedit.clear();
+                            continue;
+                        } else {
+                            continue;
+                        }
+                    }
                     let plain =
                         !modifiers.ctrl && !modifiers.alt && !modifiers.command && !modifiers.shift;
-                    // Shift+选择键：主屏且远端未接管键盘时做本地键盘选区（Shift+↑↓ 跨行选择
-                    // 多行文本；远端程序开了应用光标/备用屏/bracketed paste 时透传——
+                    let mouse_active =
+                        self.parser.screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None;
+                    // Shift+选择键：主屏且远端未接管键盘/鼠标时做本地键盘选区（Shift+↑↓ 跨行选择
+                    // 多行文本；远端程序开了应用光标/备用屏/bracketed paste/鼠标上报时透传——
                     // vim 里 Shift+↑ 是翻页，nano 里 Shift+方向是选区，不能拦）
                     if !alt
                         && modifiers.shift
                         && !modifiers.ctrl
                         && !modifiers.alt
                         && !modifiers.command
+                        && !mouse_active
                         && !self.parser.screen().application_cursor()
                         && !self.parser.screen().bracketed_paste()
                         && matches!(
@@ -206,14 +235,13 @@ impl Terminal {
                     self.clear_selection();
                     // 裸上下键：默认走 iShell 的本地前缀历史（对普通 shell 提示符很好用）。但当前台
                     // 程序**自己在做行编辑**时绝不能拦，否则它的方向键功能（ipython 的补全菜单、
-                    // vim 的光标移动、fzf 选择等）全废。两个信号任一置位即「让程序自己接管方向键」，
-                    // 透传给 encode_key：
+                    // vim 的光标移动、fzf 选择、主屏 TUI 如 claude/codex 等）全废。任一信号置位即透传：
                     //   · application_cursor（DECCKM）——vim/fzf/less 等会开；
-                    //   · bracketed_paste——**ipython/prompt_toolkit 与现代 readline 会开，但它们
-                    //     并不开 DECCKM**（实测 ipython 8.x 甚至主动关 DECCKM、只开 bracketed
-                    //     paste）。少了这条，ipython 补全菜单的上下键就只能被本地历史吞掉、失灵。
+                    //   · bracketed_paste——ipython/prompt_toolkit 与现代 readline 会开；
+                    //   · mouse_active——主屏 TUI（claude/codex）会开。
                     if !alt
                         && plain
+                        && !mouse_active
                         && !self.parser.screen().application_cursor()
                         && !self.parser.screen().bracketed_paste()
                         && matches!(key, Key::ArrowUp | Key::ArrowDown)
@@ -221,12 +249,16 @@ impl Terminal {
                         out.extend_from_slice(&self.history_nav(key == Key::ArrowUp));
                         continue;
                     }
+                    // AltGr 已通过 Event::Text 输出字符：跳过后续输入行跟踪与控制码编码，避免误清 input_line 或注入控制字节
+                    if altgr_text_seen && modifiers.ctrl && modifiers.alt {
+                        continue;
+                    }
                     if !alt {
                         match key {
-                            // 只有「裸回车」才是提交：Shift/Alt+Enter 现在发 `ESC CR`，语义是
-                            // 换行继续输入（见 keys.rs），若也当成提交会把半截命令推进本地
-                            // 历史、并清空正在跟踪的输入行。
-                            Key::Enter if !modifiers.shift && !modifiers.alt => self.commit_line(),
+                            // 只有「非 Shift/Alt 回车」才是提交（与 keys.rs 一致，Ctrl+Enter 也发 \r 执行命令）
+                            Key::Enter if !modifiers.shift && !modifiers.alt => {
+                                self.commit_line()
+                            }
                             Key::Backspace if !modifiers.ctrl && !modifiers.alt => {
                                 self.input_line.pop();
                                 self.hist = None;
@@ -279,6 +311,22 @@ impl Terminal {
         out
     }
 
+    /// 键盘粘贴与右键粘贴共用的输入行影子追踪逻辑：未开 bracketed paste 的多行粘贴会直接触发执行，
+    /// 必须放弃影子跟踪以免污染本地前缀历史。
+    pub(super) fn record_paste_line(&mut self, text: &str) {
+        if self.parser.screen().alternate_screen() {
+            return;
+        }
+        if !self.parser.screen().bracketed_paste() && (text.contains('\r') || text.contains('\n')) {
+            self.untrack_input_line();
+        } else {
+            if !self.input_untracked {
+                self.input_line.push_str(text);
+            }
+            self.hist = None;
+        }
+    }
+
     fn untrack_input_line(&mut self) {
         self.input_untracked = true;
         self.input_line.clear();
@@ -317,10 +365,18 @@ impl Terminal {
                 }
                 i -= 1;
             }
-            Vec::new()
-        } else {
-            // 尚未进入历史导航：Down 应交给远端（普通提示符），不能吞掉变成「按了没反应」
+            // 尚未进入本地历史导航且无匹配：把 Up 交给远端 shell/应用并放弃影子跟踪，
+            // 避免远端换出整条历史命令后本地仍按旧 input_line 长度回退删字。
             if self.hist.is_none() {
+                self.untrack_input_line();
+                b"\x1b[A".to_vec()
+            } else {
+                Vec::new()
+            }
+        } else {
+            // 尚未进入历史导航：Down 应交给远端（普通提示符）并放弃影子跟踪
+            if self.hist.is_none() {
+                self.untrack_input_line();
                 return b"\x1b[B".to_vec();
             }
             let mut i = start + 1;
@@ -379,21 +435,32 @@ impl Terminal {
         if is_ai_cli_command(&self.input_line) {
             self.ai_cli_seen = true;
         }
-        if !self.input_untracked
+        let candidate = !self.input_untracked
             && !self.input_line.trim().is_empty()
             // 带换行/控制字符的（未开 bracketed paste 的多行粘贴）不收：之后 ↑ 会把它原样
             // 重发，里面的换行等于替用户按了回车
-            && !self.input_line.chars().any(|c| c.is_control())
-            && self.input_echoed()
-            && self
-                .history
-                .last()
-                .map(|s| s != &self.input_line)
-                .unwrap_or(true)
-        {
-            self.history.push(self.input_line.clone());
-            if self.history.len() > 500 {
-                self.history.remove(0);
+            && !self.input_line.chars().any(|c| c.is_control());
+        if candidate {
+            let echoed = if self.scrollback != 0 {
+                let saved = self.scrollback;
+                self.parser.screen_mut().set_scrollback(0);
+                let ok = self.input_echoed();
+                self.parser.screen_mut().set_scrollback(saved);
+                ok
+            } else {
+                self.input_echoed()
+            };
+            if echoed
+                && self
+                    .history
+                    .last()
+                    .map(|s| s != &self.input_line)
+                    .unwrap_or(true)
+            {
+                self.history.push(self.input_line.clone());
+                if self.history.len() > 500 {
+                    self.history.remove(0);
+                }
             }
         }
         self.input_line.clear();

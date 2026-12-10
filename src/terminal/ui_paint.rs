@@ -5,12 +5,40 @@ use egui::{Color32, FontId, Rect, Response, Stroke, Vec2};
 use super::{
     osc::open_url,
     paint::{
-        blink_phase_visible, cell_format, find_row_urls, highlight_colors, paint_row_backgrounds,
-        row_content_hash, vt_color,
+        blink_phase_visible, cell_format, find_row_urls, highlight_colors, lerp_rgb,
+        paint_geometric_glyph, paint_row_backgrounds, row_content_hash, vt_color,
     },
     theme::TermColors,
     Terminal,
 };
+
+/// 仅对中日韩全角字形应用 `CJK_SCALE` 缩放，Emoji 保持原字号不缩小。
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+/// 波浪下划线（SGR 4:3）：用于 nvim/helix/LSP 拼写与诊断提示。
+fn paint_curly_underline(painter: &egui::Painter, x: f32, width: f32, y: f32, color: Color32) {
+    let segs = ((width / 3.0).round() as usize).max(2);
+    let step = width / segs as f32;
+    let amp = 1.1f32;
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let px = x + i as f32 * step;
+        let py = if i % 2 == 0 { y - amp } else { y + amp };
+        pts.push(egui::pos2(px, py));
+    }
+    painter.add(egui::Shape::line(pts, Stroke::new(1.0, color)));
+}
 
 /// 把 `r` 平移进 `bounds` 里（尺寸不变）。见下面 IME 上报处的说明。
 pub(super) fn clamp_rect_into(r: Rect, bounds: Rect) -> Rect {
@@ -44,7 +72,10 @@ pub(super) struct PaintParams<'a> {
     pub(super) char_h: f32,
     pub(super) cell: Vec2,
     pub(super) ppp: f32,
+    /// 视觉焦点（控件持焦且 OS 窗口聚焦）：决定光标实心/空心与预编辑显示。
     pub(super) focused: bool,
+    /// 控件持焦（不随 OS 失焦关闭 IME）：避免 Alt+Tab 反复触发 X11 `XDestroyIC/XCreateIC` 同步卡死。
+    pub(super) widget_focused: bool,
     pub(super) report_mouse: bool,
     pub(super) max_sb: usize,
     pub(super) sb_w: f32,
@@ -63,6 +94,7 @@ impl Terminal {
             cell,
             ppp,
             focused,
+            widget_focused,
             report_mouse,
             max_sb,
             sb_w,
@@ -83,12 +115,34 @@ impl Terminal {
             (rect.min.y * ppp).round() / ppp,
         );
 
+        // 每帧仅预计算一次各行内容哈希，同时供 `url_cache`（软换行拼接键）与 `hl_cache` 复用，
+        // 避免满屏长折行时每行重扫上下 17 行导致 ~18× CPU 开销。
+        let allow_hl = self.highlight && !screen.alternate_screen();
+        let row_hashes: Vec<u64> = if !report_mouse || allow_hl {
+            (0..self.rows)
+                .map(|r| row_content_hash(screen, r, self.cols))
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         // 可见行中的链接：用于悬停下划线 + 点击打开（鼠标上报模式下让位给 TUI）。
         // 行内容缓存：命中后跳过每帧逐行的正则扫描（此前是满帧率时的主要 CPU 热点）。
         let mut link_rects: Vec<(Rect, String)> = Vec::new();
         if !report_mouse {
             for row in 0..self.rows {
-                let h = row_content_hash(screen, row, self.cols);
+                // OSC 8 显式超链接优先于正则 URL：当显示文本为省略号截断的 URL 时，
+                // 悬停与点击应命中完整的 OSC 8 目标而非被正则截断的半截地址。
+                for (sc, ec, url) in self.osc8_links_for_row(row) {
+                    let x0 = origin.x + sc as f32 * char_w;
+                    let x1 = origin.x + (ec as f32 + 1.0) * char_w;
+                    let y = origin.y + row as f32 * char_h;
+                    link_rects.push((
+                        Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1, y + char_h)),
+                        url.clone(),
+                    ));
+                }
+                let h = super::paint::row_url_cache_key(screen, &row_hashes, row, self.cols);
                 if self.url_cache.len() >= 1024 && !self.url_cache.contains_key(&h) {
                     self.url_cache.clear();
                 }
@@ -105,21 +159,14 @@ impl Terminal {
                         url.clone(),
                     ));
                 }
-                // OSC 8 显式超链接（绝对行 → 当前视图行）。备用屏坐标对不上主屏，不画。
-                for (sc, ec, url) in self.osc8_links_for_row(row) {
-                    let x0 = origin.x + sc as f32 * char_w;
-                    let x1 = origin.x + (ec as f32 + 1.0) * char_w;
-                    let y = origin.y + row as f32 * char_h;
-                    link_rects.push((
-                        Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1, y + char_h)),
-                        url.clone(),
-                    ));
-                }
             }
         }
         let hover_pos = ui
             .input(|i| i.pointer.hover_pos())
             .filter(|p| rect.contains(*p));
+
+        let mut any_blink = false;
+        let blink_visible = blink_phase_visible();
 
         for row in 0..self.rows {
             let y = origin.y + row as f32 * char_h;
@@ -175,11 +222,9 @@ impl Terminal {
                 }
             }
             // 逐格绘制字形：固定网格定位，避免 CJK / 宽字符的字形步进破坏对齐。
-            // 空内容（含宽字符的续格）跳过；宽字符自身在本格绘制，自然跨两格。
-            // 关键字高亮：覆盖匹配单元格的文字颜色。同样走行内容缓存（命中零扫描；
-            // 克隆 Vec<Option<Color32>> 仅数百字节 memcpy，远廉于关键字扫描）。
-            let hl = if self.highlight {
-                let h = row_content_hash(screen, row, self.cols);
+            // 关键字高亮仅在主屏启用，且只覆盖未显式着色的默认文本，不污染 TUI 或 ANSI 彩色日志。
+            let hl = if allow_hl {
+                let h = row_hashes[row as usize];
                 if self.hl_cache.len() >= 1024 && !self.hl_cache.contains_key(&h) {
                     self.hl_cache.clear();
                 }
@@ -194,50 +239,93 @@ impl Terminal {
                 let Some(c) = screen.cell(row, col) else {
                     continue;
                 };
-                let s = c.contents();
-                if s.is_empty() {
+                if c.is_wide_continuation() {
                     continue;
                 }
-                // SGR 5/6 闪烁：半周期不画字（下划线/删除线仍画，避免格子「空跳」难看）
-                let hide_glyph = c.blink() && !blink_phase_visible();
+                let s = c.contents();
+                if c.blink() {
+                    any_blink = true;
+                }
+                let has_decor = c.underline()
+                    || c.double_underline()
+                    || c.curly_underline()
+                    || c.strikethrough()
+                    || c.overline();
+                let is_space = s.is_empty() || s.bytes().all(|b| b == b' ');
+                if is_space && !has_decor {
+                    continue;
+                }
+                // SGR 8 隐藏 / SGR 5-6 闪烁半周期不画字（保留背景与修饰线）
+                let hide_glyph = c.hidden() || (c.blink() && !blink_visible);
                 let fmt = cell_format(c, font, &tc);
-                let color = hl.get(col as usize).copied().flatten().unwrap_or(fmt.color);
+                let unstyled = c.fgcolor() == vt100::Color::Default
+                    && c.bgcolor() == vt100::Color::Default
+                    && !c.inverse();
+                let color = if unstyled {
+                    hl.get(col as usize).copied().flatten().unwrap_or(fmt.color)
+                } else {
+                    fmt.color
+                };
                 let x = origin.x + col as f32 * char_w;
                 let cell_w = if c.is_wide() { 2.0 * char_w } else { char_w };
-                if !hide_glyph {
-                    if c.is_wide() {
-                        let wfont = FontId::monospace(self.font_size / crate::theme::CJK_SCALE);
-                        painter.text(
-                            egui::pos2(x + char_w, y + char_h / 2.0),
-                            egui::Align2::CENTER_CENTER,
-                            s,
-                            wfont,
-                            color,
-                        );
-                    } else {
-                        painter.text(
-                            egui::pos2(x, y + char_h / 2.0),
-                            egui::Align2::LEFT_CENTER,
-                            s,
-                            font.clone(),
-                            color,
-                        );
+                if !hide_glyph && !is_space {
+                    let mut chars = s.chars();
+                    let single_ch = match (chars.next(), chars.next()) {
+                        (Some(ch), None) => Some(ch),
+                        _ => None,
+                    };
+                    let cell_rect = Rect::from_min_size(egui::pos2(x, y), Vec2::new(cell_w, char_h));
+                    let painted_geo = !c.is_wide()
+                        && single_ch.is_some_and(|ch| {
+                            paint_geometric_glyph(&painter, ch, cell_rect, color, ppp)
+                        });
+                    if !painted_geo {
+                        if c.is_wide() {
+                            let use_cjk_scale = s.chars().next().is_some_and(is_cjk_char);
+                            let wfont = if use_cjk_scale {
+                                FontId::monospace(self.font_size / crate::theme::CJK_SCALE)
+                            } else {
+                                font.clone()
+                            };
+                            painter.text(
+                                egui::pos2(x + char_w, y + char_h / 2.0),
+                                egui::Align2::CENTER_CENTER,
+                                s,
+                                wfont,
+                                color,
+                            );
+                        } else {
+                            painter.text(
+                                egui::pos2(x, y + char_h / 2.0),
+                                egui::Align2::LEFT_CENTER,
+                                s,
+                                font.clone(),
+                                color,
+                            );
+                        }
                     }
                 }
                 if fmt.underline.width > 0.0 {
                     let uy = y + (char_h + glyph_h) / 2.0 - 1.0;
-                    painter.hline(x..=(x + cell_w), uy, fmt.underline);
-                    if c.double_underline() {
-                        painter.hline(
-                            x..=(x + cell_w),
-                            uy + 2.0,
-                            Stroke::new(1.0, fmt.underline.color),
-                        );
+                    if c.curly_underline() {
+                        paint_curly_underline(&painter, x, cell_w, uy, fmt.underline.color);
+                    } else {
+                        painter.hline(x..=(x + cell_w), uy, fmt.underline);
+                        if c.double_underline() {
+                            painter.hline(
+                                x..=(x + cell_w),
+                                uy + 2.0,
+                                Stroke::new(1.0, fmt.underline.color),
+                            );
+                        }
                     }
                 }
                 if c.strikethrough() {
                     let mid = y + char_h / 2.0;
                     painter.hline(x..=(x + cell_w), mid, Stroke::new(1.0, color));
+                }
+                if c.overline() {
+                    painter.hline(x..=(x + cell_w), y + 1.0, Stroke::new(1.0, color));
                 }
             }
         }
@@ -273,12 +361,10 @@ impl Terminal {
             }
         }
 
-        // 光标：聚焦时反色绘制其下字符（终端惯例，实心填充会盖住字符）。
-        // 失焦时珊瑚色描边，避免点到文件栏/侧栏后光标看似「消失」。
+        // 光标：支持 DECSCUSR（块/下划线/竖线及闪烁），聚焦时反色绘制块光标下字符。
+        // 失焦时珊瑚色描边，避免点到文件栏/侧栏或切出窗口后光标看似「消失」。
         if !screen.hide_cursor() && self.scrollback == 0 {
-            // 悬在行尾的光标报的列会越过最后一格：钳回格子里（见 `cursor_cell`）
             let (cr, cc) = self.cursor_cell();
-            // 光标在宽字符上：盖住整个字（两格）；落在续格上则从这个字的起始格算
             let cc = if cc > 0
                 && screen
                     .cell(cr, cc)
@@ -296,40 +382,153 @@ impl Terminal {
                 cell
             };
             let crect = Rect::from_min_size(cpos, csize);
-            if focused {
-                let (inv_bg, inv_fg) = match screen.cell(cr, cc) {
-                    Some(c) => {
-                        let fg = vt_color(c.fgcolor(), tc.fg, &tc);
-                        let bg = vt_color(c.bgcolor(), tc.bg, &tc);
-                        // 反色：背景用字色、字用底色；默认底上用强调色以免与屏同色看不见
-                        if bg == tc.bg {
-                            (crate::theme::Palette::ACCENT.gamma_multiply(0.85), tc.bg)
-                        } else {
-                            (fg, bg)
-                        }
-                    }
-                    None => (crate::theme::Palette::ACCENT.gamma_multiply(0.85), tc.bg),
-                };
-                painter.rect_filled(crect, 1.0, inv_bg);
-                if let Some(c) = screen.cell(cr, cc) {
-                    let ch = c.contents();
-                    if !ch.is_empty() && !c.is_wide_continuation() {
-                        painter.text(
-                            cpos + Vec2::new(0.0, (char_h - glyph_h) * 0.5),
-                            egui::Align2::LEFT_TOP,
-                            ch,
-                            font.clone(),
-                            inv_fg,
-                        );
-                    }
-                }
-            } else {
+            let shape = screen.cursor_shape();
+            let cursor_blinks = matches!(
+                shape,
+                vt100::CursorShape::BlinkingBlock
+                    | vt100::CursorShape::BlinkingUnderline
+                    | vt100::CursorShape::BlinkingBar
+            );
+            if focused && cursor_blinks {
+                any_blink = true;
+            }
+            if !focused {
                 painter.rect_stroke(
                     crect,
                     1.0,
                     Stroke::new(1.2, crate::theme::Palette::ACCENT.gamma_multiply(0.8)),
                     egui::StrokeKind::Inside,
                 );
+            } else if !cursor_blinks || blink_visible {
+                match shape {
+                    vt100::CursorShape::BlinkingUnderline
+                    | vt100::CursorShape::SteadyUnderline => {
+                        let urect = Rect::from_min_max(
+                            egui::pos2(crect.min.x, (crect.max.y - 2.0).max(crect.min.y)),
+                            crect.max,
+                        );
+                        painter.rect_filled(
+                            urect,
+                            0.0,
+                            crate::theme::Palette::ACCENT.gamma_multiply(0.95),
+                        );
+                    }
+                    vt100::CursorShape::BlinkingBar | vt100::CursorShape::SteadyBar => {
+                        let brect = Rect::from_min_max(
+                            crect.min,
+                            egui::pos2((crect.min.x + 2.0).min(crect.max.x), crect.max.y),
+                        );
+                        painter.rect_filled(
+                            brect,
+                            0.0,
+                            crate::theme::Palette::ACCENT.gamma_multiply(0.95),
+                        );
+                    }
+                    vt100::CursorShape::Default
+                    | vt100::CursorShape::BlinkingBlock
+                    | vt100::CursorShape::SteadyBlock => {
+                        let (inv_bg, inv_fg) = match screen.cell(cr, cc) {
+                            Some(c) => {
+                                let raw_fg = vt_color(c.fgcolor(), tc.fg, &tc);
+                                let raw_bg = vt_color(c.bgcolor(), tc.bg, &tc);
+                                let (eff_fg, eff_bg) = if c.inverse() {
+                                    (raw_bg, raw_fg)
+                                } else {
+                                    (raw_fg, raw_bg)
+                                };
+                                // 默认底或前后景同色时回退强调色，保证块光标清晰可见
+                                if eff_bg == tc.bg || eff_fg == eff_bg {
+                                    (crate::theme::Palette::ACCENT.gamma_multiply(0.85), tc.bg)
+                                } else {
+                                    (eff_fg, eff_bg)
+                                }
+                            }
+                            None => (crate::theme::Palette::ACCENT.gamma_multiply(0.85), tc.bg),
+                        };
+                        painter.rect_filled(crect, 1.0, inv_bg);
+                        if let Some(c) = screen.cell(cr, cc) {
+                            let ch = c.contents();
+                            if !c.hidden() && !ch.is_empty() && !c.is_wide_continuation() {
+                                let mut chars = ch.chars();
+                                let single_ch = match (chars.next(), chars.next()) {
+                                    (Some(x), None) => Some(x),
+                                    _ => None,
+                                };
+                                let painted_geo = !c.is_wide()
+                                    && single_ch.is_some_and(|x| {
+                                        paint_geometric_glyph(&painter, x, crect, inv_fg, ppp)
+                                    });
+                                if !painted_geo && !ch.bytes().all(|b| b == b' ') {
+                                    if c.is_wide() {
+                                        let use_cjk_scale =
+                                            ch.chars().next().is_some_and(is_cjk_char);
+                                        let wfont = if use_cjk_scale {
+                                            FontId::monospace(
+                                                self.font_size / crate::theme::CJK_SCALE,
+                                            )
+                                        } else {
+                                            font.clone()
+                                        };
+                                        painter.text(
+                                            cpos + Vec2::new(char_w, char_h * 0.5),
+                                            egui::Align2::CENTER_CENTER,
+                                            ch,
+                                            wfont,
+                                            inv_fg,
+                                        );
+                                    } else {
+                                        painter.text(
+                                            cpos + Vec2::new(0.0, char_h * 0.5),
+                                            egui::Align2::LEFT_CENTER,
+                                            ch,
+                                            font.clone(),
+                                            inv_fg,
+                                        );
+                                    }
+                                }
+                            }
+                            if c.underline() || c.double_underline() || c.curly_underline() {
+                                let uy = cpos.y + (char_h + glyph_h) / 2.0 - 1.0;
+                                if c.curly_underline() {
+                                    paint_curly_underline(
+                                        &painter,
+                                        cpos.x,
+                                        csize.x,
+                                        uy,
+                                        inv_fg,
+                                    );
+                                } else {
+                                    painter.hline(
+                                        cpos.x..=(cpos.x + csize.x),
+                                        uy,
+                                        Stroke::new(1.0, inv_fg),
+                                    );
+                                    if c.double_underline() {
+                                        painter.hline(
+                                            cpos.x..=(cpos.x + csize.x),
+                                            uy + 2.0,
+                                            Stroke::new(1.0, inv_fg),
+                                        );
+                                    }
+                                }
+                            }
+                            if c.strikethrough() {
+                                painter.hline(
+                                    cpos.x..=(cpos.x + csize.x),
+                                    cpos.y + char_h * 0.5,
+                                    Stroke::new(1.0, inv_fg),
+                                );
+                            }
+                            if c.overline() {
+                                painter.hline(
+                                    cpos.x..=(cpos.x + csize.x),
+                                    cpos.y + 1.0,
+                                    Stroke::new(1.0, inv_fg),
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -341,17 +540,14 @@ impl Terminal {
         // 每一次变化在 X11 上都是一次 `XSetICValues`——同步的 XIM 往返，Xlib 发出去就阻塞
         // 等 fcitx 回复且**没有超时**。钳住之后光标一出视口这个值就恒定，滚动期间不再产生
         // 任何 XIM 往返，也就少了一批「正卡在往返里而 fcitx 恰好没了」的机会窗口。
-        if focused {
+        // IME 启用跟随控件持焦（而非窗口焦点）：Alt+Tab 失焦时不撤销 `o.ime`，避免 X11 反复
+        // `XDestroyIC`/`XCreateIC` 同步阻塞卡死；但窗口失焦时固定不跟随光标移动，避免后台输出
+        // 移动光标时发送同步 `XSetICValues`。预编辑仅在窗口真聚焦时绘制。
+        if widget_focused {
             let (cr, cc) = self.cursor_cell();
-            // 「候选框跟随光标」关掉时上报一个**恒定**坐标（输入区左上角）。
-            // winit 只在坐标真的变了时才发 `XSetICValues`（`ime/context.rs::set_spot` 自带
-            // 去重），恒定上报 = 一条都不发 = 那条「Xlib 无超时地等 fcitx 回复」的卡死路径
-            // 直接消失。中文照常能打，只是候选框不跟着光标跑。
-            // 见 `store::load_ime_follow_caret`。
-            // 光标的真实屏幕位置。自绘的预编辑（组字中的拼音）永远画在这里——那是我们自己
-            // 画的，跟下面上报给输入法的坐标是两回事，不受「跟随光标」开关影响。
             let ipos = origin + Vec2::new(cc as f32 * char_w, cr as f32 * char_h);
-            let irect = ime_rect(crate::store::load_ime_follow_caret(), ipos, rect, cell);
+            let follow = focused && crate::store::load_ime_follow_caret();
+            let irect = ime_rect(follow, ipos, rect, cell);
             ui.ctx().output_mut(|o| {
                 o.ime = Some(egui::output::IMEOutput {
                     rect: irect,
@@ -360,16 +556,12 @@ impl Terminal {
             });
             // 在光标处显示 IME 预编辑（组字中的拼音/候选），铺底 + 下划线以便辨识。
             // 与光标同门：上滚看历史时不画在历史内容上（光标本身已有 scrollback==0 门）。
-            if !self.ime_preedit.is_empty() && self.scrollback == 0 {
+            if focused && !self.ime_preedit.is_empty() && self.scrollback == 0 {
                 let font = egui::FontId::monospace(self.font_size / crate::theme::CJK_SCALE);
-                let galley = painter.layout_no_wrap(
-                    self.ime_preedit.clone(),
-                    font,
-                    crate::theme::Palette::ACCENT,
-                );
-                let bg = Rect::from_min_size(ipos, galley.size());
-                painter.rect_filled(bg, 0.0, crate::theme::Palette::PANEL);
-                painter.galley(ipos, galley, crate::theme::Palette::ACCENT);
+                let galley = painter.layout_no_wrap(self.ime_preedit.clone(), font, tc.fg);
+                let bg = clamp_rect_into(Rect::from_min_size(ipos, galley.size()), rect);
+                painter.rect_filled(bg, 2.0, lerp_rgb(tc.bg, tc.fg, 0.14));
+                painter.galley(bg.min, galley, tc.fg);
                 painter.hline(
                     bg.x_range(),
                     bg.max.y - 1.0,
@@ -399,16 +591,7 @@ impl Terminal {
             painter.rect_filled(handle, 3.0, col);
         }
 
-        // SGR 闪烁：有任一可见闪烁格时按半周期重绘
-        let mut any_blink = false;
-        'blink: for row in 0..self.rows {
-            for col in 0..self.cols {
-                if screen.cell(row, col).is_some_and(|c| c.blink()) {
-                    any_blink = true;
-                    break 'blink;
-                }
-            }
-        }
+        // SGR 闪烁或闪烁光标：有任一闪烁元素时按半周期重绘（已在主渲染循环中顺带统计）
         if any_blink {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(500));

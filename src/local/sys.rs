@@ -45,7 +45,7 @@ pub(super) async fn run_sampler(sink: UiSink) {
 pub(super) async fn proc_detail(pid: u32, sink: &UiSink) {
     let cmd = format!(
         "cat /proc/{pid}/cmdline 2>/dev/null | tr '\\0' ' '; echo; \
-         readlink /proc/{pid}/cwd 2>/dev/null; readlink /proc/{pid}/exe 2>/dev/null"
+         (readlink /proc/{pid}/cwd 2>/dev/null || echo); (readlink /proc/{pid}/exe 2>/dev/null || echo)"
     );
     if let Some(out) = run_shell(cmd).await {
         let mut it = out.split('\n');
@@ -63,10 +63,16 @@ pub(super) async fn proc_detail(pid: u32, sink: &UiSink) {
 
 /// 结束进程：先 SIGTERM，短等后仍存活则 SIGKILL；据退出码如实反馈。与 SSH 侧同一序列，本机执行。
 pub(super) async fn kill_proc(pid: u32, sink: &UiSink) {
+    if pid == 0 || pid == std::process::id() {
+        sink.send(WorkerEvent::Status(
+            crate::i18n::tr("拒绝结束无效或自身进程", "Refused to kill invalid or self process")
+                .into(),
+        ));
+        return;
+    }
     let cmd = format!(
-        "kill -15 {pid} 2>/dev/null; sleep 0.3; \
-         kill -0 {pid} 2>/dev/null && kill -9 {pid}; \
-         kill -0 {pid} 2>/dev/null && exit 1 || exit 0"
+        "kill -15 {pid} 2>/dev/null || exit 1; sleep 0.3; \
+         if kill -0 {pid} 2>/dev/null; then kill -9 {pid} 2>/dev/null || ! kill -0 {pid} 2>/dev/null || exit 1; fi"
     );
     let ok = tokio::task::spawn_blocking(move || {
         std::process::Command::new("sh")

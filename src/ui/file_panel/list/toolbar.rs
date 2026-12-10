@@ -241,7 +241,9 @@ pub(super) fn toolbar(
                         }
                     });
                 if let Some(p) = fav_remove {
-                    state.favorites = crate::store::remove_favorite(&state.server_key, &p);
+                    if let Some(list) = crate::store::remove_favorite(&state.server_key, &p) {
+                        state.favorites = list;
+                    }
                 }
                 if let Some(p) = fav_nav {
                     state.cwd = p;
@@ -313,6 +315,7 @@ pub(super) fn toolbar(
         // 跑过、不会再列举它，若不在此显式发起 List，会卡在空白/不加载。命中缓存则无需重复请求。
         if !state.listings.contains_key(&state.cwd) && !state.loading.contains(&state.cwd) {
             state.loading.insert(state.cwd.clone());
+            state.pending_nav_target = Some(state.cwd.clone());
             actions.push(FileAction::List(state.cwd.clone()));
         }
     }

@@ -199,15 +199,18 @@ impl App {
             self.fwd.confirm_del = None;
         }
 
-        // 点击窗口外部自动隐藏（打开当帧除外）
+        // 点击窗口外部自动隐藏（打开当帧及非回环确认弹窗打开期间除外）
         let clicked_outside = win
             .as_ref()
             .map(|r| r.response.clicked_elsewhere())
             .unwrap_or(false);
-        if close_win || (clicked_outside && !self.fwd.just_opened) {
+        if close_win
+            || (clicked_outside && !self.fwd.just_opened && self.fwd.pending_open_bind.is_none())
+        {
             self.fwd.show = false;
             self.fwd.confirm_del = None; // 关窗时复位确认态，避免下次打开仍处于「确认删除」
             self.fwd.editing = None; // 复位编辑态与内联错误
+            self.fwd.pending_open_bind = None;
             self.fwd.error = None;
         }
         self.fwd.just_opened = false;
@@ -267,22 +270,28 @@ impl App {
         // 添加 / 保存：先做本地端口占用 + 重复校验，通过才发起（编辑则先删旧再加新）
         if let Some(spec) = add_spec {
             let editing = self.fwd.editing;
-            // 与现有转发重复（排除正在编辑的那条），或本机端口已被占用
+            // 与现有转发重复（同侧监听：本地/动态 vs 远端 -R 分别判重，排除正在编辑的那条）
+            let spec_remote = matches!(spec.kind, ForwardKind::Remote { .. });
             let dup = self.sessions.get(idx).is_some_and(|s| {
                 s.forwards.iter().any(|f| {
-                    f.bind_port == spec.bind_port
+                    matches!(f.kind, ForwardKind::Remote { .. }) == spec_remote
+                        && f.bind_port == spec.bind_port
                         && f.bind_host == spec.bind_host
                         && Some(f.id) != editing
                 })
             });
-            // 编辑且端口与原值相同时跳过 OS 探测：那个端口正被「被编辑的转发」自身监听着，会误报占用
+            // 编辑且同侧监听、端口与原值相同时跳过 OS 探测
             let same_as_editing = editing
                 .and_then(|id| {
                     self.sessions
                         .get(idx)
                         .and_then(|s| s.forwards.iter().find(|f| f.id == id))
                 })
-                .is_some_and(|f| f.bind_port == spec.bind_port && f.bind_host == spec.bind_host);
+                .is_some_and(|f| {
+                    matches!(f.kind, ForwardKind::Remote { .. }) == spec_remote
+                        && f.bind_port == spec.bind_port
+                        && f.bind_host == spec.bind_host
+                });
             // `-R` 的 bind 在远端监听，不必查本机端口占用
             let need_local_probe = !matches!(spec.kind, ForwardKind::Remote { .. });
             if dup
@@ -346,6 +355,10 @@ impl App {
             }
         }
         if let Some(id) = remove_id {
+            if self.fwd.editing == Some(id) {
+                self.fwd.editing = None;
+                self.fwd.error = None;
+            }
             if let Some(s) = self.sessions.get_mut(idx) {
                 s.forwards.retain(|f| f.id != id);
                 let _ = s.cmd_tx.send(UiCommand::RemoveForward(id));

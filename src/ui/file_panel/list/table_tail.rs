@@ -16,29 +16,24 @@ pub(super) fn apply_table_tail_actions(
     bg: &Response,
     mut drop_move: Option<(Vec<String>, String)>,
 ) {
-    // Ctrl/Cmd+A 全选当前列表（含已过滤后的所有行）。文本框聚焦/重命名/对话框时不抢，
-    // 让 Ctrl+A 仍作用于文本框自身的全选。
-    let select_all =
-        ui.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::A));
-    if select_all
+    let list_kbd = !state.modal_blocked
+        && !egui::Popup::is_any_open(ui.ctx())
         && state.renaming.is_none()
         && state.path_edit.is_none()
         && state.dialog.is_none()
-        && ui.ctx().memory(|m| m.focused().is_none())
-        && !entries.is_empty()
-    {
+        && ui.ctx().memory(|m| m.has_focus(super::list_focus_id()));
+
+    // Ctrl/Cmd+A 全选当前列表（含已过滤后的所有行）。仅在文件列表自身持焦且无弹窗/模态框时触发。
+    let select_all =
+        ui.input(|i| (i.modifiers.command || i.modifiers.ctrl) && i.key_pressed(egui::Key::A));
+    if select_all && list_kbd && !entries.is_empty() {
         state.selected = (0..entries.len()).collect();
         state.anchor = Some(0);
     }
 
-    // 批量删除：工具栏删除按钮 或 Delete 键（重命名/路径编辑/已有对话框时不触发）
-    // 有别的控件持有焦点时（终端、占用分析的列表、各种输入框）Delete 是它们的，不能弹出文件删除确认。
-    // 与上面的 Ctrl+A 同一条规则：没有任何焦点才算文件列表的快捷键。
-    let key_del = ui.input(|i| i.key_pressed(egui::Key::Delete))
-        && state.renaming.is_none()
-        && state.path_edit.is_none()
-        && ui.ctx().memory(|m| m.focused().is_none());
-    if key_del && state.dialog.is_none() && !state.selected.is_empty() {
+    // 批量删除：Delete 键（仅在文件列表自身持焦且无弹窗/模态框时触发）
+    let key_del = ui.input(|i| i.key_pressed(egui::Key::Delete)) && list_kbd;
+    if key_del && !state.selected.is_empty() {
         let mut idxs: Vec<usize> = state.selected.iter().copied().collect();
         idxs.sort_unstable();
         let items: Vec<(String, bool, String)> = idxs
@@ -67,15 +62,20 @@ pub(super) fn apply_table_tail_actions(
 
     // 拖拽移动：释放到某文件夹后发起远端 mv，并记录撤销。
     if let Some((srcs, dest_dir)) = drop_move {
-        // 移入「非当前目录」的文件夹：乐观地从当前列表移除被移动项，呈现「移走」效果，
-        // 且不整目录刷新（刷新会跳一下）；目标目录由 worker 的 OpDone 后台刷新（不可见，无跳动）。
-        if dest_dir != cwd {
-            if let Some(list) = state.listings.get_mut(cwd) {
-                let moved: std::collections::HashSet<String> = srcs.iter().cloned().collect();
-                list.retain(|e| !moved.contains(&join_path(cwd, &e.name)));
+        // 按源项各自父目录乐观移除（无论 dest_dir 是否等于当前 cwd：弹簧跳转后 cwd 已变成 dest_dir，
+        // 仍必须把源父目录缓存里的旧项清掉），并失效被移动目录的旧子树缓存。
+        let moved: std::collections::HashSet<String> = srcs.iter().cloned().collect();
+        let src_parents: std::collections::HashSet<String> =
+            srcs.iter().map(|s| parent_of(s)).collect();
+        for sp in src_parents {
+            if let Some(list) = state.listings.get_mut(&sp) {
+                list.retain(|e| !moved.contains(&join_path(&sp, &e.name)));
             }
-            state.touch_listings();
         }
+        for s in &srcs {
+            state.evict_cache_subtree(s, true);
+        }
+        state.touch_listings();
         // 撤销栈只在「覆盖」策略下敢记。MoveRecord 的假设是「目标目录里那个同名项就是我们
         // 刚移过去的」，而在跳过/重命名下那个同名项恰恰**是目标目录原有的文件**：跳过时我们
         // 根本没移过去，重命名时我们落成了 `名 (1)`。照记的话，一次 Ctrl+Z 会把用户目标目录里
@@ -101,12 +101,7 @@ pub(super) fn apply_table_tail_actions(
             && (i.modifiers.command || i.modifiers.ctrl)
             && !i.modifiers.shift
     });
-    if undo_key
-        && state.renaming.is_none()
-        && state.path_edit.is_none()
-        && state.dialog.is_none()
-        && ui.ctx().memory(|m| m.focused().is_none())
-    {
+    if undo_key && list_kbd {
         // 不直接执行：弹确认框，明确告知撤销的是「哪些文件、从哪移回哪」，用户确认后才执行。
         // 仅取栈顶预览（不出栈），真正出栈与反向 mv 在用户点「撤销」后于 dialogs() 中进行。
         if let Some(rec) = state.move_undo.last() {
