@@ -14,6 +14,21 @@ impl ConnectForm {
         egui::ScrollArea::vertical()
             .max_height(520.0)
             .show(ui, |ui| {
+                // 第一次用的人多半不知道这些格子填什么：直接打开「第一次连接服务器」那一章
+                if ui
+                    .link(
+                        RichText::new(format!(
+                            "{} {}",
+                            egui_phosphor::regular::QUESTION,
+                            crate::i18n::tr("不会填？查看帮助", "Not sure what to enter? Open help")
+                        ))
+                        .size(12.0),
+                    )
+                    .clicked()
+                {
+                    crate::app::open_help(crate::app::HelpEntry::ConnectForm);
+                }
+                ui.add_space(6.0);
                 egui::Grid::new("conn_form")
                     .num_columns(2)
                     .spacing([12.0, 12.0])

@@ -127,6 +127,20 @@ impl App {
                 {
                     self.connect_form.open_dialog();
                 }
+                ui.add_space(10.0);
+                if ui
+                    .button(
+                        RichText::new(format!(
+                            "{}  {}",
+                            egui_phosphor::regular::QUESTION,
+                            crate::i18n::tr("使用帮助", "Help")
+                        ))
+                        .size(14.0),
+                    )
+                    .clicked()
+                {
+                    crate::app::open_help(crate::app::HelpEntry::Welcome);
+                }
             });
         });
     }
