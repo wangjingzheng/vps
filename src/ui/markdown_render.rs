@@ -136,8 +136,14 @@ fn code_job(lang: &str, text: &str) -> LayoutJob {
     job
 }
 
-/// 段落：可选中复制；点击链接用系统浏览器打开（仅白名单 scheme）。
-fn paragraph(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool) {
+/// 段落：可选中复制；点中的链接记进 `clicked`，由 [`show`] 的调用方决定怎么打开。
+fn paragraph(
+    ui: &mut egui::Ui,
+    spans: &[Span],
+    size: f32,
+    strong: bool,
+    clicked: &mut Option<String>,
+) {
     // 宽度取整：稳定 LayoutJob 哈希，命中 egui 的 galley 缓存（见 docx_render 同处注释）
     let wrap_w = ui.available_width().floor().max(40.0);
     let (job, links) = spans_job(spans, size, strong, wrap_w);
@@ -169,7 +175,7 @@ fn paragraph(ui: &mut egui::Ui, spans: &[Span], size: f32, strong: bool) {
     if let Some((_, url)) = hit {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         if resp.clicked() {
-            crate::terminal::open_url(url);
+            *clicked = Some(url.clone());
         }
         resp.on_hover_text_at_pointer(url.as_str());
     }
@@ -218,7 +224,13 @@ fn table(ui: &mut egui::Ui, bi: usize, head: &[Vec<Span>], rows: &[Vec<Vec<Span>
 }
 
 /// 渲染单个内容块。
-fn render_block(ui: &mut egui::Ui, bi: usize, block: &Block, code_cache: &mut Option<LayoutJob>) {
+fn render_block(
+    ui: &mut egui::Ui,
+    bi: usize,
+    block: &Block,
+    code_cache: &mut Option<LayoutJob>,
+    clicked: &mut Option<String>,
+) {
     let heading = match &block.kind {
         Kind::Para { heading, .. } => *heading,
         _ => 0,
@@ -265,7 +277,7 @@ fn render_block(ui: &mut egui::Ui, bi: usize, block: &Block, code_cache: &mut Op
                     let h = ui.fonts_mut(|f| f.row_height(&FontId::proportional(size)));
                     ui.allocate_space(egui::vec2(1.0, h));
                 } else {
-                    paragraph(ui, spans, size, *heading > 0);
+                    paragraph(ui, spans, size, *heading > 0, clicked);
                 }
                 // 一、二级标题下加细线（GitHub 风格）
                 if matches!(*heading, 1 | 2) {
@@ -323,7 +335,12 @@ fn render_block(ui: &mut egui::Ui, bi: usize, block: &Block, code_cache: &mut Op
 
 /// 视口裁剪渲染：屏幕外且已知高度的块直接占位跳过；视口内正常渲染并更新高度缓存。
 /// 首帧全量布局，其后滚动只付可见部分成本。
-fn render_virtual(ui: &mut egui::Ui, pv: &mut Preview, vp: egui::Rect) {
+fn render_virtual(
+    ui: &mut egui::Ui,
+    pv: &mut Preview,
+    vp: egui::Rect,
+    clicked: &mut Option<String>,
+) {
     let n = pv.blocks.len();
     if pv.heights.len() != n {
         pv.heights.resize(n, 0.0);
@@ -343,14 +360,18 @@ fn render_virtual(ui: &mut egui::Ui, pv: &mut Preview, vp: egui::Rect) {
             // 屏幕外：按缓存高度占位（±300px 余量防边缘跳动）
             ui.allocate_space(egui::vec2(full_w, h));
         } else {
-            render_block(ui, bi, block, &mut pv.code_jobs[bi]);
+            render_block(ui, bi, block, &mut pv.code_jobs[bi], clicked);
             pv.heights[bi] = (ui.cursor().top() - before - ui.spacing().item_spacing.y).max(1.0);
         }
     }
 }
 
 /// 预览视图入口：竖向滚动 + 居中的限宽内容列。`id_salt` 区分各标签的滚动位置。
-pub fn show(ui: &mut egui::Ui, pv: &mut Preview, id_salt: egui::Id) {
+///
+/// 返回这一帧被点击的链接。预览自己不打开它：编辑器交给浏览器，帮助窗口则把指向
+/// 别的章节的链接留在窗口里切换。
+pub fn show(ui: &mut egui::Ui, pv: &mut Preview, id_salt: egui::Id) -> Option<String> {
+    let mut clicked = None;
     egui::ScrollArea::vertical()
         .id_salt(id_salt)
         .auto_shrink([false, false])
@@ -373,10 +394,81 @@ pub fn show(ui: &mut egui::Ui, pv: &mut Preview, id_salt: egui::Id) {
                                 .size(12.0),
                         );
                     } else {
-                        render_virtual(ui, pv, vp);
+                        render_virtual(ui, pv, vp, &mut clicked);
                     }
                     ui.add_space(28.0);
                 });
             });
         });
+    clicked
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINK_DOC_URL: &str = "https://example.com/x";
+
+    /// 一整段都是链接、折成好几行：(200, 40) 一定压在链接文字上。
+    fn link_doc() -> String {
+        format!("[{}]({LINK_DOC_URL})\n", "点这里打开说明".repeat(20))
+    }
+
+    /// 跑一帧 400×300 的预览，返回 `show` 报告的被点链接。
+    fn frame(ctx: &egui::Context, pv: &mut Preview, events: Vec<egui::Event>) -> Option<String> {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut clicked = None;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                clicked = show(ui, pv, egui::Id::new("md_click_probe"));
+            });
+        });
+        clicked
+    }
+
+    fn press(pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos: egui::pos2(200.0, 40.0),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        }
+    }
+
+    /// 点击链接时预览只「报告」链接、不自己打开：帮助窗口要把章节间链接留在窗口里切换，
+    /// 网页链接才交给浏览器；编辑器预览则照旧自己打开（见 editor 的调用处）。
+    #[test]
+    fn clicking_a_link_returns_it() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut pv = Preview::default();
+        pv.sync(&link_doc(), 1);
+        frame(&ctx, &mut pv, vec![]);
+        frame(&ctx, &mut pv, vec![]);
+        frame(
+            &ctx,
+            &mut pv,
+            vec![egui::Event::PointerMoved(egui::pos2(200.0, 40.0)), press(true)],
+        );
+        let got = frame(&ctx, &mut pv, vec![press(false)]);
+        assert_eq!(got.as_deref(), Some(LINK_DOC_URL));
+    }
+
+    #[test]
+    fn no_click_returns_none() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut pv = Preview::default();
+        pv.sync(&link_doc(), 1);
+        for _ in 0..3 {
+            assert_eq!(frame(&ctx, &mut pv, vec![]), None);
+        }
+    }
 }
