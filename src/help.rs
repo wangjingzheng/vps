@@ -142,6 +142,47 @@ mod tests {
         assert_eq!(classify_link("file:///etc/passwd"), LinkTarget::Ignore);
     }
 
+    /// 文中出现的 IPv4 地址（按「四段数字」手工切出来，不引入正则）。
+    fn ipv4_tokens(text: &str) -> Vec<&str> {
+        text.split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .map(|t| t.trim_matches('.'))
+            .filter(|t| {
+                let parts: Vec<_> = t.split('.').collect();
+                parts.len() == 4
+                    && parts
+                        .iter()
+                        .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+            })
+            .collect()
+    }
+
+    /// 帮助是公开的（软件里 + GitHub 上）：示例只能用虚构的地址和用户名，
+    /// 不能混进维护者服务器的真实地址、账号、密钥文件名。
+    #[test]
+    fn chapters_use_only_example_data() {
+        const FORBIDDEN: [&str; 5] = ["huangnan", "wjz", "jingzheng-mac", "139.84.", "id_ed25519_"];
+        for c in &CHAPTERS {
+            for ip in ipv4_tokens(c.source) {
+                assert!(
+                    ip.starts_with("203.0.113.") || ip == "127.0.0.1",
+                    "{} 里出现了非示例地址 {ip}",
+                    c.file
+                );
+            }
+            for bad in FORBIDDEN {
+                assert!(!c.source.contains(bad), "{} 里出现了 {bad}", c.file);
+            }
+        }
+        assert_eq!(ipv4_tokens("连 203.0.113.10:22 或 1.2.3"), ["203.0.113.10"]);
+    }
+
+    #[test]
+    fn written_chapters_are_not_stubs() {
+        for c in &CHAPTERS[..4] {
+            assert!(c.source.len() > 400, "{} 还没写", c.file);
+        }
+    }
+
     #[test]
     fn title_without_heading_is_empty() {
         assert_eq!(title("正文\n"), "");
