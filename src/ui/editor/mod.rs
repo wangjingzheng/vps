@@ -513,7 +513,9 @@ fn preview(ui: &mut egui::Ui, ed: &mut Editor, text_id: egui::Id) -> bool {
         return save;
     }
     ed.md.sync(&ed.content, ed.vver);
-    markdown::show(ui, &mut ed.md, text_id.with("md_preview"));
+    if let Some(url) = markdown::show(ui, &mut ed.md, text_id.with("md_preview")) {
+        crate::terminal::open_url(&url);
+    }
     save
 }
 
