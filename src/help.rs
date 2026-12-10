@@ -178,7 +178,7 @@ mod tests {
 
     #[test]
     fn written_chapters_are_not_stubs() {
-        for c in &CHAPTERS[..4] {
+        for c in &CHAPTERS {
             assert!(c.source.len() > 400, "{} 还没写", c.file);
         }
     }
