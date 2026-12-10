@@ -9,6 +9,8 @@
 mod app;
 mod connlog;
 mod crash;
+#[allow(dead_code)] // 帮助窗口接上之前（见 docs/superpowers/plans/2026-12-10-in-app-help.md Task 3）
+mod help;
 mod i18n;
 mod limits;
 mod local;
