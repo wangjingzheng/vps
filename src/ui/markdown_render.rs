@@ -416,6 +416,7 @@ mod tests {
     }
 
     /// 跑一帧 400×300 的预览，返回 `show` 报告的被点链接。
+    #[allow(deprecated)] // Context::run / CentralPanel::show：与仓库里其他界面测试一致
     fn frame(ctx: &egui::Context, pv: &mut Preview, events: Vec<egui::Event>) -> Option<String> {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(

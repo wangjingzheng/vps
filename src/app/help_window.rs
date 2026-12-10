@@ -222,6 +222,7 @@ mod tests {
         assert_eq!(st.current, 5, "越界的章节号不切换");
     }
 
+    #[allow(deprecated)] // 与编辑器窗口的测试一致：用 Context::run 驱动一帧
     fn frame(ctx: &egui::Context, st: &mut HelpState, lang: Lang, close: bool) {
         let mut viewports = egui::ViewportIdMap::default();
         viewports.insert(
