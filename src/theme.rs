@@ -122,7 +122,10 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.active.bg_fill = Palette::ACCENT;
     v.widgets.active.weak_bg_fill = Palette::ACCENT;
     v.widgets.active.bg_stroke = Stroke::NONE;
-    v.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    // 深色字而不是白字：egui 的 `.strong()` 文字就用这个颜色，弹窗标题都是 strong，
+    // 白字落在浅色面板上就看不见了（「未知主机」的标题曾经整个消失）。
+    // 按下按钮那一瞬是橙底深字，对比度约 4.5:1，仍然清楚。
+    v.widgets.active.fg_stroke = Stroke::new(1.0, Palette::TEXT);
     v.widgets.active.corner_radius = r;
     v.widgets.active.expansion = 0.0;
 
@@ -427,4 +430,21 @@ fn cjk_face_index(data: &[u8]) -> Option<u32> {
         non_mono.get_or_insert(i);
     }
     non_mono.or(any_cjk)
+}
+
+#[cfg(test)]
+mod strong_text_tests {
+    use super::Palette;
+
+    /// egui 把 `.strong()` 的文字画成「按下的控件」的前景色。这里的弹窗标题
+    /// （未知主机、确认退出、帮助窗口的章节标题……）都是 `.strong()`，
+    /// 底色是浅色面板，所以这个颜色必须是深色字，不能是白色。
+    #[test]
+    fn strong_text_is_dark_on_light_panels() {
+        let ctx = egui::Context::default();
+        super::apply(&ctx);
+        let strong = ctx.global_style().visuals.strong_text_color();
+        assert_eq!(strong, Palette::TEXT);
+        assert_ne!(strong, Palette::PANEL);
+    }
 }
