@@ -176,6 +176,19 @@ mod tests {
         assert_eq!(ipv4_tokens("连 203.0.113.10:22 或 1.2.3"), ["203.0.113.10"]);
     }
 
+    /// 网页版的截图引用都要有对应的文件，否则 GitHub 上显示一张裂图。
+    #[test]
+    fn image_references_point_to_files() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/help");
+        for c in &CHAPTERS {
+            for (i, _) in c.source.match_indices("](img/") {
+                let rest = &c.source[i + 2..];
+                let path = &rest[..rest.find(')').expect("图片引用缺右括号")];
+                assert!(dir.join(path).is_file(), "{}: {path} 不存在", c.file);
+            }
+        }
+    }
+
     #[test]
     fn written_chapters_are_not_stubs() {
         for c in &CHAPTERS {
