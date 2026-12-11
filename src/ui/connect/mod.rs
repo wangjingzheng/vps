@@ -68,6 +68,8 @@ pub struct ConnectForm {
     /// 帮助截图（`help_demo`）时直接显示这种主密钥存放方式，不去读钥匙串：
     /// 新编译的程序读钥匙串会弹授权框，超时还会显示成红色的「主密钥不可用」。
     demo_key_storage: Option<store::KeyStorage>,
+    /// 帮助截图：把表单一直滚在最底下（持久会话、反向隧道和「连接」按钮在那儿）。
+    demo_scroll_to_end: bool,
 }
 
 impl Default for ConnectForm {
@@ -109,6 +111,7 @@ impl Default for ConnectForm {
             editing: None,
             focus_host: false,
             demo_key_storage: None,
+            demo_scroll_to_end: false,
         }
     }
 }
@@ -130,9 +133,9 @@ impl ConnectForm {
         self.focus_host = true;
     }
 
-    /// 帮助文档的截图（`ISHELL_DEMO_HELP=form|tunnel|list`）：只用文档保留地址
-    /// 203.0.113.10 和虚构用户名 zhangsan。form = 填好的连接窗口（勾了持久会话），
-    /// tunnel = 再勾上反向隧道，list = 「快速连接」里存着这一台。
+    /// 帮助文档的截图（`ISHELL_DEMO_HELP=form|options|tunnel|list`）：只用文档保留地址
+    /// 203.0.113.10 和虚构用户名 zhangsan。form = 填好的连接窗口（上半截），
+    /// options = 滚到底、勾了持久会话，tunnel = 再勾上反向隧道，list = 「快速连接」里存着这一台。
     pub fn help_demo(&mut self, which: &str) {
         self.open = true;
         if which == "list" {
@@ -160,6 +163,7 @@ impl ConnectForm {
         self.reverse_tunnel = which == "tunnel";
         self.rt_remote_port = if self.reverse_tunnel { "2231".into() } else { String::new() };
         self.demo_key_storage = Some(store::KeyStorage::Keychain);
+        self.demo_scroll_to_end = which != "form";
     }
 
     /// 自检：打开导入选择对话框（仅供截图）。
@@ -242,7 +246,15 @@ mod help_demo_tests {
         assert!(cfg.reverse_tunnel.is_none());
         assert_eq!(f.demo_key_storage, Some(store::KeyStorage::Keychain));
 
+        assert!(!f.demo_scroll_to_end);
+        // 第 2、5 章：只勾持久会话（第 2 章说反向隧道先不勾），滚到底露出勾选项和「保存」
+        f.help_demo("options");
+        assert!(f.demo_scroll_to_end);
+        assert!(f.build().unwrap().persistent_session);
+        assert!(f.build().unwrap().reverse_tunnel.is_none());
         f.help_demo("tunnel");
+        // 持久会话、反向隧道和「连接」按钮都在表单下半截，这张图要滚到底才看得见
+        assert!(f.demo_scroll_to_end);
         assert_eq!(
             f.build().unwrap().reverse_tunnel,
             Some(ReverseTunnel {

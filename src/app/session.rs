@@ -428,6 +428,9 @@ impl App {
         tokio::sync::watch::Receiver<Option<crate::proto::SysInfo>>,
         UnboundedSender<bool>,
     ) {
+        if self.demo_offline {
+            return offline_channels();
+        }
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
         let (evt_tx, evt_rx) = std::sync::mpsc::sync_channel(ssh::WORKER_EVT_CAP);
         let (sysinfo_tx, sysinfo_rx) = tokio::sync::watch::channel(None);
@@ -867,6 +870,22 @@ fn pick_tmux_name(cfg: &ConnectConfig, taken: &[&str]) -> Option<String> {
         .find(|name| !taken.contains(&name.as_str()))
 }
 
+/// 帮助截图用的会话通道：不起 worker，也就不连任何主机。另一头全部故意泄漏而不是丢弃——
+/// 丢掉事件发送端，界面会把「通道断开」当成连接失败；截完图进程就退出，泄漏无妨。
+fn offline_channels() -> (
+    UnboundedSender<UiCommand>,
+    std::sync::mpsc::Receiver<WorkerEvent>,
+    tokio::sync::watch::Receiver<Option<crate::proto::SysInfo>>,
+    UnboundedSender<bool>,
+) {
+    let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<UiCommand>();
+    let (evt_tx, evt_rx) = std::sync::mpsc::sync_channel::<WorkerEvent>(1);
+    let (sysinfo_tx, sysinfo_rx) = tokio::sync::watch::channel(None);
+    let (hostkey_tx, hostkey_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+    std::mem::forget((cmd_rx, evt_tx, sysinfo_tx, hostkey_rx));
+    (cmd_tx, evt_rx, sysinfo_rx, hostkey_tx)
+}
+
 #[cfg(test)]
 mod tmux_pick_tests {
     use super::{needs_ai_snippet, pick_tmux_name, wants_cwd_restore};
@@ -1292,5 +1311,25 @@ mod tmux_close_tests {
         assert!(closing_leaves_tmux(true, false));
         assert!(!closing_leaves_tmux(true, true));
         assert!(!closing_leaves_tmux(false, false));
+    }
+}
+
+#[cfg(test)]
+mod offline_demo_tests {
+    use super::offline_channels;
+
+    /// 帮助截图里的「首次连接」弹窗背后要是一个安安静静的「正在连接」会话：
+    /// 没有 worker、不连网，也不能因为通道断开被当成「连接失败」。
+    #[test]
+    fn offline_session_channels_stay_quiet() {
+        let (cmd_tx, evt_rx, sysinfo_rx, hostkey_tx) = offline_channels();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(matches!(
+            evt_rx.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        ));
+        assert!(sysinfo_rx.borrow().is_none());
+        assert!(!cmd_tx.is_closed());
+        assert!(!hostkey_tx.is_closed());
     }
 }

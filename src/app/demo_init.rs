@@ -73,11 +73,12 @@ impl App {
         if std::env::var("ISHELL_DEMO_LIST").is_ok() {
             self.connect_form.open_list_demo();
         }
-        // 帮助文档的截图（docs/help/img/）。只用文档保留地址 203.0.113.10 和虚构用户名：
-        // hostkey 那一项真的会去连这个地址，但它不会路由到任何机器，截完图进程就退出了。
+        // 帮助文档的截图（docs/help/img/）。只用文档保留地址 203.0.113.10 和虚构用户名；
+        // hostkey 那一项的会话不起 worker，不会真的去连。
         match std::env::var("ISHELL_DEMO_HELP").as_deref() {
             Ok("hostkey") => {
                 self.connect_form.open = false;
+                self.demo_offline = true;
                 self.spawn_session(ConnectConfig {
                     host: "203.0.113.10".into(),
                     port: 22,

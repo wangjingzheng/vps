@@ -82,6 +82,8 @@ pub struct App {
     tab_menu: Option<TabMenu>,
     /// 会话唯一 id 计数器（标签滑动动画用）
     next_uid: u64,
+    /// 帮助截图（`ISHELL_DEMO_HELP=hostkey`）：新会话不起 worker、不连网，见 `offline_channels`。
+    demo_offline: bool,
     connect_form: ConnectForm,
     /// 默认下载目录（可在传输窗中修改，持久化）
     download_dir: std::path::PathBuf,
@@ -246,6 +248,7 @@ impl App {
             },
             tab_menu: None,
             next_uid: 0,
+            demo_offline: false,
             connect_form: form,
             download_dir: crate::store::load_download_dir()
                 .map(std::path::PathBuf::from)

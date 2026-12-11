@@ -105,6 +105,9 @@ impl ConnectForm {
                 self.error_section(ui);
                 self.credential_notice(ui);
                 self.action_buttons(ui, result);
+                if self.demo_scroll_to_end {
+                    ui.scroll_to_cursor(Some(egui::Align::Max));
+                }
             });
     }
 
