@@ -74,9 +74,9 @@ impl App {
             self.connect_form.open_list_demo();
         }
         // 帮助文档的截图（docs/help/img/）。只用文档保留地址 203.0.113.10 和虚构用户名；
-        // hostkey 那一项的会话不起 worker，不会真的去连。
+        // hostkey 和 files 的会话不起 worker，不会真的去连。
         match std::env::var("ISHELL_DEMO_HELP").as_deref() {
-            Ok("hostkey") => {
+            Ok(which @ ("hostkey" | "files")) => {
                 self.connect_form.open = false;
                 self.demo_offline = true;
                 self.spawn_session(ConnectConfig {
@@ -94,11 +94,19 @@ impl App {
                     reverse_tunnel: None,
                 });
                 if let Some(s) = self.sessions.last_mut() {
-                    s.pending_hostkey = Some((
-                        "203.0.113.10:22".into(),
-                        "SHA256:q7Jx3mN0cVb8sKf2LwPz9RtYh4uE6aDg1oXiZn5BkWs".into(),
-                        false,
-                    ));
+                    if which == "files" {
+                        // 第 6 章：已连上的样子，文件栏停在虚构的家目录
+                        s.connected = true;
+                        s.was_connected = true;
+                        s.status = crate::i18n::tr("已连接", "Connected").into();
+                        s.files.help_demo();
+                    } else {
+                        s.pending_hostkey = Some((
+                            "203.0.113.10:22".into(),
+                            "SHA256:q7Jx3mN0cVb8sKf2LwPz9RtYh4uE6aDg1oXiZn5BkWs".into(),
+                            false,
+                        ));
+                    }
                 }
             }
             Ok(which) => self.connect_form.help_demo(which),

@@ -147,6 +147,42 @@ impl FilePanelState {
         self.view_epoch = self.view_epoch.wrapping_add(1);
     }
 
+    /// 帮助第 6 章的截图（`ISHELL_DEMO_HELP=files`）：停在虚构用户 zhangsan 的家目录，
+    /// 目录树和文件列表都是编出来的，不向服务器要任何列表。
+    pub fn help_demo(&mut self) {
+        let ent = |name: &str, is_dir: bool, size: u64, mtime: u64| FileEntry {
+            name: name.into(),
+            is_dir,
+            is_link: false,
+            size,
+            mtime,
+            perm: if is_dir { 0o755 } else { 0o644 },
+            owner: if is_dir && mtime == 0 { "root".into() } else { "zhangsan".into() },
+            link_target: None,
+            link_dir: false,
+        };
+        let home = "/home/zhangsan".to_string();
+        self.root = "/".into();
+        self.home = home.clone();
+        self.cwd = home.clone();
+        let root = ["etc", "home", "opt", "tmp", "usr", "var"];
+        self.on_listing_req(None, "/".into(), root.iter().map(|n| ent(n, true, 0, 0)).collect(), 0);
+        self.on_listing_req(None, "/home".into(), vec![ent("zhangsan", true, 0, 1_796_600_000)], 0);
+        self.on_listing_req(
+            None,
+            home.clone(),
+            vec![
+                ent("我的项目", true, 0, 1_796_870_000),
+                ent("照片", true, 0, 1_796_700_000),
+                ent("会议记录.docx", false, 18_432, 1_796_880_000),
+                ent("季度报告.pdf", false, 245_760, 1_796_790_000),
+                ent("读书笔记.md", false, 2_350, 1_796_890_000),
+            ],
+            0,
+        );
+        self.expanded.extend(["/".to_string(), "/home".to_string(), home]);
+    }
+
     /// 收到目录列表后由 App 调用：写入缓存并清除 loading；首次自动设为 cwd。
     ///
     /// `gen` 是发起该请求时的全局单调序号（见 `proto::next_list_gen`）。同一目录可能有多个

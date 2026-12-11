@@ -390,3 +390,23 @@ fn right_click_when_list_focused_does_not_deadlock() {
     // 右键菜单已弹出且未死锁
     assert!(egui::Popup::is_any_open(&ctx));
 }
+
+/// 帮助第 6 章的截图：文件栏停在虚构用户 zhangsan 的家目录，目录树每一层都有内容，
+/// 不会去连服务器要列表，也不出现任何真实的用户名或文件。
+#[test]
+fn help_demo_shows_a_made_up_home_folder() {
+    let mut s = FilePanelState::default();
+    s.help_demo();
+    assert_eq!(s.cwd, "/home/zhangsan");
+    assert_eq!(s.home, "/home/zhangsan");
+    for dir in ["/", "/home", "/home/zhangsan"] {
+        assert!(s.expanded.contains(dir), "{dir} 应展开");
+        assert!(s.listings.get(dir).is_some_and(|v| !v.is_empty()), "{dir} 应有列表");
+    }
+    let home: Vec<&str> = s.listings["/home"].iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(home, ["zhangsan"], "/home 下只能有虚构用户");
+    let mine = &s.listings["/home/zhangsan"];
+    assert!(mine.iter().any(|e| e.is_dir) && mine.iter().any(|e| !e.is_dir));
+    assert!(mine.iter().all(|e| e.owner == "zhangsan" && !e.name.starts_with('.')));
+    assert!(s.loading.is_empty());
+}
