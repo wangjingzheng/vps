@@ -15,6 +15,18 @@
 2. 大约 20–30 分钟后，在这次运行页面底部的「Artifacts」里下载 Mac 和 Windows 的包，自己先装一遍。
 3. 手动运行只编译、不发布，不会出现在 Releases 页面上。
 
+## 在自己的 Mac 上装刚编译的版本
+
+代码更新后，在 Mac 的仓库目录里运行：
+
+```bash
+scripts/install-mac.sh
+```
+
+它会编译（已是最新就几秒结束），把程序换进 `/Applications/iShell.app`，按 Cargo.toml 改 App 的版本号，再重新签名。之后退出 iShell 重新打开即可。
+
+只把 `target/release/ishell` 复制进去是不够的：App 包里的 `Info.plist` 还是第一次安装时的版本号，访达「显示简介」和菜单栏「关于 iShell」会一直显示旧版本。前提是已经装过一次 iShell，脚本只负责更新。
+
 ## 发版
 
 在 Mac 的仓库目录里运行（代码以 Mac 上的这一份为准，推送 GitHub 的密钥也在 Mac 上）：
