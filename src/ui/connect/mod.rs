@@ -65,6 +65,9 @@ pub struct ConnectForm {
     import_candidates: Option<Vec<(SavedConnection, bool)>>,
     editing: Option<(String, String)>,
     focus_host: bool,
+    /// 帮助截图（`help_demo`）时直接显示这种主密钥存放方式，不去读钥匙串：
+    /// 新编译的程序读钥匙串会弹授权框，超时还会显示成红色的「主密钥不可用」。
+    demo_key_storage: Option<store::KeyStorage>,
 }
 
 impl Default for ConnectForm {
@@ -105,6 +108,7 @@ impl Default for ConnectForm {
             import_candidates: None,
             editing: None,
             focus_host: false,
+            demo_key_storage: None,
         }
     }
 }
@@ -129,6 +133,38 @@ impl ConnectForm {
         self.mode = Mode::Form;
         self.reset_form();
         self.focus_host = true;
+    }
+
+    /// 帮助文档的截图（`ISHELL_DEMO_HELP=form|tunnel|list`）：只用文档保留地址
+    /// 203.0.113.10 和虚构用户名 zhangsan。form = 填好的连接窗口（勾了持久会话），
+    /// tunnel = 再勾上反向隧道，list = 「快速连接」里存着这一台。
+    pub fn help_demo(&mut self, which: &str) {
+        self.open = true;
+        if which == "list" {
+            self.mode = Mode::List;
+            self.sel = None;
+            self.saved = vec![SavedConnection {
+                name: "我的服务器".into(),
+                host: "203.0.113.10".into(),
+                port: 22,
+                username: "zhangsan".into(),
+                persistent_session: true,
+                ..Default::default()
+            }];
+            return;
+        }
+        self.mode = Mode::Form;
+        self.reset_form();
+        self.name = "我的服务器".into();
+        self.host = "203.0.113.10".into();
+        self.port = "22".into();
+        self.username = "zhangsan".into();
+        self.auth = AuthKind::Password;
+        self.password = "example-password".into();
+        self.persistent_session = true;
+        self.reverse_tunnel = which == "tunnel";
+        self.rt_remote_port = if self.reverse_tunnel { "2231".into() } else { String::new() };
+        self.demo_key_storage = Some(store::KeyStorage::Keychain);
     }
 
     /// 自检：打开导入选择对话框（仅供截图）。
@@ -189,5 +225,41 @@ impl ConnectForm {
             ..Default::default()
         }];
         self.confirm_delete = Some(0);
+    }
+}
+
+#[cfg(test)]
+mod help_demo_tests {
+    use super::*;
+    use crate::proto::ReverseTunnel;
+
+    /// 帮助截图用的示例连接：能通过表单校验（截出来的就是一个真能填成的样子），
+    /// 只用文档保留地址和虚构用户名，不碰钥匙串。
+    #[test]
+    fn help_demo_shows_a_valid_example_connection() {
+        let mut f = ConnectForm::default();
+        f.help_demo("form");
+        assert!(f.open && f.mode == Mode::Form);
+        let cfg = f.build().expect("示例连接应能通过校验");
+        assert_eq!(cfg.host, "203.0.113.10");
+        assert_eq!(cfg.username, "zhangsan");
+        assert!(cfg.persistent_session);
+        assert!(cfg.reverse_tunnel.is_none());
+        assert_eq!(f.demo_key_storage, Some(store::KeyStorage::Keychain));
+
+        f.help_demo("tunnel");
+        assert_eq!(
+            f.build().unwrap().reverse_tunnel,
+            Some(ReverseTunnel {
+                remote_port: 2231,
+                local_port: 22
+            })
+        );
+
+        f.help_demo("list");
+        assert!(f.mode == Mode::List);
+        assert_eq!(f.saved.len(), 1);
+        assert_eq!(f.saved[0].host, "203.0.113.10");
+        assert_eq!(f.saved[0].username, "zhangsan");
     }
 }

@@ -73,6 +73,36 @@ impl App {
         if std::env::var("ISHELL_DEMO_LIST").is_ok() {
             self.connect_form.open_list_demo();
         }
+        // 帮助文档的截图（docs/help/img/）。只用文档保留地址 203.0.113.10 和虚构用户名：
+        // hostkey 那一项真的会去连这个地址，但它不会路由到任何机器，截完图进程就退出了。
+        match std::env::var("ISHELL_DEMO_HELP").as_deref() {
+            Ok("hostkey") => {
+                self.connect_form.open = false;
+                self.spawn_session(ConnectConfig {
+                    host: "203.0.113.10".into(),
+                    port: 22,
+                    username: "zhangsan".into(),
+                    auth: AuthMethod::Password(String::new()),
+                    label: "我的服务器".into(),
+                    jump: None,
+                    forward_agent: false,
+                    forward_x11: false,
+                    transport: crate::proto::Transport::Ssh,
+                    persistent_session: false,
+                    tmux_session: None,
+                    reverse_tunnel: None,
+                });
+                if let Some(s) = self.sessions.last_mut() {
+                    s.pending_hostkey = Some((
+                        "203.0.113.10:22".into(),
+                        "SHA256:q7Jx3mN0cVb8sKf2LwPz9RtYh4uE6aDg1oXiZn5BkWs".into(),
+                        false,
+                    ));
+                }
+            }
+            Ok(which) => self.connect_form.help_demo(which),
+            Err(_) => {}
+        }
         // 自检：注入演示编辑器内容（截图核对代码高亮 + 多标签）
         if std::env::var("ISHELL_DEMO_EDIT").is_ok() {
             if let Some((server, uid, tx)) = self
