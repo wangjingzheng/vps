@@ -338,7 +338,8 @@ impl ConnectForm {
 
     fn credential_notice(&self, ui: &mut egui::Ui) {
         use egui_phosphor::regular as eicon;
-        let (ic, txt, col) = if store::key_perms_were_loose() {
+        let storage = self.demo_key_storage;
+        let (ic, txt, col) = if storage.is_none() && store::key_perms_were_loose() {
             (
                 eicon::WARNING_CIRCLE,
                 crate::i18n::tr(
@@ -348,7 +349,7 @@ impl ConnectForm {
                 Palette::DANGER,
             )
         } else {
-            match store::key_storage() {
+            match storage.unwrap_or_else(store::key_storage) {
                 store::KeyStorage::Keychain => (
                     eicon::LOCK_KEY,
                     crate::i18n::tr(
