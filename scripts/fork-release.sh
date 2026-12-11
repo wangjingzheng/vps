@@ -40,8 +40,10 @@ if [ -n "$NOTICE" ]; then
   git rebase -q --onto "$NOTICE~1" "$NOTICE"
   git cherry-pick "$NOTICE" >/dev/null
 fi
-git tag -a "v$NEW" -m "iShell $NEW（wangjingzheng/vps）"
+# 紧挨中文的变量一律写成 ${NEW}：macOS 自带的 bash 3.2 会把「（」「，」的首字节当成变量名的一部分，
+# 报 `NEW?: unbound variable`（2026-12-11 第一次发版就卡在这里，标签没打上）。
+git tag -a "v${NEW}" -m "iShell ${NEW}（wangjingzheng/vps）"
 
-echo "已发版 $OLD → $NEW，标签 v$NEW 指向 $(git rev-parse --short HEAD)"
+echo "已发版 ${OLD} → ${NEW}，标签 v${NEW} 指向 $(git rev-parse --short HEAD)"
 echo "推送后 GitHub 自动编译并发布（约 20–30 分钟）："
 echo "  git push -f github feature/improvements && git push github v$NEW"
