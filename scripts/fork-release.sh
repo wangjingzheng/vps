@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # fork（wangjingzheng/vps）发版：改版本号 → 提交 → 把 README 顶部的 fork 说明挪回最上面 → 打标签。
-# 用法：scripts/fork-release.sh 0.30.4-vps.1
+# 用法：scripts/fork-release.sh 0.30.5-vps.1
 # 之后推送分支和标签，GitHub 会自动编译各平台的包并发布到 Releases（见 docs/fork-release.md）。
 # 原版的 scripts/bump-version.sh 会改 README 里指向 wqkx 的版本链接，fork 不要用它。
 set -euo pipefail
 
-NEW="${1:?用法: $0 X.Y.Z-vps.N（例如 0.30.4-vps.1）}"
+NEW="${1:?用法: $0 X.Y.Z-vps.N（例如 0.30.5-vps.1）}"
 if ! [[ "$NEW" =~ ^[0-9]+\.[0-9]+\.[0-9]+-vps\.[0-9]+$ ]]; then
-  echo "版本号格式应为 X.Y.Z-vps.N：X.Y.Z 跟原版一致，N 是基于它的第几次发版，例如 0.30.4-vps.1" >&2
+  echo "版本号格式应为 X.Y.Z-vps.N：X.Y.Z 跟原版一致，N 是基于它的第几次发版，例如 0.30.5-vps.1" >&2
   exit 1
 fi
 cd "$(dirname "$0")/.."
