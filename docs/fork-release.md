@@ -17,7 +17,7 @@
 
 ## 发版
 
-在仓库目录里运行，VPS 或 Mac 都可以：
+在 Mac 的仓库目录里运行（代码以 Mac 上的这一份为准，推送 GitHub 的密钥也在 Mac 上）：
 
 ```bash
 scripts/fork-release.sh 0.30.4-vps.1
@@ -26,14 +26,6 @@ git push github v0.30.4-vps.1
 ```
 
 脚本会改版本号、提交，把「非官方修改版」说明的提交挪回最上面，再打标签。推送标签后，GitHub 自动跑测试、编译 5 个平台的包，然后发布到 Releases。进度在 Actions 页面可以看到。
-
-如果脚本是在 VPS 上运行的，Mac 上要先取回分支和**这一个**标签，再推送：
-
-```bash
-git fetch vps && git fetch vps tag v0.30.4-vps.1
-git checkout -B feature/improvements vps/feature/improvements
-git push -f github feature/improvements && git push github v0.30.4-vps.1
-```
 
 **不要用 `git push --tags`**：本地有原版的一百多个 `v*` 标签，全部推上去会触发一百多次发布。
 
