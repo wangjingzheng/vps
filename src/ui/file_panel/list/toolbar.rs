@@ -257,6 +257,18 @@ pub(super) fn toolbar(
                 let path_err =
                     state.nav_error.contains(&state.cwd) && !state.loading.contains(&state.cwd);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    // 最右端：一键隐藏文件栏。以前只能去左侧栏右键 →「视图」里找，
+                    // 不好发现；提示里写明从哪儿打开回来，免得藏起来就找不着了。
+                    if tool_btn(
+                        ui,
+                        icon::X,
+                        crate::i18n::tr(
+                            "隐藏文件栏\n要再打开：在左侧栏空白处点右键 →「视图」→「显示文件栏」",
+                            "Hide file panel\nTo bring it back: right-click the left sidebar → View → Show file panel",
+                        ),
+                    ) {
+                        crate::app::view_state::set_files_collapsed(true);
+                    }
                     if path_err {
                         ui.add(
                             egui::Label::new(
